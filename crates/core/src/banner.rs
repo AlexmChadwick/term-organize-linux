@@ -550,6 +550,62 @@ pub fn session_pages(page_count: usize, parallelism: usize) -> Vec<Vec<usize>> {
     pages
 }
 
+/// Query URL for one section's faculty meeting times. Values are percent-encoded.
+fn faculty_url(ssb: &str, term: &str, crn: &str) -> String {
+    format!(
+        "{ssb}searchResults/getFacultyMeetingTimes?term={}&courseReferenceNumber={}",
+        percent_encode(term),
+        percent_encode(crn)
+    )
+}
+
+/// Query URL for one page of section search results. Values are percent-encoded.
+fn search_url(
+    ssb: &str,
+    term: &str,
+    subject: Option<&str>,
+    number: Option<&str>,
+    offset: i32,
+    page_size: i32,
+) -> String {
+    let mut url = format!(
+        "{ssb}searchResults/searchResults?txt_term={}&pageOffset={offset}&pageMaxSize={page_size}&sortColumn=subjectDescription&sortDirection=asc",
+        percent_encode(term)
+    );
+    if let Some(subject) = subject {
+        url.push_str(&format!("&txt_subject={}", percent_encode(subject)));
+    }
+    if let Some(number) = number {
+        url.push_str(&format!("&txt_courseNumber={}", percent_encode(number)));
+    }
+    url
+}
+
+/// Form body for the per-section POST endpoints. Values are percent-encoded.
+fn section_form_body(term: &str, crn: &str) -> String {
+    format!(
+        "term={}&courseReferenceNumber={}",
+        percent_encode(term),
+        percent_encode(crn)
+    )
+}
+
+/// Form body for the session search start endpoint. Values are percent-encoded.
+fn session_form_body(term: &str) -> String {
+    format!(
+        "term={}&studyPath=&studyPathText=&startDatepicker=&endDatepicker=",
+        percent_encode(term)
+    )
+}
+
+/// Query URL for term-scoped lookup lists (subjects, campuses, attributes). Values are percent-encoded.
+fn term_list_url(ssb: &str, endpoint: &str, term: &str, max: usize) -> String {
+    format!(
+        "{ssb}classSearch/{endpoint}?searchTerm=&term={}&offset=1&max={max}",
+        percent_encode(term)
+    )
+}
+
 /// Percent-encodes everything except RFC 3986 unreserved characters.
 pub fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -848,11 +904,7 @@ impl BannerClient {
             .filter(|section| &section.course_key() == key)
         {
             if section.instructors.is_none() {
-                let url = format!(
-                    "{}searchResults/getFacultyMeetingTimes?term={term}&courseReferenceNumber={}",
-                    self.ssb(),
-                    section.crn
-                );
+                let url = faculty_url(&self.ssb(), term, &section.crn);
                 if let Ok(instructors) = self.get(&url).and_then(|body| faculty_instructors(&body))
                 {
                     section.instructors = Some(instructors);
@@ -949,7 +1001,7 @@ impl BannerClient {
 
     pub fn open_session(&self, term: &str) -> Result<String, String> {
         let url = format!("{}term/search?mode=search", self.ssb());
-        let body = format!("term={term}&studyPath=&studyPathText=&startDatepicker=&endDatepicker=");
+        let body = session_form_body(term);
         let opened = perform(|| {
             classify(
                 ureq::post(&url)
@@ -985,16 +1037,7 @@ impl BannerClient {
         offset: i32,
         page_size: i32,
     ) -> Result<serde_json::Value, String> {
-        let mut url = format!(
-            "{}searchResults/searchResults?txt_term={term}&pageOffset={offset}&pageMaxSize={page_size}&sortColumn=subjectDescription&sortDirection=asc",
-            self.ssb()
-        );
-        if let Some(subject) = subject {
-            url.push_str(&format!("&txt_subject={subject}"));
-        }
-        if let Some(number) = number {
-            url.push_str(&format!("&txt_courseNumber={number}"));
-        }
+        let url = search_url(&self.ssb(), term, subject, number, offset, page_size);
         let cookie = cookie.to_string();
         let body = perform(|| {
             classify(
@@ -1197,39 +1240,30 @@ impl BannerClient {
     }
 
     pub fn fetch_subjects(&self, term: &str) -> Result<Vec<Subject>, String> {
-        self.code_list(&format!(
-            "{}classSearch/get_subject?searchTerm=&term={term}&offset=1&max=900",
-            self.ssb()
-        ))
-        .map(|rows| {
-            rows.into_iter()
-                .map(|(code, name)| Subject { code, name })
-                .collect()
-        })
+        self.code_list(&term_list_url(&self.ssb(), "get_subject", term, 900))
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(code, name)| Subject { code, name })
+                    .collect()
+            })
     }
 
     pub fn fetch_campuses(&self, term: &str) -> Result<Vec<Campus>, String> {
-        self.code_list(&format!(
-            "{}classSearch/get_campus?searchTerm=&term={term}&offset=1&max=200",
-            self.ssb()
-        ))
-        .map(|rows| {
-            rows.into_iter()
-                .map(|(code, name)| Campus { code, name })
-                .collect()
-        })
+        self.code_list(&term_list_url(&self.ssb(), "get_campus", term, 200))
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(code, name)| Campus { code, name })
+                    .collect()
+            })
     }
 
     pub fn fetch_attributes(&self, term: &str) -> Result<Vec<AttributeInfo>, String> {
-        self.code_list(&format!(
-            "{}classSearch/get_attribute?searchTerm=&term={term}&offset=1&max=500",
-            self.ssb()
-        ))
-        .map(|rows| {
-            rows.into_iter()
-                .map(|(code, name)| AttributeInfo { code, name })
-                .collect()
-        })
+        self.code_list(&term_list_url(&self.ssb(), "get_attribute", term, 500))
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(code, name)| AttributeInfo { code, name })
+                    .collect()
+            })
     }
 
     fn code_list(&self, url: &str) -> Result<Vec<(String, String)>, String> {
@@ -1295,7 +1329,7 @@ impl BannerClient {
 
     fn post_section_form(&self, endpoint: &str, term: &str, crn: &str) -> Result<String, String> {
         let url = format!("{}searchResults/{endpoint}", self.ssb());
-        let body = format!("term={term}&courseReferenceNumber={crn}");
+        let body = section_form_body(term, crn);
         perform(|| {
             classify(
                 ureq::post(&url)
@@ -1722,12 +1756,22 @@ pub fn meeting_from_banner(
 
 #[cfg(test)]
 mod tests {
-    use super::{course_sections, faculty_instructors, parse_live_seats, BannerClient, LiveSeat};
+    use super::{
+        course_sections, faculty_instructors, faculty_url, parse_live_seats, search_url,
+        section_form_body, session_form_body, term_list_url, BannerClient, LiveSeat,
+    };
     use crate::{catalog, model::*};
     use std::collections::HashMap;
 
-    #[test]
-    fn course_refresh_reads_banner_endpoints_and_preserves_cached_optional_details() {
+    struct FixtureRequest {
+        line: String,
+        headers: String,
+        body: String,
+    }
+
+    fn tcp_fixture(
+        responses: impl IntoIterator<Item = (&'static str, &'static str, &'static str)> + Send + 'static,
+    ) -> (BannerClient, std::thread::JoinHandle<Vec<FixtureRequest>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -1736,70 +1780,13 @@ mod tests {
             base: format!("http://{}", listener.local_addr().unwrap()),
         };
         let server = std::thread::spawn(move || {
-            let responses = [
-                (
-                    "POST",
-                    "/term/search",
-                    "200 OK",
-                    "Set-Cookie: JSESSIONID=fixture\r\n",
-                    "{}",
-                ),
-                (
-                    "GET",
-                    "/searchResults/searchResults",
-                    "200 OK",
-                    "",
-                    r#"{"success":true,"data":[{"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","enrollment":23,"seatsAvailable":7}]}"#,
-                ),
-                (
-                    "GET",
-                    "/searchResults/getFacultyMeetingTimes",
-                    "200 OK",
-                    "",
-                    r#"{"fmt":[{"faculty":[{"displayName":"Example, Alex","emailAddress":"alex@neu.edu"}]}]}"#,
-                ),
-                (
-                    "POST",
-                    "/searchResults/getRestrictions",
-                    "404 Not Found",
-                    "",
-                    "",
-                ),
-                (
-                    "POST",
-                    "/term/search",
-                    "200 OK",
-                    "Set-Cookie: JSESSIONID=fixture\r\n",
-                    "{}",
-                ),
-                (
-                    "GET",
-                    "/searchResults/searchResults",
-                    "200 OK",
-                    "",
-                    r#"{"success":true,"data":null}"#,
-                ),
-                (
-                    "POST",
-                    "/term/search",
-                    "200 OK",
-                    "Set-Cookie: JSESSIONID=fixture\r\n",
-                    "{}",
-                ),
-                (
-                    "GET",
-                    "/searchResults/searchResults",
-                    "200 OK",
-                    "",
-                    r#"{"success":true,"data":[{"term":"202710","courseReferenceNumber":"99999","subject":"CS","courseNumber":"3000"}]}"#,
-                ),
-            ];
-            for (method, path, status, headers, body) in responses {
+            let mut recorded = Vec::new();
+            for (status, headers, body) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
-                let mut request = String::new();
-                reader.read_line(&mut request).unwrap();
-                assert!(request.starts_with(&format!("{method} /StudentRegistrationSsb/ssb{path}")));
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+
                 let mut request_headers = String::new();
                 loop {
                     let mut line = String::new();
@@ -1809,25 +1796,92 @@ mod tests {
                     request_headers.push_str(&line);
                 }
                 let request_headers = request_headers.to_ascii_lowercase();
-                if let Some(size) = request_headers.lines().find_map(|line| {
-                    line.strip_prefix("content-length:")?
-                        .trim()
-                        .parse::<usize>()
-                        .ok()
-                }) {
-                    reader.read_exact(&mut vec![0; size]).unwrap();
-                }
-                assert_eq!(
-                    request_headers.contains("cookie: jsessionid=fixture"),
-                    path.ends_with("/searchResults")
-                );
+                let size = request_headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |size| size.trim().parse::<usize>().unwrap());
+                let mut request_body = vec![0; size];
+                reader.read_exact(&mut request_body).unwrap();
+                recorded.push(FixtureRequest {
+                    line: request_line.trim_end().to_owned(),
+                    headers: request_headers,
+                    body: String::from_utf8(request_body).unwrap(),
+                });
+
                 write!(
                     stream,
                     "HTTP/1.1 {status}\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
-                ).unwrap();
+                )
+                .unwrap();
             }
+            recorded
         });
+        (client, server)
+    }
+
+    #[test]
+    fn course_refresh_reads_banner_endpoints_and_preserves_cached_optional_details() {
+        let exchanges = [
+            (
+                "POST",
+                "/term/search",
+                "200 OK",
+                "Set-Cookie: JSESSIONID=fixture\r\n",
+                "{}",
+            ),
+            (
+                "GET",
+                "/searchResults/searchResults",
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[{"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","enrollment":23,"seatsAvailable":7}]}"#,
+            ),
+            (
+                "GET",
+                "/searchResults/getFacultyMeetingTimes",
+                "200 OK",
+                "",
+                r#"{"fmt":[{"faculty":[{"displayName":"Example, Alex","emailAddress":"alex@neu.edu"}]}]}"#,
+            ),
+            (
+                "POST",
+                "/searchResults/getRestrictions",
+                "404 Not Found",
+                "",
+                "",
+            ),
+            (
+                "POST",
+                "/term/search",
+                "200 OK",
+                "Set-Cookie: JSESSIONID=fixture\r\n",
+                "{}",
+            ),
+            (
+                "GET",
+                "/searchResults/searchResults",
+                "200 OK",
+                "",
+                r#"{"success":true,"data":null}"#,
+            ),
+            (
+                "POST",
+                "/term/search",
+                "200 OK",
+                "Set-Cookie: JSESSIONID=fixture\r\n",
+                "{}",
+            ),
+            (
+                "GET",
+                "/searchResults/searchResults",
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[{"term":"202710","courseReferenceNumber":"99999","subject":"CS","courseNumber":"3000"}]}"#,
+            ),
+        ];
+        let (client, server) =
+            tcp_fixture(exchanges.map(|(_, _, status, headers, body)| (status, headers, body)));
         let mut catalog: TermCatalog = serde_json::from_value(serde_json::json!({
             "version": 1,
             "term": {"code": "202730", "bannerDescription": "Spring"},
@@ -1855,7 +1909,85 @@ mod tests {
         assert!(client.refresh_course(&mut catalog, &key, 3.0).is_err());
         assert_eq!(catalog.sections_updated_at, 1.0);
         assert_eq!(catalog.sections[0].enrollment, 23);
-        server.join().unwrap();
+        let recorded = server.join().unwrap();
+        assert_eq!(recorded.len(), exchanges.len());
+        for (request, (method, path, _, _, _)) in recorded.iter().zip(exchanges) {
+            assert!(request
+                .line
+                .starts_with(&format!("{method} /StudentRegistrationSsb/ssb{path}")));
+            assert_eq!(
+                request.headers.contains("cookie: jsessionid=fixture"),
+                path.ends_with("/searchResults")
+            );
+        }
+    }
+
+    #[test]
+    fn open_session_and_term_list_call_sites_pin_endpoints_and_encoded_terms() {
+        let responses = [
+            ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}"),
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"[{"code":"CS","description":"Computer Science"}]"#,
+            ),
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"[{"code":"BOS","description":"Boston"}]"#,
+            ),
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"[{"code":"NU","description":"NUpath"}]"#,
+            ),
+        ];
+        let (client, server) = tcp_fixture(responses);
+
+        let hostile_term = "2027&x=1";
+        let session = client.open_session(hostile_term).unwrap();
+        assert_eq!(session, "JSESSIONID=fixture");
+
+        let subjects = client.fetch_subjects(hostile_term).unwrap();
+        assert_eq!(subjects.len(), 1);
+        assert_eq!(subjects[0].code, "CS");
+        assert_eq!(subjects[0].name, "Computer Science");
+
+        let campuses = client.fetch_campuses(hostile_term).unwrap();
+        assert_eq!(campuses.len(), 1);
+        assert_eq!(campuses[0].code, "BOS");
+        assert_eq!(campuses[0].name, "Boston");
+
+        let attributes = client.fetch_attributes(hostile_term).unwrap();
+        assert_eq!(attributes.len(), 1);
+        assert_eq!(attributes[0].code, "NU");
+        assert_eq!(attributes[0].name, "NUpath");
+
+        let recorded = server.join().unwrap();
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded[0].line,
+            "POST /StudentRegistrationSsb/ssb/term/search?mode=search HTTP/1.1"
+        );
+        assert_eq!(
+            recorded[0].body,
+            "term=2027%26x%3D1&studyPath=&studyPathText=&startDatepicker=&endDatepicker="
+        );
+        assert_eq!(
+            recorded[1].line,
+            "GET /StudentRegistrationSsb/ssb/classSearch/get_subject?searchTerm=&term=2027%26x%3D1&offset=1&max=900 HTTP/1.1"
+        );
+        assert_eq!(recorded[1].body, "");
+        assert_eq!(
+            recorded[2].line,
+            "GET /StudentRegistrationSsb/ssb/classSearch/get_campus?searchTerm=&term=2027%26x%3D1&offset=1&max=200 HTTP/1.1"
+        );
+        assert_eq!(recorded[2].body, "");
+        assert_eq!(
+            recorded[3].line,
+            "GET /StudentRegistrationSsb/ssb/classSearch/get_attribute?searchTerm=&term=2027%26x%3D1&offset=1&max=500 HTTP/1.1"
+        );
+        assert_eq!(recorded[3].body, "");
     }
 
     #[test]
@@ -2006,6 +2138,97 @@ mod tests {
         assert!(!super::should_retry_status(404));
         assert!(!super::should_retry_status(400));
         assert!(!super::should_retry_status(200));
+    }
+
+    #[test]
+    fn section_requests_percent_encode_term_and_crn() {
+        let ssb = "https://x.test/ssb/";
+        assert_eq!(
+            faculty_url(ssb, "202710", "12345"),
+            "https://x.test/ssb/searchResults/getFacultyMeetingTimes?term=202710&courseReferenceNumber=12345"
+        );
+        assert_eq!(
+            faculty_url(ssb, "2027&x=1", "1 2#3"),
+            "https://x.test/ssb/searchResults/getFacultyMeetingTimes?term=2027%26x%3D1&courseReferenceNumber=1%202%233"
+        );
+        assert_eq!(
+            section_form_body("202710", "12345"),
+            "term=202710&courseReferenceNumber=12345"
+        );
+        assert_eq!(
+            section_form_body("a&b=c", "9\u{e9}&term=1"),
+            "term=a%26b%3Dc&courseReferenceNumber=9%C3%A9%26term%3D1"
+        );
+    }
+
+    #[test]
+    fn search_url_percent_encodes_term_subject_and_number() {
+        let plain = search_url(
+            "https://x.test/ssb/",
+            "202710",
+            Some("CS"),
+            Some("3500"),
+            0,
+            20,
+        );
+        assert_eq!(
+            plain,
+            "https://x.test/ssb/searchResults/searchResults?txt_term=202710&pageOffset=0&pageMaxSize=20&sortColumn=subjectDescription&sortDirection=asc&txt_subject=CS&txt_courseNumber=3500"
+        );
+        let hostile = search_url(
+            "https://x.test/ssb/",
+            "2027 10",
+            Some("C&S"),
+            Some("35#0"),
+            0,
+            20,
+        );
+        assert!(hostile.contains("txt_term=2027%2010&"));
+        assert!(hostile.ends_with("&txt_subject=C%26S&txt_courseNumber=35%230"));
+        assert_eq!(hostile.matches('&').count(), plain.matches('&').count());
+        let none = search_url("https://x.test/ssb/", "202710", None, None, 0, 20);
+        assert!(!none.contains("txt_subject") && !none.contains("txt_courseNumber"));
+    }
+
+    #[test]
+    fn term_list_url_percent_encodes_term() {
+        let ssb = "https://x.test/ssb/";
+        assert_eq!(
+            term_list_url(ssb, "get_subject", "202710", 900),
+            "https://x.test/ssb/classSearch/get_subject?searchTerm=&term=202710&offset=1&max=900"
+        );
+        let hostile = term_list_url(ssb, "get_subject", "2027&x=1", 900);
+        assert_eq!(
+            hostile,
+            "https://x.test/ssb/classSearch/get_subject?searchTerm=&term=2027%26x%3D1&offset=1&max=900"
+        );
+        assert_eq!(
+            term_list_url(ssb, "get_campus", "2027 10", 200),
+            "https://x.test/ssb/classSearch/get_campus?searchTerm=&term=2027%2010&offset=1&max=200"
+        );
+        assert_eq!(
+            term_list_url(ssb, "get_attribute", "2027/fall", 500),
+            "https://x.test/ssb/classSearch/get_attribute?searchTerm=&term=2027%2Ffall&offset=1&max=500"
+        );
+    }
+
+    #[test]
+    fn session_form_body_percent_encodes_term() {
+        let plain = session_form_body("202710");
+        assert_eq!(
+            plain,
+            "term=202710&studyPath=&studyPathText=&startDatepicker=&endDatepicker="
+        );
+        let hostile = session_form_body("2027&x=1");
+        assert_eq!(
+            hostile,
+            "term=2027%26x%3D1&studyPath=&studyPathText=&startDatepicker=&endDatepicker="
+        );
+        assert_eq!(hostile.matches('&').count(), plain.matches('&').count());
+        assert_eq!(
+            session_form_body("2027 10"),
+            "term=2027%2010&studyPath=&studyPathText=&startDatepicker=&endDatepicker="
+        );
     }
 
     #[test]
