@@ -59,7 +59,7 @@ Shortcuts:
 
 ## Build, test, and run
 
-You need a C compiler (the catalog decoder compiles the vendored LZFSE sources), pkg-config, GTK 4.14, and libadwaita 1.5. The app crate enables those library versions with the `v4_14` and `v1_5` features. Rust must be 1.85 or newer. A dependency uses edition 2024, so Cargo 1.83 cannot parse the tree. Continuous integration uses the stable toolchain.
+You need a C compiler (the catalog decoder compiles the vendored LZFSE sources), pkg-config, GTK 4.14, and libadwaita 1.5. The app crate enables those library versions with the `v4_14` and `v1_5` features. Rust 1.89 or newer is required (the locked `uuid` 1.28.0 declares `rust-version = "1.89.0"`). Continuous integration uses the stable toolchain.
 
 On Ubuntu 24.04 these packages provide GTK 4.14 and libadwaita 1.5:
 
@@ -135,6 +135,13 @@ A client can launch the binary directly:
 ## Layout
 
 `crates/core` is the catalog, search, schedule generator, degree audit, plan file, and email filter, and it is what `cargo test` covers along with the other crates. `crates/app` is the GTK 4 / libadwaita window. `crates/mcp` is the local MCP server. [`PARITY.md`](PARITY.md) maps each Swift area to the Rust file that corresponds to it.
+
+## Other platforms
+
+- macOS and iOS (Swift reference): [Northeastern-Term-Organize](https://github.com/AlexmChadwick/Northeastern-Term-Organize)
+- Web: [term-organize-web](https://github.com/AlexmChadwick/term-organize-web)
+- Android: [term-organize-android](https://github.com/AlexmChadwick/term-organize-android)
+- Windows: [term-organize-windows](https://github.com/AlexmChadwick/term-organize-windows)
 
 ## License
 
