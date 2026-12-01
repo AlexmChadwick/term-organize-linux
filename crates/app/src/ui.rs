@@ -1926,7 +1926,7 @@ fn professor_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             row.set_subtitle(&format!(
                 "{} · {}",
                 section.schedule_summary(),
-                section.seats_label()
+                seat_wait_label(section)
             ));
             row.set_subtitle_lines(2);
             group.add(&row);
