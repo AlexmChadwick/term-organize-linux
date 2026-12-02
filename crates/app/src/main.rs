@@ -17,7 +17,7 @@ use termorganize_core::watchlist;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Term Organize — unofficial Northeastern term planner\n\n  termorganize [file-or-link]\n  termorganize --search QUERY\n  termorganize --search-provider\n  termorganize --seat-watch\n  termorganize --smoke\n  termorganize --version");
+        println!("Term Organize: unofficial Northeastern term planner\n\n  termorganize [file-or-link]\n  termorganize --search QUERY\n  termorganize --search-provider\n  termorganize --seat-watch\n  termorganize --smoke\n  termorganize --version");
         return;
     }
     if args.iter().any(|a| a == "--version") {

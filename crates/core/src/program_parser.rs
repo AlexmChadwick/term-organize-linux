@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn current_edition(html: &str) -> Option<CatalogYear> {
     let text = crate::html::decode_entities(html);
     for pattern in [
-        r"Academic Catalog\s+\d{4}\s*[-–]\s*\d{2,4}",
-        r"\d{4}\s*[-–]\s*\d{2,4}\s+Edition",
+        r"Academic Catalog\s+\d{4}\s*[-\x{2013}]\s*\d{2,4}",
+        r"\d{4}\s*[-\x{2013}]\s*\d{2,4}\s+Edition",
     ] {
         if let Some(m) = Regex::new(pattern).ok().and_then(|re| re.find(&text)) {
             if let Some(year) = CatalogYear::parse(m.as_str()) {
@@ -328,7 +328,7 @@ pub fn course_range(text: &str) -> Option<CourseRange> {
             label: cleaned,
         });
     }
-    let span = Regex::new(r"^([A-Z]{2,5}) (\d{4}) (?:to|through|-|–) (?:([A-Z]{2,5}) )?(\d{4})(?:,? (?:except|excluding|but not) (.+?))?\.?$").unwrap();
+    let span = Regex::new(r"^([A-Z]{2,5}) (\d{4}) (?:to|through|-|\x{2013}) (?:([A-Z]{2,5}) )?(\d{4})(?:,? (?:except|excluding|but not) (.+?))?\.?$").unwrap();
     if let Some(m) = span.captures(&cleaned) {
         if m.get(3).is_some_and(|g| g.as_str() != &m[1]) {
             return None;
@@ -357,7 +357,7 @@ pub fn choose_amount(text: &str) -> Option<(Option<i32>, Option<f64>)> {
         return None;
     }
     if let Some(m) = Regex::new(
-        r"(\d+(?:\.\d+)?)(?:\s*[-–]\s*\d+)?\s+(?:semester hours?|credits?|credit hours?|sh)\b",
+        r"(\d+(?:\.\d+)?)(?:\s*[-\x{2013}]\s*\d+)?\s+(?:semester hours?|credits?|credit hours?|sh)\b",
     )
     .unwrap()
     .captures(&lower)

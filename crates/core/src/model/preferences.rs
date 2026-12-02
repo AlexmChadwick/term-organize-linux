@@ -65,10 +65,10 @@ impl TimeBand {
     pub fn detail(self) -> &'static str {
         match self {
             Self::EarlyMorning => "Before 9 AM",
-            Self::Morning => "9 AM – noon",
-            Self::Midday => "Noon – 2 PM",
-            Self::Afternoon => "2 – 5 PM",
-            Self::Evening => "5 – 7 PM",
+            Self::Morning => "9 AM - noon",
+            Self::Midday => "Noon - 2 PM",
+            Self::Afternoon => "2 - 5 PM",
+            Self::Evening => "5 - 7 PM",
             Self::Night => "After 7 PM",
         }
     }
@@ -322,7 +322,7 @@ impl CreditTarget {
         if self.lower == self.upper {
             format!("{} credits", self.lower)
         } else {
-            format!("{}–{} credits", self.lower, self.upper)
+            format!("{}-{} credits", self.lower, self.upper)
         }
     }
 }

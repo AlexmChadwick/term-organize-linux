@@ -245,7 +245,7 @@ impl CloudSyncKey {
         Self::new(RecordType::Preferences, "preferences")
     }
 
-    /// CloudKit record names are 1–255 printable ASCII characters that do not start with `_`.
+    /// CloudKit record names are 1-255 printable ASCII characters that do not start with `_`.
     pub fn record_name_for_id(id: &str) -> String {
         let usable = !id.is_empty()
             && id.len() <= 255

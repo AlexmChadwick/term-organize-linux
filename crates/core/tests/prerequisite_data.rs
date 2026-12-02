@@ -954,7 +954,7 @@ fn courseInfoNormalizesEquivalents() {
         )
         .credits_label()
         .as_deref(),
-        Some("1–4 credits")
+        Some("1-4 credits")
     );
     assert!(CourseInfo::new(key("CS 4973"), "Topics", "202710", 0.0)
         .credits_label()

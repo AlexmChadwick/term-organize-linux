@@ -14,7 +14,7 @@ impl CatalogYear {
         Self { start_year }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        let re = regex::Regex::new(r"(\d{4})\s*[-–]\s*(\d{2,4})").ok()?;
+        let re = regex::Regex::new(r"(\d{4})\s*[-\x{2013}]\s*(\d{2,4})").ok()?;
         let cap = re.captures(text)?;
         let start: i32 = cap[1].parse().ok()?;
         let end: i32 = cap[2].parse().ok()?;
@@ -28,7 +28,7 @@ impl CatalogYear {
         format!("{}-{}", self.start_year, self.start_year + 1)
     }
     pub fn label(self) -> String {
-        format!("{}–{}", self.start_year, self.start_year + 1)
+        format!("{}-{}", self.start_year, self.start_year + 1)
     }
     /// July is the catalog turnover.
     pub fn containing(year: i32, month: u32) -> Self {

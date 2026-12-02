@@ -84,7 +84,7 @@ impl CourseInfo {
         info.with_equivalents(equivalents)
     }
 
-    /// `4 credits`, `1–4 credits`; none when the credit hours are unknown.
+    /// `4 credits`, `1-4 credits`; none when the credit hours are unknown.
     pub fn credits_label(&self) -> Option<String> {
         let low = self.min_credits.or(self.max_credits)?;
         let high = self.max_credits.unwrap_or(low);

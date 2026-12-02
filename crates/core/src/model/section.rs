@@ -268,7 +268,7 @@ pub fn label_minutes(minutes: i32, include_period: bool) -> String {
 pub fn range_label(start: i32, end: i32) -> String {
     let same = (start / 60 < 12) == (end / 60 < 12);
     format!(
-        "{} – {}",
+        "{} - {}",
         label_minutes(start, !same),
         label_minutes(end, true)
     )
