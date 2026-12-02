@@ -5524,7 +5524,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
     let shell_ref = shell.borrow();
     let state = shell_ref.state.borrow();
     let mut lines = vec![
-        format!("Term Organize — {}", state.index.catalog.term.name()),
+        format!("Term Organize: {}", state.index.catalog.term.name()),
         legal::UNOFFICIAL_NOTICE.to_string(),
     ];
     if let Some(key) = &state.course {

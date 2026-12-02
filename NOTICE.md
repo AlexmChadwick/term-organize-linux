@@ -26,9 +26,9 @@ copyright holders (including SearchNEU's) can grant an exception for their code.
 
 ## Based on SearchNEU
 
-This app is a modified work based on **SearchNEU** — <https://github.com/sandboxnu/searchneu>
-— Copyright (C) Sandbox at Northeastern University and the SearchNEU contributors, licensed
-under the GNU Affero General Public License v3. Upstream revision consulted:
+This app is a modified work based on **SearchNEU** (<https://github.com/sandboxnu/searchneu>).
+SearchNEU is copyright (C) Sandbox at Northeastern University and the SearchNEU contributors
+and is licensed under the GNU Affero General Public License v3. Upstream revision consulted:
 `3ffa0f2402054ffe1115178b92bb3b99da1bdcba` (2026-09-30).
 
 The following parts were ported from SearchNEU's TypeScript sources to Swift and modified
@@ -52,10 +52,10 @@ copyright holder, the license, and the date and nature of the modification.
 
 The rest of the app (SwiftUI interface, widgets, storage, notifications, rooms, calendar
 export) is original work released under the same license. Some of it was designed after
-SearchNEU's features (notably the on-device search in
-`NEUClassSearch/Services/SearchEngine.swift` — cf.
-`apps/searchneu/lib/catalog/use-catalog-search.ts` — the course page and the rooms page),
-but these are independent implementations, not translations of SearchNEU's code.
+SearchNEU's features, including its course and rooms pages. For the on-device search in
+`NEUClassSearch/Services/SearchEngine.swift`, see
+`apps/searchneu/lib/catalog/use-catalog-search.ts` for the corresponding SearchNEU feature.
+These features were implemented independently.
 
 "SearchNEU" and "Sandbox" are names of their respective owners. This project is **not
 affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University**.
@@ -63,8 +63,8 @@ affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University
 ## Course data
 
 Course, section, seat and instructor information is retrieved from Northeastern
-University's public class search (<https://nubanner.neu.edu/StudentRegistrationSsb>) — the
-same source SearchNEU uses. Course titles, descriptions and other catalog content are
+University's public class search (<https://nubanner.neu.edu/StudentRegistrationSsb>),
+the same source SearchNEU uses. Course titles, descriptions and other catalog content are
 © Northeastern University. The bundled snapshot
 (`NEUClassSearch/Resources/Catalog/term-202710.catalog`) was generated on 2026-10-03 with
 `Tools/build-catalog-snapshot.sh`. It includes the instructor names and the

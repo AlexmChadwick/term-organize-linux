@@ -361,11 +361,11 @@ fn day_sets_and_time_labels() {
     assert_eq!(minutes_from_hhmm(1435), 875);
     assert_eq!(label_minutes(875, true), "2:35 PM");
     assert_eq!(label_minutes(0, true), "12:00 AM");
-    assert_eq!(range_label(630, 695), "10:30 – 11:35 AM");
-    assert_eq!(range_label(705, 805), "11:45 AM – 1:25 PM");
+    assert_eq!(range_label(630, 695), "10:30 - 11:35 AM");
+    assert_eq!(range_label(705, 805), "11:45 AM - 1:25 PM");
     assert_eq!(credit_label(4.0, 4.0), "4 credits");
     assert_eq!(credit_label(1.0, 1.0), "1 credit");
-    assert_eq!(credit_label(1.0, 4.0), "1–4 credits");
+    assert_eq!(credit_label(1.0, 4.0), "1-4 credits");
 }
 
 #[test]
@@ -1059,7 +1059,7 @@ fn catalog_requirements_and_audit() {
             .collect::<Vec<_>>(),
         vec![2030, 2029]
     );
-    assert_eq!(CatalogYear::parse("2030-31").unwrap().label(), "2030–2031");
+    assert_eq!(CatalogYear::parse("2030-31").unwrap().label(), "2030-2031");
     let editions = CatalogEditions::estimated(2040, 10);
     assert_eq!(editions.url(CatalogYear::new(2040), "undergraduate/computer-information-science/computer-science/bscs/"), "https://catalog.northeastern.edu/undergraduate/computer-information-science/computer-science/bscs/");
     assert!(editions

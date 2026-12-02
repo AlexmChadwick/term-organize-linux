@@ -1906,7 +1906,7 @@ fn follow_up_notes_say_what_comes_next() {
     ];
     assert_eq!(
         rooms::follow_up_note(&Availability::Free { until: Some(600) }, &today),
-        "Next: CS 3000, 10:00 – 11:05 AM"
+        "Next: CS 3000, 10:00 - 11:05 AM"
     );
     assert_eq!(
         rooms::follow_up_note(&Availability::Free { until: None }, &today),
@@ -2431,7 +2431,7 @@ fn decodes_entities() {
     );
     assert_eq!(
         html::decode_entities("O&#39;Brien &#x2014; &quot;Hi&quot;"),
-        "O'Brien — \"Hi\""
+        "O'Brien \u{2014} \"Hi\""
     );
     assert_eq!(html::decode_entities("AT&T"), "AT&T");
 }
@@ -2519,11 +2519,11 @@ fn time_formatting() {
     assert_eq!(minutes_from_hhmm(1435), 875);
     assert_eq!(label_minutes(875, true), "2:35 PM");
     assert_eq!(label_minutes(0, true), "12:00 AM");
-    assert_eq!(range_label(630, 695), "10:30 – 11:35 AM");
-    assert_eq!(range_label(705, 805), "11:45 AM – 1:25 PM");
+    assert_eq!(range_label(630, 695), "10:30 - 11:35 AM");
+    assert_eq!(range_label(705, 805), "11:45 AM - 1:25 PM");
     assert_eq!(credit_label(4.0, 4.0), "4 credits");
     assert_eq!(credit_label(1.0, 1.0), "1 credit");
-    assert_eq!(credit_label(1.0, 4.0), "1–4 credits");
+    assert_eq!(credit_label(1.0, 4.0), "1-4 credits");
 }
 
 #[test]

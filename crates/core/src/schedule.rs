@@ -3834,7 +3834,7 @@ fn credit_span(min: f64, max: f64) -> String {
     if (min - max).abs() < 1e-9 {
         format!("{} credits", credit_number(min))
     } else {
-        format!("{}–{} credits", credit_number(min), credit_number(max))
+        format!("{}-{} credits", credit_number(min), credit_number(max))
     }
 }
 

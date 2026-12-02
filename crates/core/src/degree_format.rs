@@ -169,7 +169,7 @@ pub fn normalize_line(line: &str) -> String {
         }
     }
     let text = text.trim().to_string();
-    let bullets = ['-', '•', '–', '—'];
+    let bullets = ['-', '•', '\u{2013}', '\u{2014}'];
     if text.chars().next().is_some_and(|c| bullets.contains(&c)) && !is_separator(&text) {
         return text.trim_start_matches(bullets).trim().to_string();
     }

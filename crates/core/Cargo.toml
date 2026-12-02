@@ -3,6 +3,7 @@ name = "termorganize-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "On-device catalog, search, schedules, and degree audit for Term Organize"
 publish = false
 

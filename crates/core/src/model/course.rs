@@ -140,7 +140,7 @@ pub fn credit_label(min: f64, max: f64) -> String {
     let text = if (min - max).abs() < 1e-9 {
         credit_number(min)
     } else {
-        format!("{}–{}", credit_number(min), credit_number(max))
+        format!("{}-{}", credit_number(min), credit_number(max))
     };
     let word = if (max - 1.0).abs() < 1e-9 && (min - 1.0).abs() < 1e-9 {
         "credit"

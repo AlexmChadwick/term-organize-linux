@@ -483,12 +483,12 @@ fn editionURLsFollowTheSite() {
     assert_eq!(editions.url(CatalogYear::new(2031), path), "https://catalog.northeastern.edu/undergraduate/computer-information-science/computer-science/bscs/");
     assert_eq!(editions.url(CatalogYear::new(2030), path), "https://catalog.northeastern.edu/archive/2030-2031/undergraduate/computer-information-science/computer-science/bscs/");
     assert_eq!(
-        CatalogYear::parse("2030–2031"),
+        CatalogYear::parse("2030\u{2013}2031"),
         Some(CatalogYear::new(2030))
     );
     assert_eq!(
         CatalogYear::parse("2030-31").unwrap().to_string(),
-        "2030–2031"
+        "2030-2031"
     );
     assert_eq!(CatalogYear::containing(2040, 6), CatalogYear::new(2039));
     assert_eq!(CatalogYear::containing(2040, 10), CatalogYear::new(2040));

@@ -3,6 +3,7 @@ name = "termorganize"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Term Organize for GNOME"
 publish = false
 

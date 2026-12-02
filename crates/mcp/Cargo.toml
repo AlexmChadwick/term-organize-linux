@@ -3,6 +3,7 @@ name = "term-organize-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Local MCP server for the Term Organize catalogs and degree plans"
 publish = false
 

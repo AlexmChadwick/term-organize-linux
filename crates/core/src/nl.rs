@@ -592,7 +592,7 @@ impl InterpretError {
         match self {
             Self::Empty => "Describe the schedule you want first.",
             Self::TooLong => "That’s a lot to read at once. Try describing the most important things in a few sentences.",
-            Self::NothingFound => "Couldn’t find any schedule wishes in that. Try mentioning times, days or commitments, like “no classes before 10” or “work Tuesdays 1–5”.",
+            Self::NothingFound => "Couldn’t find any schedule wishes in that. Try mentioning times, days or commitments, like “no classes before 10” or “work Tuesdays 1-5”.",
         }
     }
 }
@@ -742,8 +742,8 @@ fn find_blocks(text: &str) -> Vec<DraftBlock> {
     )
     .unwrap();
     let mut blocks = Vec::new();
-    // "robotics club Tuesdays and Thursdays 6–8pm"
-    let range = regex::Regex::new(r"(?i)(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)\s*[–—-]\s*(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)").unwrap();
+    // "robotics club Tuesdays and Thursdays 6-8pm"
+    let range = regex::Regex::new(r"(?i)(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)\s*[\x{2013}\x{2014}-]\s*(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)").unwrap();
     if let Some(m) = range.captures(&lower) {
         let mut days = Vec::new();
         let start = m.get(0).map(|c| c.start()).unwrap_or(0);
@@ -853,7 +853,7 @@ impl AssistantFailure {
             Self::UnsupportedLanguage => "Apple Intelligence can’t read that language yet. Try English, or fill in the survey yourself.".into(),
             Self::Busy => "Apple Intelligence is busy right now. Try again in a moment.".into(),
             Self::TimedOut => "Apple Intelligence took too long. Try a shorter description, or fill in the survey yourself.".into(),
-            Self::NothingFound => "Couldn’t find any schedule wishes in that. Try mentioning times, days or commitments, like “no classes before 10” or “work Tuesdays 1–5”.".into(),
+            Self::NothingFound => "Couldn’t find any schedule wishes in that. Try mentioning times, days or commitments, like “no classes before 10” or “work Tuesdays 1-5”.".into(),
             Self::Failed(_) => "Something went wrong reading that. Try again, or fill in the survey yourself.".into(),
         }
     }

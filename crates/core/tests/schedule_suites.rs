@@ -4111,17 +4111,14 @@ fn blockedTimesReadAsTheyAreConfigured() {
         18 * 60,
         20 * 60,
     );
-    assert_eq!(item.list_detail(), "Tue, Thu 6:00 \u{2013} 8:00 PM");
+    assert_eq!(item.list_detail(), "Tue, Thu 6:00 - 8:00 PM");
     item.strength = PreferenceStrength::Preferred;
     assert_eq!(
         item.list_detail(),
-        "Tue, Thu 6:00 \u{2013} 8:00 PM \u{00b7} If I must"
+        "Tue, Thu 6:00 - 8:00 PM \u{00b7} If I must"
     );
     item.is_enabled = false;
-    assert_eq!(
-        item.list_detail(),
-        "Tue, Thu 6:00 \u{2013} 8:00 PM \u{00b7} Off"
-    );
+    assert_eq!(item.list_detail(), "Tue, Thu 6:00 - 8:00 PM \u{00b7} Off");
     assert_eq!(
         BlockedTime {
             id: Uuid::new_v4(),

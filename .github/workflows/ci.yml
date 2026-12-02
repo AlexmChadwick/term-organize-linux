@@ -9,6 +9,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check tracked files for Unicode dashes
+        shell: bash
+        run: |
+          # Add exact pathspec exclusions here only for documented byte-for-byte upstream data.
+          # Use ':(top,exclude,literal)path/to/file' for each exception. There are none today.
+          exclusions=()
+
+          if git grep -nP '[\x{2013}\x{2014}\x{2212}]' -- . "${exclusions[@]}"; then
+            echo 'Tracked files contain U+2013, U+2014, or U+2212.' >&2
+            exit 1
+          else
+            status=$?
+            if [[ "$status" -ne 1 ]]; then
+              exit "$status"
+            fi
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
