@@ -6,7 +6,7 @@ Unofficial Northeastern course search, schedule builder, and degree-plan checker
 
 Course information is copyright Northeastern University. This program is free software under the GNU Affero General Public License, version 3 only (`AGPL-3.0-only`). The license text is [`LICENSE`](LICENSE). Attribution and the SearchNEU derivation are in [`NOTICE.md`](NOTICE.md).
 
-The notices in the app call this an independent Linux adaptation of [SearchNEU](https://github.com/sandboxnu/searchneu). The source offer in the app points at <https://github.com/AlexmChadwick/Northeastern-Term-Organize>.
+The notices in the app call this an independent Linux adaptation of [SearchNEU](https://github.com/sandboxnu/searchneu). The source offer in the app points at <https://github.com/AlexmChadwick/term-organize-linux>.
 
 ## Privacy
 
