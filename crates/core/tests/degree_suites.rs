@@ -3810,6 +3810,7 @@ fn newPlanDraftCopiesTheLatestPlanAndAddsSchedules() {
         term_code: "202730".into(),
         courses: vec![
             PlanCourse {
+                id: uuid::Uuid::new_v4(),
                 key: key("CS 3650"),
                 is_required: true,
                 excluded_crns: HashSet::new(),
@@ -3820,6 +3821,7 @@ fn newPlanDraftCopiesTheLatestPlanAndAddsSchedules() {
                 credits: None,
             },
             PlanCourse {
+                id: uuid::Uuid::new_v4(),
                 key: key("MATH 2331"),
                 is_required: true,
                 excluded_crns: HashSet::new(),

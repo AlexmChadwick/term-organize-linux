@@ -681,11 +681,22 @@ pub fn schedule_for_semester(
     if rows.is_empty() {
         return None;
     }
-    if let Some(index) = data
-        .plans
-        .iter()
-        .position(|plan| plan.term_code == term_code && schedule_rows_match(plan, &rows))
-    {
+    let row_ids: HashSet<Uuid> = rows.iter().map(|row| row.id).collect();
+    let matching = data.plans.iter().filter(|plan| plan.term_code == term_code);
+    let linked = matching.clone().find(|plan| {
+        let mut links = plan
+            .courses
+            .iter()
+            .filter_map(|row| row.degree_row_id)
+            .peekable();
+        links.peek().is_some() && links.all(|id| row_ids.contains(&id))
+    });
+    if let Some(existing) = linked.or_else(|| {
+        matching
+            .filter(|plan| plan.courses.iter().all(|row| row.degree_row_id.is_none()))
+            .find(|plan| schedule_rows_match(plan, &rows))
+    }) {
+        let index = data.plans.iter().position(|plan| plan.id == existing.id)?;
         sync_degree_rows(&mut data.plans[index], &rows);
         return Some(SemesterSchedule {
             plan: data.plans[index].clone(),
@@ -751,49 +762,73 @@ fn schedule_rows_match(plan: &SchedulePlan, rows: &[&DegreePlanCourse]) -> bool 
     left == right
 }
 
-/// Copies each degree-plan row onto the schedule. A repeated subject and number
-/// stays a second row. A pin is copied only when the degree row has one.
+/// Copies each degree-plan row while preserving schedule pins and row settings.
 fn sync_degree_rows(schedule: &mut SchedulePlan, rows: &[&DegreePlanCourse]) {
     let mut used = HashSet::new();
+    let mut claimed: HashSet<String> = schedule
+        .courses
+        .iter()
+        .filter_map(|row| chosen_crn(row.pinned_crn.as_deref()).map(str::to_string))
+        .collect();
     for course in rows {
-        let Some(key) = course.key.clone() else {
+        let Some(key) = course.key.as_ref() else {
             continue;
         };
-        let pin = chosen_crn(course.crn.as_deref()).map(str::to_string);
-        let index = match_schedule_row(schedule, course.id, &key, pin.as_deref(), &used);
-        if index < 0 {
+        let pin = chosen_crn(course.crn.as_deref());
+        let index = match_schedule_row(schedule, course.id, key, pin, &used).unwrap_or_else(|| {
             let color = schedule.next_color_index();
             schedule.courses.push(PlanCourse {
-                key,
+                id: Uuid::new_v4(),
+                key: key.clone(),
                 is_required: true,
                 excluded_crns: HashSet::new(),
                 color_index: color,
-                pinned_crn: pin.clone(),
-                degree_row_id: Some(course.id),
-                credits: Some(course.credits),
+                pinned_crn: None,
+                degree_row_id: None,
+                credits: None,
             });
-            if let Some(pin) = pin {
-                if !schedule.selected_crns.iter().any(|item| item == &pin) {
-                    schedule.selected_crns.push(pin);
-                }
-            }
-            continue;
-        }
-        let index = index as usize;
+            schedule.courses.len() - 1
+        });
         used.insert(index);
         let row = &mut schedule.courses[index];
         row.degree_row_id = Some(course.id);
         row.credits = Some(course.credits);
-        if pin.is_none() || chosen_crn(row.pinned_crn.as_deref()) == pin.as_deref() {
-            continue;
-        }
-        row.pinned_crn = pin.clone();
-        if let Some(pin) = pin {
-            if !schedule.selected_crns.iter().any(|item| item == &pin) {
-                schedule.selected_crns.push(pin);
+        if chosen_crn(row.pinned_crn.as_deref()).is_none() {
+            if let Some(pin) = pin.filter(|pin| claimed.insert((*pin).to_string())) {
+                row.pinned_crn = Some(pin.to_string());
+                if !schedule
+                    .selected_crns
+                    .iter()
+                    .any(|selected| selected == pin)
+                {
+                    schedule.selected_crns.push(pin.to_string());
+                }
             }
         }
     }
+}
+
+/// A linked degree row can request a section already held by another schedule row.
+pub fn conflicting_degree_pin<'a>(
+    schedule: &SchedulePlan,
+    row: &PlanCourse,
+    plans: &'a [DegreePlan],
+) -> Option<&'a str> {
+    let id = row.degree_row_id?;
+    let degree_row = plans
+        .iter()
+        .flat_map(|plan| {
+            plan.completed
+                .iter()
+                .chain(plan.terms.iter().flat_map(|term| &term.courses))
+        })
+        .find(|degree_row| degree_row.id == id)?;
+    let pin = chosen_crn(degree_row.crn.as_deref())?;
+    (chosen_crn(row.pinned_crn.as_deref()) != Some(pin)
+        && schedule.courses.iter().any(|other| {
+            other.id != row.id && chosen_crn(other.pinned_crn.as_deref()) == Some(pin)
+        }))
+    .then_some(pin)
 }
 
 fn match_schedule_row(
@@ -802,23 +837,23 @@ fn match_schedule_row(
     key: &CourseKey,
     pin: Option<&str>,
     used: &HashSet<usize>,
-) -> isize {
+) -> Option<usize> {
     for (index, row) in schedule.courses.iter().enumerate() {
         if !used.contains(&index) && row.degree_row_id == Some(degree_row_id) {
-            return index as isize;
+            return Some(index);
         }
     }
-    let mut open = -1isize;
+    let mut open = None;
     for (index, row) in schedule.courses.iter().enumerate() {
         if used.contains(&index) || &row.key != key || row.degree_row_id.is_some() {
             continue;
         }
         let existing = chosen_crn(row.pinned_crn.as_deref());
         if pin.is_some() && existing == pin {
-            return index as isize;
+            return Some(index);
         }
-        if existing.is_none() && open < 0 {
-            open = index as isize;
+        if existing.is_none() && open.is_none() {
+            open = Some(index);
         }
     }
     open
@@ -883,7 +918,7 @@ fn set_degree_row_credits(plan: &mut DegreePlan, id: Uuid, credits: f64) {
 /// Which row the user edited. The linked row on the other side gets the same value.
 pub enum CreditEdit {
     DegreeRow(Uuid),
-    ScheduleRow { plan: Uuid, index: usize },
+    ScheduleRow { plan: Uuid, row_id: Uuid },
 }
 
 /// Writes the chosen credits on one row and on the row it is linked to.
@@ -903,12 +938,12 @@ pub fn set_chosen_credits(data: &mut UserData, edit: CreditEdit, credits: f64) {
                 }
             }
         }
-        CreditEdit::ScheduleRow { plan, index } => {
+        CreditEdit::ScheduleRow { plan, row_id } => {
             let link = {
                 let Some(schedule) = data.plans.iter_mut().find(|item| item.id == plan) else {
                     return;
                 };
-                let Some(row) = schedule.courses.get_mut(index) else {
+                let Some(row) = schedule.courses.iter_mut().find(|row| row.id == row_id) else {
                     return;
                 };
                 row.credits = Some(credits);

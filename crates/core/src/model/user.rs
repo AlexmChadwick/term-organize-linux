@@ -102,6 +102,8 @@ pub const PALETTE_COUNT: usize = 10;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanCourse {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
     pub key: CourseKey,
     #[serde(default = "yes")]
     pub is_required: bool,
@@ -476,6 +478,7 @@ impl UserData {
         }
         let color_index = plan.next_color_index();
         plan.courses.push(PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key,
             is_required: true,
             excluded_crns: HashSet::new(),

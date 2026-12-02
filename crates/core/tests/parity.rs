@@ -871,6 +871,7 @@ fn prerequisite_summaries_and_autofill() {
         term_code: "202730".into(),
         courses: vec![
             PlanCourse {
+                id: uuid::Uuid::new_v4(),
                 key: CourseKey::parse("CS 3650").unwrap(),
                 is_required: true,
                 excluded_crns: HashSet::new(),
@@ -881,6 +882,7 @@ fn prerequisite_summaries_and_autofill() {
                 credits: None,
             },
             PlanCourse {
+                id: uuid::Uuid::new_v4(),
                 key: CourseKey::parse("MATH 2331").unwrap(),
                 is_required: true,
                 excluded_crns: HashSet::new(),

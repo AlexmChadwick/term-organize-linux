@@ -102,6 +102,7 @@ fn counted_ids(audit: &DegreeAudit) -> Vec<String> {
 
 fn schedule_row(credits: Option<f64>, pin: Option<&str>) -> PlanCourse {
     PlanCourse {
+        id: uuid::Uuid::new_v4(),
         key: key(),
         is_required: true,
         excluded_crns: HashSet::new(),
@@ -260,11 +261,12 @@ fn schedule_and_degree_rows_keep_each_copy_in_sync() {
     assert_eq!(again.plan.courses.len(), 2);
 
     let schedule_id = data.plans[0].id;
+    let row_id = data.plans[0].courses[1].id;
     planlogic::set_chosen_credits(
         &mut data,
         CreditEdit::ScheduleRow {
             plan: schedule_id,
-            index: 1,
+            row_id,
         },
         6.0,
     );
@@ -281,7 +283,7 @@ fn schedule_and_degree_rows_keep_each_copy_in_sync() {
         &mut data,
         CreditEdit::ScheduleRow {
             plan: schedule_id,
-            index: 1,
+            row_id,
         },
         7.4,
     );

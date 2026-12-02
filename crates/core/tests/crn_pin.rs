@@ -70,6 +70,7 @@ fn plan_with(keys: &[&str], selected: &[&str]) -> SchedulePlan {
     };
     for (offset, code) in keys.iter().enumerate() {
         plan.courses.push(PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: CourseKey::parse(code).unwrap(),
             is_required: true,
             excluded_crns: HashSet::new(),
@@ -176,7 +177,7 @@ fn two_rows_claim_distinct_crns() {
 }
 
 #[test]
-fn removing_one_topic_leaves_the_other_pin() {
+fn removing_the_second_legacy_row_leaves_the_first_row_intact() {
     let catalog = index(
         serde_json::json!([course("CS", "5976", "Special Topics", 4.0, true)]),
         serde_json::json!([
@@ -193,8 +194,10 @@ fn removing_one_topic_leaves_the_other_pin() {
         true,
     );
     schedule::update_plan(&mut data, plan.id, |plan| {
-        plan.courses[0].pinned_crn = Some("44444".into());
+        plan.courses[0].is_required = false;
+        plan.courses[0].color_index = 7;
         plan.courses.push(PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: CourseKey::parse("CS 5976").unwrap(),
             is_required: true,
             excluded_crns: HashSet::new(),
@@ -205,16 +208,29 @@ fn removing_one_topic_leaves_the_other_pin() {
         });
         plan.selected_crns = vec!["44444".into(), "55555".into()];
     });
-    schedule::remove_plan_course(
-        &mut data,
-        plan.id,
-        &CourseKey::parse("CS 5976").unwrap(),
-        Some(&catalog),
-    );
+    let saved = schedule::plan_by_id(&data, plan.id).unwrap();
+    let mut legacy = serde_json::to_value(saved).unwrap();
+    for row in legacy["courses"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("id");
+    }
+    let loaded: SchedulePlan = serde_json::from_value(legacy).unwrap();
+    let first = loaded.courses[0].clone();
+    let second_id = loaded.courses[1].id;
+    assert_ne!(first.id, second_id);
+    let serialized = serde_json::to_string(&loaded).unwrap();
+    let loaded: SchedulePlan = serde_json::from_str(&serialized).unwrap();
+    schedule::update_plan(&mut data, plan.id, |plan| *plan = loaded);
+    let removal = schedule::remove_plan_row(&mut data, plan.id, second_id, Some(&catalog))
+        .expect("second row remains addressable after reload");
+    assert_eq!(removal.course.id, second_id);
     let after = schedule::plan_by_id(&data, plan.id).unwrap();
     assert_eq!(after.courses.len(), 1);
-    assert_eq!(after.courses[0].pinned_crn.as_deref(), Some("55555"));
-    assert_eq!(after.selected_crns, vec!["55555".to_string()]);
+    assert_eq!(after.courses[0], first);
+    assert_eq!(after.selected_crns, ["44444"]);
+    assert_eq!(
+        schedule::pinned_sections(after, Some(&catalog))[0][0].crn,
+        "44444"
+    );
 }
 
 #[test]

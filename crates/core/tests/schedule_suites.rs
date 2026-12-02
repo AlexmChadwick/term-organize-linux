@@ -247,6 +247,7 @@ fn plan_with(codes: &[&str], selected: &[&str]) -> SchedulePlan {
     let mut plan = empty_plan("Plan A", "202710");
     for (offset, code_text) in codes.iter().enumerate() {
         plan.courses.push(PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: code(code_text),
             is_required: true,
             excluded_crns: HashSet::new(),
@@ -1182,6 +1183,7 @@ fn unknownAndDamagedValuesFallBackInsteadOfFailing() {
 fn plansSavedBeforePreferencesExistStillLoad() {
     let mut plan = empty_plan("Plan A", "202730");
     plan.courses = vec![PlanCourse {
+        id: uuid::Uuid::new_v4(),
         key: key("CS", "3000"),
         is_required: true,
         excluded_crns: HashSet::new(),
@@ -3396,6 +3398,7 @@ fn campusesInstructorsAndCreditsComeFromThePlansCourses() {
     let mut plan = empty_plan("Plan", "202710");
     plan.courses = vec![
         PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: key("CS", "3000"),
             is_required: true,
             excluded_crns: HashSet::new(),
@@ -3406,6 +3409,7 @@ fn campusesInstructorsAndCreditsComeFromThePlansCourses() {
             credits: None,
         },
         PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: key("MATH", "2331"),
             is_required: false,
             excluded_crns: HashSet::new(),
@@ -3449,6 +3453,7 @@ fn excludedSectionsDontOfferTheirInstructors() {
     let course_key = key("CS", "3000");
     let mut plan = empty_plan("Plan", "202710");
     plan.courses = vec![PlanCourse {
+        id: uuid::Uuid::new_v4(),
         key: course_key.clone(),
         is_required: true,
         excluded_crns: HashSet::new(),

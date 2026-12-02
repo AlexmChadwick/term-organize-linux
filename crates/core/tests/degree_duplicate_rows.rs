@@ -105,6 +105,7 @@ fn counted_ids(audit: &DegreeAudit) -> Vec<String> {
 
 fn schedule_row(code: &str, pin: Option<&str>) -> PlanCourse {
     PlanCourse {
+        id: uuid::Uuid::new_v4(),
         key: CourseKey::parse(code).unwrap(),
         is_required: true,
         excluded_crns: HashSet::new(),
@@ -311,6 +312,59 @@ fn opening_a_semester_copies_every_row_and_only_real_pins() {
     assert_eq!(again.plan.id, first.plan.id);
     assert_eq!(data.plans.len(), 1);
     assert_eq!(again.plan.courses.len(), 2);
+}
+
+#[test]
+fn syncing_reserves_existing_pins_before_assigning_incoming_pins() {
+    let mut degree = plan_with(vec![seminar("Seminar", None), seminar("Seminar", None)]);
+    let mut data = UserData::default();
+    let opened = planlogic::schedule_for_semester(&mut data, &degree.terms[0], "202710").unwrap();
+    let first_id = opened.plan.courses[0].id;
+    let second_id = opened.plan.courses[1].id;
+
+    data.plans[0].courses[1].pinned_crn = Some("11111".into());
+    data.plans[0].selected_crns = vec!["11111".into()];
+    degree.terms[0].courses[0].crn = Some("11111".into());
+    degree.terms[0].courses[1].crn = Some("22222".into());
+    let synced = planlogic::schedule_for_semester(&mut data, &degree.terms[0], "202710").unwrap();
+
+    assert!(!synced.is_new);
+    assert_eq!(synced.plan.id, opened.plan.id);
+    assert_eq!(synced.plan.courses.len(), 2);
+    let [first, second] = &synced.plan.courses[..] else {
+        panic!("expected two schedule rows");
+    };
+    assert_eq!(first.id, first_id);
+    assert_eq!(first.pinned_crn, None);
+    assert_eq!(second.id, second_id);
+    assert_eq!(second.pinned_crn.as_deref(), Some("11111"));
+    assert_eq!(synced.plan.selected_crns, ["11111"]);
+    assert_eq!(
+        planlogic::conflicting_degree_pin(&synced.plan, first, &[degree]),
+        Some("11111")
+    );
+}
+
+#[test]
+fn syncing_two_degree_rows_with_the_same_crn_keeps_both_rows() {
+    let degree = plan_with(vec![
+        seminar("Seminar", Some("11111")),
+        seminar("Seminar", Some("11111")),
+    ]);
+    let mut data = UserData::default();
+    let opened = planlogic::schedule_for_semester(&mut data, &degree.terms[0], "202710").unwrap();
+    let reopened = planlogic::schedule_for_semester(&mut data, &degree.terms[0], "202710").unwrap();
+
+    assert!(!reopened.is_new);
+    assert_eq!(reopened.plan, opened.plan);
+    assert_eq!(opened.plan.courses.len(), 2);
+    assert_eq!(opened.plan.courses[0].pinned_crn.as_deref(), Some("11111"));
+    assert_eq!(opened.plan.courses[1].pinned_crn, None);
+    assert_eq!(opened.plan.selected_crns, ["11111"]);
+    assert_eq!(
+        planlogic::conflicting_degree_pin(&opened.plan, &opened.plan.courses[1], &[degree]),
+        Some("11111")
+    );
 }
 
 #[test]

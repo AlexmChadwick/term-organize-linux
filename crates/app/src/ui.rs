@@ -2241,15 +2241,16 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     course_list.set_selection_mode(gtk::SelectionMode::Single);
     course_list.set_activate_on_single_click(false);
     attach_schedule_drop(&course_list, shell);
-    let course_keys: Rc<Vec<String>> = Rc::new(
+    let course_rows = Rc::new(
         snapshot
             .courses
             .iter()
-            .map(|course| course.key.clone())
-            .collect(),
+            .map(|course| (course.id, course.key.clone()))
+            .collect::<Vec<_>>(),
     );
-    let schedule_id = snapshot.plan.as_ref().map(|plan| plan.id);
+    let schedule_id = snapshot.plan.as_ref().unwrap().id;
     for course in &snapshot.courses {
+        let row_id = course.id;
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(6);
         row.set_margin_bottom(6);
@@ -2264,8 +2265,12 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         )));
         label.set_xalign(0.0);
         text.append(&label);
-        if let (Some(plan_id), Some((value, low, high))) = (schedule_id, course.credits) {
-            let index = course.index;
+        if let Some(pin) = &course.conflicting_pin {
+            text.append(&dim_label(&format!(
+                "Degree plan CRN {pin} is pinned to another row."
+            )));
+        }
+        if let Some((value, low, high)) = course.credits {
             let shell_spin = shell.clone();
             text.append(&gap::credit_spin(low, high, value, move |chosen| {
                 {
@@ -2274,8 +2279,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                     planlogic::set_chosen_credits(
                         &mut state.data,
                         planlogic::CreditEdit::ScheduleRow {
-                            plan: plan_id,
-                            index,
+                            plan: schedule_id,
+                            row_id,
                         },
                         chosen,
                     );
@@ -2291,8 +2296,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&text);
         let remove = gtk::Button::with_label("Remove");
         let shell_remove = shell.clone();
-        let key_remove = course.key.clone();
-        remove.connect_clicked(move |_| remove_plan_course(&shell_remove, &key_remove));
+        remove.connect_clicked(move |_| remove_plan_course(&shell_remove, schedule_id, row_id));
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
         item.set_child(Some(&row));
@@ -2316,8 +2320,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 }),
                 menu_action("Remove", {
                     let shell = shell.clone();
-                    let key = key_menu;
-                    move || remove_plan_course(&shell, &key)
+                    move || remove_plan_course(&shell, schedule_id, row_id)
                 }),
             ],
         );
@@ -2325,11 +2328,11 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     }
     course_list.connect_row_activated({
         let shell = shell.clone();
-        let course_keys = course_keys.clone();
+        let course_rows = course_rows.clone();
         move |_, row| {
-            if let Some(key) = course_keys
+            if let Some(key) = course_rows
                 .get(row.index() as usize)
-                .and_then(|key| CourseKey::parse(key))
+                .and_then(|(_, key)| CourseKey::parse(key))
             {
                 gap::open_course_window(&shell, &key);
             }
@@ -2338,8 +2341,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     attach_delete_key(&course_list, {
         let shell = shell.clone();
         Rc::new(move |index| {
-            if let Some(key) = course_keys.get(index as usize) {
-                remove_plan_course(&shell, key);
+            if let Some((row_id, _)) = course_rows.get(index as usize) {
+                remove_plan_course(&shell, schedule_id, *row_id);
             }
         })
     });
@@ -2435,7 +2438,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
 }
 
 struct ScheduleCourseLine {
-    index: usize,
+    id: Uuid,
+    conflicting_pin: Option<String>,
     key: String,
     required: bool,
     /// Chosen value, low, and high for a variable-credit row.
@@ -2498,8 +2502,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         .map(|p| {
             p.courses
                 .iter()
-                .enumerate()
-                .map(|(index, course)| {
+                .map(|course| {
                     let credits = state.index.course(&course.key).and_then(|listed| {
                         if !listed.is_variable_credit() {
                             return None;
@@ -2512,7 +2515,13 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
                         ))
                     });
                     ScheduleCourseLine {
-                        index,
+                        id: course.id,
+                        conflicting_pin: planlogic::conflicting_degree_pin(
+                            p,
+                            course,
+                            &state.data.degree_plans,
+                        )
+                        .map(str::to_string),
                         key: course.key.to_string(),
                         required: course.is_required,
                         credits,
@@ -3629,6 +3638,7 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                 let color = plan.next_color_index();
                 let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
                 plan.courses.push(PlanCourse {
+                    id: uuid::Uuid::new_v4(),
                     key: key.clone(),
                     is_required: true,
                     excluded_crns: HashSet::new(),
@@ -3651,17 +3661,17 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
     toast(shell, &format!("Added {key}"));
 }
 
-fn remove_plan_course(shell: &Rc<RefCell<Shell>>, key: &str) {
+fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let Some(id) = current_plan_id(&state) else {
+        let State { data, index, .. } = &mut *state;
+        if schedule::remove_plan_row(data, plan_id, row_id, Some(index)).is_none() {
             return;
-        };
-        if let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) {
-            plan.courses.retain(|c| c.key.to_string() != key);
-            plan.updated_at = now_secs();
         }
+        schedule::update_plan(&mut state.data, plan_id, |plan| {
+            plan.updated_at = now_secs()
+        });
         state.generated.clear();
         persist(&mut state);
     }

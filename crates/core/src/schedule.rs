@@ -3859,6 +3859,11 @@ pub fn pinned_sections(
         return vec![Vec::new(); plan.courses.len()];
     };
     let mut claimed = HashSet::new();
+    let explicit_pins: HashSet<&str> = plan
+        .courses
+        .iter()
+        .filter_map(|row| crate::planlogic::chosen_crn(row.pinned_crn.as_deref()))
+        .collect();
     let mut rows = Vec::with_capacity(plan.courses.len());
     for (row_index, course) in plan.courses.iter().enumerate() {
         if let Some(crn) = crate::planlogic::chosen_crn(course.pinned_crn.as_deref()) {
@@ -3881,7 +3886,7 @@ pub fn pinned_sections(
             .count();
         let mut selected = Vec::new();
         for crn in &plan.selected_crns {
-            if claimed.contains(crn) {
+            if claimed.contains(crn) || explicit_pins.contains(crn.as_str()) {
                 continue;
             }
             let Some(section) = index.section_crn(crn) else {
@@ -4980,6 +4985,7 @@ pub fn add_course(
     }
     let color = plan.next_color_index();
     plan.courses.push(PlanCourse {
+        id: uuid::Uuid::new_v4(),
         key,
         is_required: required,
         excluded_crns: HashSet::new(),
@@ -5033,9 +5039,28 @@ pub fn remove_plan_course(
     key: &CourseKey,
     index: Option<&crate::index::CatalogIndex>,
 ) -> Option<CourseRemoval> {
-    let plan = data.plans.iter().find(|plan| plan.id == plan_id)?.clone();
-    let resolved = ResolvedPlan::resolve(&plan, index);
-    let entry = resolved.entries.iter().find(|entry| entry.key() == key)?;
+    let row_id = data
+        .plans
+        .iter()
+        .find(|plan| plan.id == plan_id)?
+        .courses
+        .iter()
+        .find(|course| &course.key == key)?
+        .id;
+    remove_plan_row(data, plan_id, row_id, index)
+}
+
+pub fn remove_plan_row(
+    data: &mut UserData,
+    plan_id: uuid::Uuid,
+    row_id: uuid::Uuid,
+    index: Option<&crate::index::CatalogIndex>,
+) -> Option<CourseRemoval> {
+    let plan = data.plans.iter_mut().find(|plan| plan.id == plan_id)?;
+    let position = plan.courses.iter().position(|course| course.id == row_id)?;
+    let resolved = ResolvedPlan::resolve(plan, index);
+    let entry = &resolved.entries[position];
+    let key = entry.key();
     let topics = entry
         .course
         .as_ref()
@@ -5045,32 +5070,30 @@ pub fn remove_plan_course(
         .iter()
         .filter(|course| &course.key == key)
         .count();
-    let mut crns = HashSet::new();
-    if topics || rows > 1 {
-        for section in &entry.selected {
-            crns.insert(section.crn.clone());
-        }
-        if let Some(pin) = &entry.plan_course.pinned_crn {
-            crns.insert(pin.clone());
-        }
+    let mut crns = if topics || rows > 1 {
+        HashSet::new()
     } else {
-        crns = entry.course_crns();
-        for section in &entry.selected {
-            crns.insert(section.crn.clone());
+        entry.course_crns()
+    };
+    crns.extend(entry.selected.iter().map(|section| section.crn.clone()));
+    if let Some(pin) = &entry.plan_course.pinned_crn {
+        crns.insert(pin.clone());
+    }
+    for other in resolved
+        .entries
+        .iter()
+        .filter(|other| other.plan_course.id != row_id)
+    {
+        if let Some(pin) = &other.plan_course.pinned_crn {
+            crns.remove(pin);
         }
-        if let Some(index) = index {
-            for section in index.sections_for(key) {
-                crns.insert(section.crn);
-            }
+        for section in &other.selected {
+            crns.remove(&section.crn);
         }
     }
     let removal = CourseRemoval {
-        course: entry.plan_course.clone(),
-        index: plan
-            .courses
-            .iter()
-            .position(|course| &course.key == key)
-            .unwrap_or(plan.courses.len()),
+        course: plan.courses.remove(position),
+        index: position,
         selected_crns: plan
             .selected_crns
             .iter()
@@ -5084,12 +5107,14 @@ pub fn remove_plan_course(
             .cloned()
             .collect(),
     };
-    remove_course(data, plan_id, key, &crns.into_iter().collect::<Vec<_>>());
+    plan.selected_crns.retain(|crn| !crns.contains(crn));
+    plan.favorite_combinations
+        .retain(|combination| !combination.iter().any(|crn| crns.contains(crn)));
     Some(removal)
 }
 
 pub fn restore_removal(plan: &mut SchedulePlan, removal: &CourseRemoval) {
-    if plan.contains(&removal.course.key) {
+    if plan.courses.iter().any(|row| row.id == removal.course.id) {
         return;
     }
     let index = removal.index.min(plan.courses.len());
