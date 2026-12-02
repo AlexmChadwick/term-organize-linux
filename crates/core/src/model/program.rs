@@ -3,6 +3,9 @@
 use super::section::CourseKey;
 use serde::{Deserialize, Serialize};
 
+/// Dash characters accepted in year and credit ranges, as a regex character class.
+pub const DASH_CLASS: &str = r"[-\x{2013}\x{2014}\x{2212}]";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogYear {
@@ -14,7 +17,7 @@ impl CatalogYear {
         Self { start_year }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        let re = regex::Regex::new(r"(\d{4})\s*[-\x{2013}]\s*(\d{2,4})").ok()?;
+        let re = regex::Regex::new(&format!(r"(\d{{4}})\s*{}\s*(\d{{2,4}})", DASH_CLASS)).ok()?;
         let cap = re.captures(text)?;
         let start: i32 = cap[1].parse().ok()?;
         let end: i32 = cap[2].parse().ok()?;
@@ -429,5 +432,39 @@ impl CourseRange {
             );
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_year_parse_hyphen_minus() {
+        assert_eq!(CatalogYear::parse("2024-25"), Some(CatalogYear::new(2024)));
+    }
+
+    #[test]
+    fn catalog_year_parse_en_dash() {
+        assert_eq!(
+            CatalogYear::parse("2024\u{2013}25"),
+            Some(CatalogYear::new(2024))
+        );
+    }
+
+    #[test]
+    fn catalog_year_parse_em_dash() {
+        assert_eq!(
+            CatalogYear::parse("2024\u{2014}2025"),
+            Some(CatalogYear::new(2024))
+        );
+    }
+
+    #[test]
+    fn catalog_year_parse_minus_sign() {
+        assert_eq!(
+            CatalogYear::parse("2024\u{2212}25"),
+            Some(CatalogYear::new(2024))
+        );
     }
 }
