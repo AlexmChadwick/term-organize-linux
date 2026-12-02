@@ -7,7 +7,7 @@ version = "1.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["Term Organize contributors"]
-repository = "https://github.com/AlexmChadwick/Northeastern-Term-Organize"
+repository = "https://github.com/AlexmChadwick/term-organize-linux"
 
 [profile.release]
 lto = "thin"

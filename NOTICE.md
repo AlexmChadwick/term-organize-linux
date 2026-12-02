@@ -1,10 +1,10 @@
 # Notice
 
-**Term Organize** — an unofficial iPhone, iPad and Mac app for searching Northeastern
+**Term Organize** is an unofficial Linux app for searching Northeastern
 University courses, building class schedules, planning degrees, and getting seat alerts.
 
 Copyright (C) 2026 Term Organize contributors. Source code:
-<https://github.com/AlexmChadwick/Northeastern-Term-Organize>.
+<https://github.com/AlexmChadwick/term-organize-linux>.
 
 This program is free software: you can redistribute it and/or modify it under the terms
 of the GNU Affero General Public License as published by the Free Software Foundation,

@@ -29,7 +29,7 @@ pub fn is_northeastern_address(address: &str) -> bool {
 }
 
 /// Keep Northeastern addresses from a Banner field. Fields often list more than
-/// one address, separated by spaces, commas, or semicolons.
+/// one address, separated by spaces, commas (ASCII or fullwidth), or semicolons.
 pub fn retain_northeastern_addresses(field: &str) -> Option<String> {
     let kept: Vec<&str> = addresses_in(field)
         .into_iter()
@@ -184,16 +184,23 @@ fn tidy_gap(text: &str) -> String {
 /// is dropped from the candidate first.
 fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
+    let fullwidth_comma = "，".as_bytes();
     let mut spans = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'@' {
             let mut start = index;
-            while start > 0 && is_local_byte(bytes[start - 1]) {
+            while start > 0
+                && is_local_byte(bytes[start - 1])
+                && !bytes[..start].ends_with(fullwidth_comma)
+            {
                 start -= 1;
             }
             let mut end = index + 1;
-            while end < bytes.len() && !is_domain_delimiter(bytes[end]) {
+            while end < bytes.len()
+                && !is_domain_delimiter(bytes[end])
+                && !bytes[end..].starts_with(fullwidth_comma)
+            {
                 end += 1;
             }
             if prose && end > index + 1 && bytes[end - 1] == b'.' {
@@ -275,6 +282,28 @@ mod tests {
         assert!(!is_northeastern_address("x@va.gov"));
         assert!(!is_northeastern_address("x@notnortheastern.edu"));
         assert!(!is_northeastern_address("not an email"));
+    }
+
+    #[test]
+    fn fullwidth_commas_separate_addresses() {
+        let field = "ada@neu.edu，other@gmail.com，turing@northeastern.edu";
+        assert_eq!(
+            addresses_in(field),
+            ["ada@neu.edu", "other@gmail.com", "turing@northeastern.edu"]
+        );
+        assert_eq!(
+            retain_northeastern_addresses(field).as_deref(),
+            Some("ada@neu.edu turing@northeastern.edu")
+        );
+    }
+
+    #[test]
+    fn nfkc_fold_does_not_make_a_domain_eligible() {
+        let address = "ada@ｎｅｕ.edu";
+        assert_eq!(canonical_text(address), "ada@neu.edu");
+        assert_eq!(addresses_in(address), [address]);
+        assert!(retain_northeastern_addresses(address).is_none());
+        assert!(!violations(&record("ada@neu.edu", address)).is_empty());
     }
 
     #[test]

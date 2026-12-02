@@ -8,7 +8,7 @@ pub const LICENSE_NAME: &str = "GNU Affero General Public License v3.0";
 pub const LICENSE_GRANT: &str = "Term Organize is free software: you can redistribute it and modify it under the terms of the GNU Affero General Public License, version 3, as published by the Free Software Foundation.";
 pub const NO_WARRANTY: &str = "This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.";
 pub const LICENSE_NOTICE: &str = "You should have received a copy of the GNU Affero General Public License along with this program. If not, see https://www.gnu.org/licenses/.";
-pub const SOURCE_CODE_URL: &str = "https://github.com/AlexmChadwick/Northeastern-Term-Organize";
+pub const SOURCE_CODE_URL: &str = "https://github.com/AlexmChadwick/term-organize-linux";
 pub const UNOFFICIAL_NOTICE: &str =
     "Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.";
 pub const PLATFORM: &str = "Linux";
