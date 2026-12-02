@@ -52,10 +52,9 @@ copyright holder, the license, and the date and nature of the modification.
 
 The rest of the app (SwiftUI interface, widgets, storage, notifications, rooms, calendar
 export) is original work released under the same license. Some of it was designed after
-SearchNEU's features, including its course and rooms pages. For the on-device search in
-`NEUClassSearch/Services/SearchEngine.swift`, see
-`apps/searchneu/lib/catalog/use-catalog-search.ts` for the corresponding SearchNEU feature.
-These features were implemented independently.
+SearchNEU's features: the on-device search in `NEUClassSearch/Services/SearchEngine.swift`
+(compare `apps/searchneu/lib/catalog/use-catalog-search.ts`), the course page and the
+rooms page. These are independent implementations, not translations of SearchNEU's code.
 
 "SearchNEU" and "Sandbox" are names of their respective owners. This project is **not
 affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University**.
