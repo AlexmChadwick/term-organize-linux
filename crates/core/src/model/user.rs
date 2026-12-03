@@ -102,7 +102,8 @@ pub const PALETTE_COUNT: usize = 10;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanCourse {
-    #[serde(default = "Uuid::new_v4")]
+    /// Row identity within a schedule. Missing ids load as nil and are assigned by `SchedulePlan`.
+    #[serde(default = "Uuid::nil")]
     pub id: Uuid,
     pub key: CourseKey,
     #[serde(default = "yes")]
@@ -123,7 +124,7 @@ pub struct PlanCourse {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "SchedulePlanData")]
 pub struct SchedulePlan {
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,
@@ -147,7 +148,83 @@ pub struct SchedulePlan {
     pub updated_at: f64,
 }
 
+impl From<SchedulePlanData> for SchedulePlan {
+    fn from(d: SchedulePlanData) -> Self {
+        let mut plan = SchedulePlan {
+            id: d.id,
+            name: d.name,
+            term_code: d.term_code,
+            courses: d.courses,
+            selected_crns: d.selected_crns,
+            filters: d.filters,
+            preferences: d.preferences,
+            favorite_combinations: d.favorite_combinations,
+            is_primary: d.is_primary,
+            created_at: d.created_at,
+            updated_at: d.updated_at,
+        };
+        plan.normalize_row_ids();
+        plan
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchedulePlanData {
+    #[serde(default = "Uuid::new_v4")]
+    id: Uuid,
+    name: String,
+    term_code: String,
+    #[serde(default)]
+    courses: Vec<PlanCourse>,
+    #[serde(default)]
+    selected_crns: Vec<String>,
+    #[serde(default)]
+    filters: ScheduleFilters,
+    #[serde(default)]
+    preferences: Option<SchedulePreferences>,
+    #[serde(default)]
+    favorite_combinations: Vec<Vec<String>>,
+    #[serde(default)]
+    is_primary: bool,
+    #[serde(default)]
+    created_at: f64,
+    #[serde(default)]
+    updated_at: f64,
+}
+
+fn derived_row_id(plan: Uuid, position: u64, attempt: u64) -> Uuid {
+    // FNV-1a over the plan id, position and attempt, run twice for 16 bytes.
+    let mut bytes = [0u8; 16];
+    for (half, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ half as u64;
+        for byte in plan
+            .as_bytes()
+            .iter()
+            .copied()
+            .chain(position.to_le_bytes())
+            .chain(attempt.to_le_bytes())
+        {
+            hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        chunk.copy_from_slice(&hash.to_le_bytes());
+    }
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
 impl SchedulePlan {
+    /// Gives every row a unique id. Empty or repeated ids are reassigned from the
+    /// plan id and row position, so the same file always loads the same ids.
+    pub fn normalize_row_ids(&mut self) {
+        let mut seen = HashSet::new();
+        for (position, row) in self.courses.iter_mut().enumerate() {
+            let mut attempt = 0u64;
+            while row.id.is_nil() || !seen.insert(row.id) {
+                row.id = derived_row_id(self.id, position as u64, attempt);
+                attempt += 1;
+            }
+        }
+    }
     pub fn contains(&self, key: &CourseKey) -> bool {
         self.courses.iter().any(|c| &c.key == key)
     }

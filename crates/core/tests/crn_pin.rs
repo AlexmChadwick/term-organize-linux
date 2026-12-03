@@ -233,6 +233,79 @@ fn removing_the_second_legacy_row_leaves_the_first_row_intact() {
     );
 }
 
+fn plan_json_with_row_ids(ids: &[Option<&str>]) -> serde_json::Value {
+    let rows: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut row = serde_json::json!({
+                "key": {"subject": "CS", "number": "5976"},
+                "colorIndex": i,
+                "pinnedCrn": format!("{}", 44444 + i)
+            });
+            if let Some(id) = id {
+                row["id"] = serde_json::json!(id);
+            }
+            row
+        })
+        .collect();
+    serde_json::json!({
+        "id": "11111111-2222-4333-8444-555555555555",
+        "name": "Plan",
+        "termCode": "202710",
+        "courses": rows,
+        "selectedCRNs": ["44444", "44445"]
+    })
+}
+
+#[test]
+fn removing_the_second_duplicate_id_copy_removes_only_it() {
+    let same = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let loaded: SchedulePlan =
+        serde_json::from_value(plan_json_with_row_ids(&[Some(same), Some(same)])).unwrap();
+    assert_eq!(loaded.courses[0].id.to_string(), same);
+    assert_ne!(loaded.courses[0].id, loaded.courses[1].id);
+    let first = loaded.courses[0].clone();
+    let second_id = loaded.courses[1].id;
+    let mut data = UserData::default();
+    data.plans.push(loaded);
+    let plan_id = data.plans[0].id;
+    let removal = schedule::remove_plan_row(&mut data, plan_id, second_id, None)
+        .expect("second copy is addressable");
+    assert_eq!(removal.course.pinned_crn.as_deref(), Some("44445"));
+    let after = schedule::plan_by_id(&data, plan_id).unwrap();
+    assert_eq!(after.courses, [first]);
+}
+
+#[test]
+fn empty_and_repeated_row_ids_are_reassigned() {
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let ids = [
+        Some(nil),
+        Some(nil),
+        None,
+        Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+    ];
+    let loaded: SchedulePlan = serde_json::from_value(plan_json_with_row_ids(&ids)).unwrap();
+    let unique: HashSet<_> = loaded.courses.iter().map(|row| row.id).collect();
+    assert_eq!(unique.len(), 4);
+    assert!(loaded.courses.iter().all(|row| !row.id.is_nil()));
+    assert_eq!(
+        loaded.courses[3].id.to_string(),
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    );
+}
+
+#[test]
+fn legacy_row_ids_are_the_same_on_every_load() {
+    let json = plan_json_with_row_ids(&[None, None]);
+    let a: SchedulePlan = serde_json::from_value(json.clone()).unwrap();
+    let b: SchedulePlan = serde_json::from_value(json).unwrap();
+    let ids = |plan: &SchedulePlan| plan.courses.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(ids(&a), ids(&b));
+    assert_ne!(a.courses[0].id, a.courses[1].id);
+}
+
 #[test]
 fn duplicate_course_numbers_require_distinct_crns() {
     let key = CourseKey::parse("CS 5976").unwrap();
