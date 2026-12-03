@@ -216,12 +216,26 @@ impl SchedulePlan {
     /// Gives every row a unique id. Empty or repeated ids are reassigned from the
     /// plan id and row position, so the same file always loads the same ids.
     pub fn normalize_row_ids(&mut self) {
-        let mut seen = HashSet::new();
+        // Ids that stay: the first occurrence of each nonempty id. Collect them
+        // before reassigning so a new id never lands on a later row's kept id.
+        let mut used = HashSet::new();
+        let keep: Vec<bool> = self
+            .courses
+            .iter()
+            .map(|row| !row.id.is_nil() && used.insert(row.id))
+            .collect();
         for (position, row) in self.courses.iter_mut().enumerate() {
+            if keep[position] {
+                continue;
+            }
             let mut attempt = 0u64;
-            while row.id.is_nil() || !seen.insert(row.id) {
-                row.id = derived_row_id(self.id, position as u64, attempt);
+            loop {
+                let id = derived_row_id(self.id, position as u64, attempt);
                 attempt += 1;
+                if used.insert(id) {
+                    row.id = id;
+                    break;
+                }
             }
         }
     }
