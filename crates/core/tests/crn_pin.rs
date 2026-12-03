@@ -70,6 +70,7 @@ fn plan_with(keys: &[&str], selected: &[&str]) -> SchedulePlan {
     };
     for (offset, code) in keys.iter().enumerate() {
         plan.courses.push(PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: CourseKey::parse(code).unwrap(),
             is_required: true,
             excluded_crns: HashSet::new(),
@@ -176,7 +177,7 @@ fn two_rows_claim_distinct_crns() {
 }
 
 #[test]
-fn removing_one_topic_leaves_the_other_pin() {
+fn removing_the_second_legacy_row_leaves_the_first_row_intact() {
     let catalog = index(
         serde_json::json!([course("CS", "5976", "Special Topics", 4.0, true)]),
         serde_json::json!([
@@ -193,8 +194,10 @@ fn removing_one_topic_leaves_the_other_pin() {
         true,
     );
     schedule::update_plan(&mut data, plan.id, |plan| {
-        plan.courses[0].pinned_crn = Some("44444".into());
+        plan.courses[0].is_required = false;
+        plan.courses[0].color_index = 7;
         plan.courses.push(PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: CourseKey::parse("CS 5976").unwrap(),
             is_required: true,
             excluded_crns: HashSet::new(),
@@ -205,16 +208,102 @@ fn removing_one_topic_leaves_the_other_pin() {
         });
         plan.selected_crns = vec!["44444".into(), "55555".into()];
     });
-    schedule::remove_plan_course(
-        &mut data,
-        plan.id,
-        &CourseKey::parse("CS 5976").unwrap(),
-        Some(&catalog),
-    );
+    let saved = schedule::plan_by_id(&data, plan.id).unwrap();
+    let mut legacy = serde_json::to_value(saved).unwrap();
+    for row in legacy["courses"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("id");
+    }
+    let loaded: SchedulePlan = serde_json::from_value(legacy).unwrap();
+    let first = loaded.courses[0].clone();
+    let second_id = loaded.courses[1].id;
+    assert_ne!(first.id, second_id);
+    let serialized = serde_json::to_string(&loaded).unwrap();
+    let loaded: SchedulePlan = serde_json::from_str(&serialized).unwrap();
+    schedule::update_plan(&mut data, plan.id, |plan| *plan = loaded);
+    let removal = schedule::remove_plan_row(&mut data, plan.id, second_id, Some(&catalog))
+        .expect("second row remains addressable after reload");
+    assert_eq!(removal.course.id, second_id);
     let after = schedule::plan_by_id(&data, plan.id).unwrap();
     assert_eq!(after.courses.len(), 1);
-    assert_eq!(after.courses[0].pinned_crn.as_deref(), Some("55555"));
-    assert_eq!(after.selected_crns, vec!["55555".to_string()]);
+    assert_eq!(after.courses[0], first);
+    assert_eq!(after.selected_crns, ["44444"]);
+    assert_eq!(
+        schedule::pinned_sections(after, Some(&catalog))[0][0].crn,
+        "44444"
+    );
+}
+
+fn plan_json_with_row_ids(ids: &[Option<&str>]) -> serde_json::Value {
+    let rows: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut row = serde_json::json!({
+                "key": {"subject": "CS", "number": "5976"},
+                "colorIndex": i,
+                "pinnedCrn": format!("{}", 44444 + i)
+            });
+            if let Some(id) = id {
+                row["id"] = serde_json::json!(id);
+            }
+            row
+        })
+        .collect();
+    serde_json::json!({
+        "id": "11111111-2222-4333-8444-555555555555",
+        "name": "Plan",
+        "termCode": "202710",
+        "courses": rows,
+        "selectedCRNs": ["44444", "44445"]
+    })
+}
+
+#[test]
+fn removing_the_second_duplicate_id_copy_removes_only_it() {
+    let same = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let loaded: SchedulePlan =
+        serde_json::from_value(plan_json_with_row_ids(&[Some(same), Some(same)])).unwrap();
+    assert_eq!(loaded.courses[0].id.to_string(), same);
+    assert_ne!(loaded.courses[0].id, loaded.courses[1].id);
+    let first = loaded.courses[0].clone();
+    let second_id = loaded.courses[1].id;
+    let mut data = UserData::default();
+    data.plans.push(loaded);
+    let plan_id = data.plans[0].id;
+    let removal = schedule::remove_plan_row(&mut data, plan_id, second_id, None)
+        .expect("second copy is addressable");
+    assert_eq!(removal.course.pinned_crn.as_deref(), Some("44445"));
+    let after = schedule::plan_by_id(&data, plan_id).unwrap();
+    assert_eq!(after.courses, [first]);
+}
+
+#[test]
+fn empty_and_repeated_row_ids_are_reassigned() {
+    let nil = "00000000-0000-0000-0000-000000000000";
+    let ids = [
+        Some(nil),
+        Some(nil),
+        None,
+        Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
+    ];
+    let loaded: SchedulePlan = serde_json::from_value(plan_json_with_row_ids(&ids)).unwrap();
+    let unique: HashSet<_> = loaded.courses.iter().map(|row| row.id).collect();
+    assert_eq!(unique.len(), 4);
+    assert!(loaded.courses.iter().all(|row| !row.id.is_nil()));
+    assert_eq!(
+        loaded.courses[3].id.to_string(),
+        "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    );
+}
+
+#[test]
+fn legacy_row_ids_are_the_same_on_every_load() {
+    let json = plan_json_with_row_ids(&[None, None]);
+    let a: SchedulePlan = serde_json::from_value(json.clone()).unwrap();
+    let b: SchedulePlan = serde_json::from_value(json).unwrap();
+    let ids = |plan: &SchedulePlan| plan.courses.iter().map(|row| row.id).collect::<Vec<_>>();
+    assert_eq!(ids(&a), ids(&b));
+    assert_ne!(a.courses[0].id, a.courses[1].id);
 }
 
 #[test]

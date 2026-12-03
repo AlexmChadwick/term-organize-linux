@@ -63,6 +63,7 @@ fn schedule_plan(
         name: name.into(),
         term_code: term_code.into(),
         courses: vec![PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: cs3000(),
             is_required: true,
             excluded_crns: ["10001", "10002", "10003"]

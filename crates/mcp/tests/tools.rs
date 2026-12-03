@@ -1302,6 +1302,7 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
         name: "Fall plan".into(),
         term_code: "202710".into(),
         courses: vec![PlanCourse {
+            id: uuid::Uuid::new_v4(),
             key: CourseKey::parse("CS 8982").unwrap(),
             is_required: true,
             excluded_crns: HashSet::new(),
