@@ -5357,3 +5357,21 @@ pub fn reorder_load_offline(
     .map(|suggestion| ReorderOption::from_suggestion(suggestion, origin.id))
     .collect()
 }
+
+#[cfg(test)]
+mod ics_tests {
+    use super::*;
+
+    #[test]
+    fn calendar_name_escapes_text_only_in_the_ics_property() {
+        let name = calendar_name("Lab, A; B", "Fall 2026");
+        assert_eq!(export_file_name(&name, "ics"), "Lab, A; B - Fall 2026.ics");
+        assert!(ics("plan", &name, &[]).contains("X-WR-CALNAME:Lab\\, A\\; B - Fall 2026\r\n"));
+    }
+
+    #[test]
+    fn eastern_end_of_day_rolls_into_the_next_utc_month_or_year() {
+        assert_eq!(until_stamp((2026, 6, 30)), "20260701T035959Z");
+        assert_eq!(until_stamp((2026, 12, 31)), "20270101T045959Z");
+    }
+}

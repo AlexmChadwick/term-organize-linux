@@ -1087,3 +1087,37 @@ fn tba_classes_do_not_offer_an_empty_calendar_or_hide_a_dated_final() {
     assert!(!exam.contains("RRULE:"));
     assert!(!exam.contains("LOCATION:"));
 }
+
+#[test]
+fn online_section_overrides_physical_locations_for_classes_and_finals() {
+    let mut section = titled_section();
+    section.instruction_method = Some("Online Live".into());
+    for meeting in &mut section.meetings {
+        meeting.building = Some("Hall".into());
+        meeting.room = Some("101".into());
+    }
+    let cal = schedule::ics("plan", "Schedule", &[section]);
+    let entries = events(&cal);
+    assert_eq!(entries.len(), 2);
+    for event in entries {
+        assert_eq!(line_of(event, "LOCATION:"), "LOCATION:Online");
+        assert!(event.contains("DTSTART;TZID=America/New_York:"));
+        assert!(event.contains("DTEND;TZID=America/New_York:"));
+    }
+}
+
+#[test]
+fn virtual_meeting_does_not_supply_a_location_for_a_tba_room() {
+    let export = export_one(vec![
+        Meeting {
+            campus_code: Some("VTL".into()),
+            ..class_meeting(Some("2026-12-09"))
+        },
+        weekly(&[5], Some("2026-09-09"), Some("2026-12-09"), 600, 660),
+    ]);
+    assert!(!export.is_empty());
+    let entries = events(&export.text);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(line_of(entries[0], "LOCATION:"), "LOCATION:Online");
+    assert!(!entries[1].contains("LOCATION:"));
+}
