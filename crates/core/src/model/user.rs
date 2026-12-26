@@ -301,37 +301,6 @@ impl WatchItem {
     }
 }
 
-#[cfg(test)]
-mod watch_seed_tests {
-    use super::*;
-
-    fn section(seats: i32, wait_count: i32) -> CourseSection {
-        serde_json::from_value(serde_json::json!({
-            "crn": "39766", "subject": "INAM", "number": "1925",
-            "sectionNumber": "01", "seatCapacity": 15, "seatsRemaining": seats,
-            "waitlistCapacity": 10, "waitlistCount": wait_count,
-            "waitlistRemaining": 10 - wait_count,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn seed_uses_open_seats_not_raw_seats() {
-        assert_eq!(WatchItem::seed(&section(3, 2)).last_seats_remaining, 0);
-        let open = WatchItem::seed(&section(3, 0));
-        assert_eq!(open.last_seats_remaining, 3);
-        assert_eq!(
-            (
-                open.crn.as_str(),
-                open.section_label.as_str(),
-                open.seat_capacity
-            ),
-            ("39766", "01", 15)
-        );
-        assert_eq!(open.last_waitlist_remaining, 10);
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
@@ -619,3 +588,34 @@ fn decode_each<T: for<'de> Deserialize<'de>>(value: Option<&serde_json::Value>) 
 /// Re-export so user data mentions these types exist for the compiler.
 pub type _Eq = CourseEquivalence;
 pub type _Sub = RequirementSubstitution;
+
+#[cfg(test)]
+mod watch_seed_tests {
+    use super::*;
+
+    fn section(seats: i32, wait_count: i32) -> CourseSection {
+        serde_json::from_value(serde_json::json!({
+            "crn": "39766", "subject": "INAM", "number": "1925",
+            "sectionNumber": "01", "seatCapacity": 15, "seatsRemaining": seats,
+            "waitlistCapacity": 10, "waitlistCount": wait_count,
+            "waitlistRemaining": 10 - wait_count,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn seed_uses_open_seats_not_raw_seats() {
+        assert_eq!(WatchItem::seed(&section(3, 2)).last_seats_remaining, 0);
+        let open = WatchItem::seed(&section(3, 0));
+        assert_eq!(open.last_seats_remaining, 3);
+        assert_eq!(
+            (
+                open.crn.as_str(),
+                open.section_label.as_str(),
+                open.seat_capacity
+            ),
+            ("39766", "01", 15)
+        );
+        assert_eq!(open.last_waitlist_remaining, 10);
+    }
+}

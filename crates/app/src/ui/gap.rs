@@ -480,11 +480,13 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     shell.borrow().windows.borrow_mut().push(window);
 }
 
+type LookupResult = Result<Option<course_page::MissingCoursePage>, String>;
+
 /// A lookup waiting for the worker. `reply` carries the answer back to the main loop.
 pub(crate) struct LookupJob {
     ticket: course_page::Ticket,
     subjects: Vec<Subject>,
-    reply: std::sync::mpsc::Sender<Result<Option<course_page::MissingCoursePage>, String>>,
+    reply: std::sync::mpsc::Sender<LookupResult>,
 }
 
 /// One worker, one course at a time, a short gap between courses and between requests.
@@ -673,6 +675,17 @@ fn find_local_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) -> Option<Cour
     None
 }
 
+/// Only a pending reply should keep the loading timer running.
+fn poll_lookup(rx: &std::sync::mpsc::Receiver<LookupResult>) -> Option<LookupResult> {
+    use std::sync::mpsc::TryRecvError;
+
+    match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(course_page::LOOKUP_LOST_MESSAGE.into())),
+    }
+}
+
 fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     let (term, subjects) = {
         let shell_ref = shell.borrow();
@@ -694,13 +707,8 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
 
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || {
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            // The queue dropped the job because nobody wanted it, or the worker died.
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err(course_page::LOOKUP_LOST_MESSAGE.into())
-            }
+        let Some(result) = poll_lookup(&rx) else {
+            return glib::ControlFlow::Continue;
         };
         let key = ticket.key().clone();
         let (applied, was_found) = {
@@ -2792,4 +2800,40 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
     drop(state);
     drop(shell_ref);
     refresh(shell);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_worker_reply_ends_loading_and_allows_retry() {
+        let mut book = course_page::LookupBook::new();
+        let key = CourseKey::parse("CS 3500").unwrap();
+        let term = "202710";
+        let ticket = book.begin(term, &key).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(poll_lookup(&rx).is_none());
+
+        // Unwinding a lookup drops the job's only sender.
+        drop(tx);
+        let result = poll_lookup(&rx).expect("a disconnected channel must stop the timer");
+        book.finish(&ticket, term, true, result);
+        assert_eq!(
+            book.state(term, &key),
+            Some(&course_page::PageState::Failed(
+                course_page::LOOKUP_LOST_MESSAGE.into()
+            ))
+        );
+
+        assert!(book.forget_failed(term, &key));
+        let retry = book.begin(term, &key).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(None)).unwrap();
+        book.finish(&retry, term, true, poll_lookup(&rx).unwrap());
+        assert_eq!(
+            book.state(term, &key),
+            Some(&course_page::PageState::NotListed)
+        );
+    }
 }
