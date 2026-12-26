@@ -2438,7 +2438,7 @@ fn range_counts_a_one_credit_lab_toward_hours_only() {
 }
 
 #[test]
-fn a_listed_pair_counts_once_even_when_both_courses_match_the_range() {
+fn a_listed_pair_can_fill_two_range_slots_only_if_both_courses_qualify() {
     let requirements = requirements_of(vec![simple_rule(
         "choice",
         RuleKind::Choose {
@@ -2456,22 +2456,27 @@ fn a_listed_pair_counts_once_even_when_both_courses_match_the_range() {
             }],
         },
     )]);
-    let mut plan = DegreePlan {
-        completed: vec![course("CS 3000", 4.0, ""), course("CS 3200", 4.0, "")],
-        ..Default::default()
+    let audit_for = |credits| {
+        let plan = DegreePlan {
+            completed: vec![course("CS 3000", 4.0, ""), course("CS 3200", credits, "")],
+            ..Default::default()
+        };
+        run(&plan, &requirements)
     };
-    let audit = run(&plan, &requirements);
+
+    // A one-credit course can complete the pair but cannot fill a range slot.
+    let audit = audit_for(1.0);
     let choice = audit.result_for("choice").unwrap();
     assert_eq!(choice.status, AuditStatus::Partial);
     assert_eq!(choice.remaining_count, Some(1));
     assert_eq!(choice.used.len(), 2);
 
-    plan.completed.push(course("CS 3500", 4.0, ""));
-    let audit = run(&plan, &requirements);
+    // At the two-credit threshold the matcher can use two separate range slots.
+    let audit = audit_for(2.0);
     let choice = audit.result_for("choice").unwrap();
     assert_eq!(choice.status, AuditStatus::Complete);
     assert_eq!(choice.remaining_count, Some(0));
-    assert_eq!(choice.used.len(), 3);
+    assert_eq!(choice.used.len(), 2);
 }
 
 #[test]
