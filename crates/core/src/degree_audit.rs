@@ -408,7 +408,7 @@ impl AuditEngine {
             .flatten()
             {
                 rules_by_name
-                    .entry(name.to_ascii_lowercase())
+                    .entry(name.to_lowercase())
                     .or_default()
                     .insert(rule.id.clone());
             }
@@ -423,10 +423,10 @@ impl AuditEngine {
                     .or_default()
                     .push(substitution.clone());
             } else if rules_by_name
-                .get(&substitution.rule_title.to_ascii_lowercase())
+                .get(&substitution.rule_title.to_lowercase())
                 .is_some_and(|n| n.len() == 1)
             {
-                let id = rules_by_name[&substitution.rule_title.to_ascii_lowercase()]
+                let id = rules_by_name[&substitution.rule_title.to_lowercase()]
                     .iter()
                     .next()
                     .unwrap()
@@ -711,7 +711,7 @@ impl AuditEngine {
                 }
                 RuleKind::GeneralElectives { .. } => vec![],
             };
-            for key in listed {
+            for key in listed.into_iter().collect::<HashSet<_>>() {
                 *self.demand.entry(key).or_default() += 1;
             }
         }
@@ -730,7 +730,7 @@ impl AuditEngine {
         let named = replacement
             .like_rule_title
             .as_ref()
-            .and_then(|t| self.rules_by_name.get(&t.to_ascii_lowercase()))
+            .and_then(|t| self.rules_by_name.get(&t.to_lowercase()))
             .filter(|s| s.len() == 1)
             .and_then(|s| s.iter().next().cloned());
         let like_by_id = replacement
@@ -742,7 +742,7 @@ impl AuditEngine {
             && replacement
                 .like_rule_title
                 .as_ref()
-                .is_some_and(|t| t.to_ascii_lowercase().starts_with("general electives"))
+                .is_some_and(|t| t.to_lowercase().starts_with("general electives"))
         {
             any_course = true;
         }

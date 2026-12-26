@@ -90,16 +90,16 @@ impl ProgramRequirements {
                 return Some(rule);
             }
         }
-        let name = name?.to_ascii_lowercase();
+        let name = name?.to_lowercase();
         let matches: Vec<&RequirementRule> = self
             .all_rules()
             .into_iter()
             .filter(|rule| {
                 self.degree_short_name(&rule.id)
-                    .is_some_and(|text| text.to_ascii_lowercase() == name)
+                    .is_some_and(|text| text.to_lowercase() == name)
                     || self
                         .title_of_rule(&rule.id)
-                        .is_some_and(|text| text.to_ascii_lowercase() == name)
+                        .is_some_and(|text| text.to_lowercase() == name)
             })
             .collect();
         if matches.len() == 1 {

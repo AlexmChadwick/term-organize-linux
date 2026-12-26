@@ -4298,3 +4298,85 @@ fn zero_credit_attempts_neither_supply_nupath_nor_delay_a_shortfall() {
         Some(AuditStatus::Complete)
     );
 }
+
+#[test]
+fn repeated_options_in_one_rule_do_not_inflate_course_demand() {
+    let option = |code| CourseOption {
+        alternatives: vec![vec![key(code)]],
+    };
+    let requirements = requirements_of(vec![simple_rule(
+        "choice",
+        RuleKind::Choose {
+            count: Some(1),
+            hours: None,
+            options: vec![option("CS 3000"), option("CS 3100"), option("CS 3000")],
+            ranges: vec![],
+        },
+    )]);
+    let plan = DegreePlan {
+        completed: vec![course("CS 3000", 4.0, ""), course("CS 3100", 4.0, "")],
+        ..DegreePlan::default()
+    };
+    let audit = run(&plan, &requirements);
+    assert_eq!(
+        audit.result_for("choice").unwrap().used[0].key,
+        key("CS 3000")
+    );
+}
+
+#[test]
+fn petition_and_waiver_follow_accented_titles_across_years() {
+    let requirements = requirements_of(vec![
+        simple_rule(
+            "Séminaire",
+            RuleKind::Required(CourseOption {
+                alternatives: vec![vec![key("CS 4000")]],
+            }),
+        ),
+        simple_rule(
+            "Études",
+            RuleKind::Choose {
+                count: Some(1),
+                hours: None,
+                options: vec![],
+                ranges: vec![CourseRange {
+                    subject: "CS".into(),
+                    lowest: 2500,
+                    highest: None,
+                    except: vec![],
+                    label: "CS 2500 or higher".into(),
+                }],
+            },
+        ),
+    ]);
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 2386", 4.0, "")],
+        substitutions: vec![sub(
+            "old-target",
+            "SÉMINAIRE",
+            replace(Some(1), Some("old-source"), "ÉTUDES", None),
+            "",
+        )],
+        ..DegreePlan::default()
+    };
+    let questions = petition::questions(&plan, &requirements, &CourseEquivalences::none(), None);
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].rule_id, "Séminaire");
+    assert_eq!(questions[0].courses, [key("CS 2386")]);
+
+    plan.substitutions.insert(
+        0,
+        sub("old-target", "SÉMINAIRE", SubstitutionChange::Waive, ""),
+    );
+    let audit = run(&plan, &requirements);
+    let waived = audit.result_for("Séminaire").unwrap();
+    assert_eq!(waived.status, AuditStatus::Waived);
+    assert!(waived.used.is_empty());
+    assert!(petition::questions(
+        &plan,
+        &requirements,
+        &CourseEquivalences::none(),
+        Some(&audit)
+    )
+    .is_empty());
+}
