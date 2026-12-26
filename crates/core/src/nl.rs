@@ -2,6 +2,7 @@
 //! the same draft, grounding, and clock-time rules, filled by a parser instead of a model.
 
 use crate::model::*;
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +31,7 @@ impl DraftWeekday {
     pub fn parse(word: &str) -> Option<Self> {
         let w = word.to_ascii_lowercase();
         Some(match w.as_str() {
-            "sunday" | "sun" => Self::Sunday,
+            "sunday" | "sun" | "sundays" => Self::Sunday,
             "monday" | "mon" | "mondays" => Self::Monday,
             "tuesday" | "tue" | "tues" | "tuesdays" => Self::Tuesday,
             "wednesday" | "wed" | "wednesdays" => Self::Wednesday,
@@ -269,9 +270,9 @@ impl PreferencesDraft {
             if !candidate.is_valid() {
                 continue;
             }
-            let label = candidate.label.trim().to_ascii_lowercase();
+            let label = candidate.label.trim().to_lowercase();
             let dup = p.blocked_times.iter().any(|b| {
-                b.label.to_ascii_lowercase() == label
+                b.label.to_lowercase() == label
                     && b.days == candidate.days
                     && b.start == candidate.start
                     && b.end == candidate.end
@@ -434,6 +435,7 @@ impl PreferencesDraft {
             "prefer",
             "if possible",
             "if i can",
+            "if it's possible",
             "would like",
             "i'd like",
             "i’d like",
@@ -471,7 +473,7 @@ impl PreferencesDraft {
 }
 
 fn has_quantity(text: &str) -> bool {
-    text.chars().any(|c| c.is_ascii_digit())
+    text.chars().any(char::is_numeric)
         || [
             "one",
             "two",
@@ -552,7 +554,7 @@ pub fn minutes_from_clock(text: &str) -> Option<i32> {
     }
     let (mut hour, minute) = if let Some((h, m)) = s.split_once(':') {
         (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
-    } else if (3..=4).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit()) {
+    } else if (3..=4).contains(&s.len()) {
         let number: i32 = s.parse().ok()?;
         (number / 100, number % 100)
     } else {
@@ -605,7 +607,7 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     if description.is_empty() {
         return Err(InterpretError::Empty);
     }
-    if description.chars().count() > MAX_DESCRIPTION {
+    if description.graphemes(true).nth(MAX_DESCRIPTION).is_some() {
         return Err(InterpretError::TooLong);
     }
     let mut draft = extract(description);
@@ -858,3 +860,6 @@ impl AssistantFailure {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
