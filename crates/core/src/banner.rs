@@ -553,9 +553,8 @@ pub fn session_pages(page_count: usize, parallelism: usize) -> Vec<Vec<usize>> {
 /// Query URL for one section's faculty meeting times. Values are percent-encoded.
 fn faculty_url(ssb: &str, term: &str, crn: &str) -> String {
     format!(
-        "{ssb}searchResults/getFacultyMeetingTimes?term={}&courseReferenceNumber={}",
-        percent_encode(term),
-        percent_encode(crn)
+        "{ssb}searchResults/getFacultyMeetingTimes?{}",
+        section_form_body(term, crn)
     )
 }
 
@@ -581,7 +580,7 @@ fn search_url(
     url
 }
 
-/// Form body for the per-section POST endpoints. Values are percent-encoded.
+/// Shared query string and POST body for per-section requests.
 fn section_form_body(term: &str, crn: &str) -> String {
     format!(
         "term={}&courseReferenceNumber={}",
@@ -2158,6 +2157,18 @@ mod tests {
         assert_eq!(
             section_form_body("a&b=c", "9\u{e9}&term=1"),
             "term=a%26b%3Dc&courseReferenceNumber=9%C3%A9%26term%3D1"
+        );
+    }
+
+    #[test]
+    fn section_parameters_encode_literals_once_for_get_and_post() {
+        let term = "fall/27?x=+%20";
+        let crn = "A&B#9 \u{e9}%2F";
+        let params = "term=fall%2F27%3Fx%3D%2B%2520&courseReferenceNumber=A%26B%239%20%C3%A9%252F";
+        assert_eq!(section_form_body(term, crn), params);
+        assert_eq!(
+            faculty_url("https://x.test/ssb/", term, crn),
+            format!("https://x.test/ssb/searchResults/getFacultyMeetingTimes?{params}")
         );
     }
 
