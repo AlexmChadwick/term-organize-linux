@@ -9,15 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[test]
 fn stdio_initialize_lists_tools_and_creates_a_plan() {
     let dir = temp_dir();
-    let bin = std::env::var("CARGO_BIN_EXE_term_organize_mcp")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_term-organize-mcp"))
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/term-organize-mcp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    let mut child = Command::new(bin)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_term-organize-mcp"))
         .arg("--data-dir")
         .arg(&dir)
         .stdin(Stdio::piped())
@@ -117,6 +109,45 @@ fn stdio_initialize_lists_tools_and_creates_a_plan() {
     assert_eq!(plan["revision"], 1);
     assert!(plan["id"].as_str().unwrap().len() > 8);
 
+    // Seed the same private fields as a PDF import, then check both the text
+    // and structured parts of each complete JSON-RPC response.
+    let path = dir.join("user.json");
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let stored = &mut data["degreePlans"][0];
+    stored["studentName"] = json!("PrivateNameMarker");
+    stored["studentId"] = json!("PrivateIdMarker");
+    stored["importedFrom"] = json!("PrivateSourceMarker.pdf");
+    std::fs::write(&path, data.to_string()).unwrap();
+
+    let id = &plan["id"];
+    for (request, name, arguments) in [
+        (5, "list_plans", json!({})),
+        (6, "get_plan", json!({"plan_id": id})),
+        (7, "reorganize_plan", json!({"plan_id": id})),
+        (
+            8,
+            "rename_plan",
+            json!({"plan_id": id, "expected_revision": 1, "name": "Renamed"}),
+        ),
+    ] {
+        send(json!({
+            "jsonrpc": "2.0", "id": request, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }));
+        let response = wait_id(&rx, request);
+        assert_ne!(response["result"]["isError"], true, "{name}");
+        assert!(structured(&response).is_object());
+        let wire = response.to_string();
+        for private in ["studentName", "studentId", "importedFrom", "Private"] {
+            assert!(!wire.contains(private), "{name} exposed {private}");
+        }
+    }
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let saved_plan = &saved["degreePlans"][0];
+    assert_eq!(saved_plan["name"], "Renamed");
+    assert_eq!(saved_plan["studentName"], "PrivateNameMarker");
+    assert_eq!(saved_plan["studentId"], "PrivateIdMarker");
+
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
@@ -126,15 +157,7 @@ fn stdio_initialize_lists_tools_and_creates_a_plan() {
 #[test]
 fn read_only_call_returns_read_only_and_hides_writes() {
     let dir = temp_dir();
-    let bin = std::env::var("CARGO_BIN_EXE_term_organize_mcp")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_term-organize-mcp"))
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/term-organize-mcp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    let mut child = Command::new(bin)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_term-organize-mcp"))
         .args(["--read-only", "--data-dir"])
         .arg(&dir)
         .stdin(Stdio::piped())
@@ -203,15 +226,7 @@ fn read_only_call_returns_read_only_and_hides_writes() {
 #[test]
 fn argument_errors_use_the_invalid_argument_object() {
     let dir = temp_dir();
-    let bin = std::env::var("CARGO_BIN_EXE_term_organize_mcp")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_term-organize-mcp"))
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/term-organize-mcp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    let mut child = Command::new(bin)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_term-organize-mcp"))
         .arg("--data-dir")
         .arg(&dir)
         .stdin(Stdio::piped())
