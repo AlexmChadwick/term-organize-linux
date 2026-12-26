@@ -66,3 +66,68 @@ fn folding_and_fuzzy_limits_count_characters() {
         assert!(find(&index, text).results.is_empty(), "{text}");
     }
 }
+
+#[test]
+fn exact_crn_and_raw_professor_hits_are_independent_of_course_filters() {
+    let index = catalog(
+        json!([
+            {"subject":"CS", "number":"3000", "title":"Design"}
+        ]),
+        json!([
+            {"subject":"CS", "number":"3000", "crn":"01234", "instructors":[{"name":"García, Algos"}]}
+        ]),
+    );
+    let filtered = |text: &str| {
+        search(
+            &SearchQuery {
+                text: text.into(),
+                filters: SearchFilters {
+                    open_seats_only: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &index,
+        )
+    };
+    assert_eq!(filtered(" 01234\n").crn_match.unwrap().crn, "01234");
+    for text in ["1234", "012345", "01 234", "01234a"] {
+        assert!(filtered(text).crn_match.is_none());
+    }
+    let response = filtered("garc algos");
+    assert!(response.results.is_empty());
+    assert_eq!(response.instructors[0].display_name, "Algos García");
+    assert_eq!(
+        find(&index, "garcia").results[0].match_note.as_deref(),
+        Some("Taught by Algos García")
+    );
+    for text in ["g algos", "garc unknown", "01234"] {
+        assert!(filtered(text).instructors.is_empty());
+    }
+}
+
+#[test]
+fn professor_limit_uses_display_order_and_topic_hits_require_special_topics() {
+    let faculty: Vec<_> = (1..=9)
+        .map(|n| json!({"name":format!("Sample{}, Robin{n}", 10-n)}))
+        .collect();
+    let index = catalog(
+        json!([
+            {"subject":"CS", "number":"1000", "title":"Design"},
+            {"subject":"ZZ", "number":"2000", "title":"Seminar", "specialTopics":true}
+        ]),
+        json!([
+            {"subject":"CS", "number":"1000", "crn":"12345", "title":"Robotics", "instructors":faculty},
+            {"subject":"ZZ", "number":"2000", "crn":"12346", "title":"Robotics"}
+        ]),
+    );
+    let hits = find(&index, "sample").instructors;
+    assert_eq!(hits.len(), 8);
+    assert_eq!(hits[0].display_name, "Robin1 Sample9");
+    assert_eq!(hits[7].display_name, "Robin8 Sample2");
+    assert_eq!(find(&index, "zz").subjects[0].name, "ZZ");
+    let topics = find(&index, "robotics").results;
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[0].course.subject, "ZZ");
+    assert_eq!(topics[0].match_note.as_deref(), Some("Topic match"));
+}
