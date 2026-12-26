@@ -78,6 +78,18 @@ fn cps_detection_uses_must_lists_only() {
 }
 
 #[test]
+fn restriction_blocks_keep_must_and_cannot_values_separate() {
+    let lists = enrollment_restrictions(
+        "<h3>Must be enrolled in one of the following Colleges</h3><li>CPS</li>\
+         <div>Cannot be enrolled in one of the following Levels:</div><div>Graduate</div>",
+    )
+    .unwrap();
+    assert_eq!(lists.len(), 2);
+    assert!(is_cps_only(&lists));
+    assert_eq!(lists[1].kind, RestrictionKind::Cannot);
+}
+
+#[test]
 fn course_note_is_all_some_or_nothing() {
     let cps = Some(vec![EnrollmentRestriction {
         kind: RestrictionKind::Must,
@@ -118,13 +130,10 @@ fn course_note_is_all_some_or_nothing() {
     let partial = [section("1", cps), section("2", None)];
     assert_eq!(
         cps_note(partial.iter().map(|s| s.cps_only())),
-        Some(CPS_ONLY_NOTE)
+        Some(CPS_SOME_NOTE)
     );
     assert_eq!(partial[1].cps_only(), None);
-    assert_eq!(
-        course_cps_only(partial.iter().map(|s| s.cps_only())),
-        Some(true)
-    );
+    assert_eq!(course_cps_only(partial.iter().map(|s| s.cps_only())), None);
 
     let unknown = [section("1", None), section("2", None)];
     assert_eq!(cps_note(unknown.iter().map(|s| s.cps_only())), None);

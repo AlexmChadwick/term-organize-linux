@@ -62,7 +62,12 @@ pub fn is_cps_level(value: &str) -> bool {
 }
 
 pub fn is_cps_college(value: &str) -> bool {
-    normalized_college(value).eq_ignore_ascii_case(CPS_COLLEGE)
+    let label = value.trim().to_ascii_lowercase();
+    label == "cps"
+        || label.starts_with("cps -")
+        || label.starts_with("cps-")
+        || label.contains("college of professional studies")
+        || normalized_college(value).eq_ignore_ascii_case(CPS_COLLEGE)
 }
 
 fn normalized_college(value: &str) -> String {
@@ -95,25 +100,59 @@ fn strip_parenthetical_code(value: &str) -> &str {
     value[..open].trim()
 }
 
-/// `None` when nothing has been loaded. `Some(true)` when every known section is CPS-only.
-/// Unknown sections stay out of the decision.
-pub fn course_cps_only(known: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
-    let mut flags = known.into_iter().flatten();
-    let first = flags.next()?;
-    Some(first && flags.all(|flag| flag))
+/// A single non-CPS section rules out a course-wide restriction.
+/// Otherwise every section must be loaded before we can confirm it.
+pub fn course_cps_only(flags: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut any = false;
+    let mut unknown = false;
+    for flag in flags {
+        match flag {
+            Some(false) => return Some(false),
+            Some(true) => any = true,
+            None => unknown = true,
+        }
+    }
+    (any && !unknown).then_some(true)
 }
 
-/// Caption for a course in search and the plan.
-/// All known sections CPS-only uses the section sentence. A mix uses the shorter note.
-/// Nothing known, or no known CPS section, shows nothing.
-pub fn cps_note(known: impl IntoIterator<Item = Option<bool>>) -> Option<&'static str> {
-    let flags: Vec<bool> = known.into_iter().flatten().collect();
-    let cps = flags.iter().filter(|flag| **flag).count();
-    if flags.is_empty() || cps == 0 {
-        None
-    } else if cps == flags.len() {
-        Some(CPS_ONLY_NOTE)
-    } else {
-        Some(CPS_SOME_NOTE)
+/// Show a partial caption if any other section is unrestricted or still unknown.
+pub fn cps_note(flags: impl IntoIterator<Item = Option<bool>>) -> Option<&'static str> {
+    let mut any = false;
+    let mut all = true;
+    for flag in flags {
+        any |= flag == Some(true);
+        all &= flag == Some(true);
+    }
+    any.then_some(if all { CPS_ONLY_NOTE } else { CPS_SOME_NOTE })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_restrictions_never_confirm_a_course_wide_limit() {
+        assert_eq!(course_cps_only([]), None);
+        assert_eq!(cps_note([]), None);
+        assert_eq!(course_cps_only([None, Some(true)]), None);
+        assert_eq!(
+            course_cps_only([None, Some(false), Some(true)]),
+            Some(false)
+        );
+        assert_eq!(cps_note([None, Some(false)]), None);
+    }
+
+    #[test]
+    fn college_labels_allow_codes_and_descriptions() {
+        for label in [
+            " cps ",
+            "CPS-Graduate",
+            "Cps - Online",
+            "The College of Professional Studies (CP)",
+        ] {
+            assert!(is_cps_college(label), "{label}");
+        }
+        assert!(!is_cps_college("CPSA"));
+        assert!(!is_cps_level("CPS"));
     }
 }

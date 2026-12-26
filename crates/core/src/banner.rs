@@ -157,7 +157,9 @@ pub fn corequisites(html: &str, subjects: &SubjectLookup) -> Option<Requisite> {
 /// Headings such as "Must be enrolled in one of the following Levels:" and the values under them.
 /// `None` when the HTML is not a restrictions page, so a failed response stays unknown.
 pub fn enrollment_restrictions(html: &str) -> Option<Vec<EnrollmentRestriction>> {
-    let text = plain_text(html);
+    // Banner also separates headings and list items with block tags.
+    let breaks = Regex::new(r"(?i)<(?:br\b[^>]*|/(?:div|li|tr|h[1-6]))>").unwrap();
+    let text = plain_text(&breaks.replace_all(html, "\n"));
     let lowered = text.to_ascii_lowercase();
     if !lowered.contains("enrolled in one of the following")
         && !lowered.contains("not all restrictions")
@@ -167,7 +169,8 @@ pub fn enrollment_restrictions(html: &str) -> Option<Vec<EnrollmentRestriction>>
         return None;
     }
     let heading =
-        Regex::new(r"(?i)^(must|cannot) be enrolled in one of the following ([^:]+):\s*$").unwrap();
+        Regex::new(r"(?i)^(must|cannot) be enrolled in one of the following ([^:]+):?\s*$")
+            .unwrap();
     let mut restrictions = Vec::new();
     let mut current: Option<EnrollmentRestriction> = None;
     for line in text.lines() {
