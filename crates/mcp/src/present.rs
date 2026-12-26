@@ -103,6 +103,7 @@ pub fn section_json(section: &CourseSection) -> Value {
         "times": times_label(section),
         "location": location_label(section),
         "instructors": instructors,
+        "open": section.is_open(),
         "seats_remaining": section.open_seats(),
         "seat_capacity": section.seat_capacity,
         "waitlist_count": section.waitlist_count,
@@ -124,6 +125,7 @@ mod tests {
         }))
         .unwrap();
         let out = section_json(&section);
+        assert_eq!(out["open"], false);
         assert_eq!(out["seats_remaining"], 0);
         assert_eq!(out["waitlist_count"], 7);
         assert_eq!(out["waitlist_capacity"], 10);
@@ -131,7 +133,24 @@ mod tests {
             "crn": "1", "subject": "CS", "number": "1", "seatsRemaining": 3,
         }))
         .unwrap();
-        assert_eq!(section_json(&open)["seats_remaining"], 3);
+        let out = section_json(&open);
+        assert_eq!(out["open"], true);
+        assert_eq!(out["seats_remaining"], 3);
+        assert_eq!(out["waitlist_count"], 0);
+        assert_eq!(out["waitlist_capacity"], 0);
+
+        for (seats, count, capacity) in [(0, 0, 10), (3, 1, 0)] {
+            let out = section_json(&CourseSection {
+                seats_remaining: seats,
+                waitlist_count: count,
+                waitlist_capacity: capacity,
+                ..open.clone()
+            });
+            assert_eq!(out["open"], false);
+            assert_eq!(out["seats_remaining"], 0);
+            assert_eq!(out["waitlist_count"], count);
+            assert_eq!(out["waitlist_capacity"], capacity);
+        }
     }
 
     #[test]
