@@ -102,20 +102,23 @@ pub fn satisfied_through_coop(note: &str) -> Option<NuPath> {
         return None;
     }
     let lower = note.to_ascii_lowercase();
-    if lower.contains("integrating knowledge")
+    if lower.contains("integrating knowledge and skills through experience")
         || lower.contains("integration experience")
         || lower.contains("integration of experience")
     {
         return Some(NuPath::Ex);
     }
-    if lower.contains("capstone") {
+    if lower.contains("demonstrating thought and action in a capstone")
+        || lower.contains("capstone experience")
+    {
         return Some(NuPath::Ce);
     }
-    NuPath::ALL.into_iter().find(|p| {
-        let short = p.short().to_ascii_lowercase();
-        lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| w == short)
+    // Short codes are case-sensitive whole words in catalog notes.
+    let words = regex::Regex::new(r"\w+").unwrap();
+    NuPath::ALL.into_iter().find(|path| {
+        words
+            .find_iter(note)
+            .any(|word| word.as_str() == path.short())
     })
 }
 
@@ -507,4 +510,30 @@ fn attribute_window(terms: &[Term], months: i32) -> Vec<Term> {
         .into_iter()
         .filter(|term| crate::offering::month_index(&term.code) >= oldest)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coop_requires_a_catalog_name_or_standalone_uppercase_code() {
+        for name in [
+            "Capstone preparation",
+            "Integrating knowledge",
+            "ex",
+            "EX_lab",
+        ] {
+            let note = format!("{name} is satisfied through co-op.");
+            assert_eq!(satisfied_through_coop(&note), None, "{note}");
+        }
+        assert_eq!(
+            satisfied_through_coop("The capstone experience is satisfied by a co-op."),
+            Some(NuPath::Ce)
+        );
+        assert_eq!(
+            satisfied_through_coop("Experience (EX) is satisfied with co-op."),
+            Some(NuPath::Ex)
+        );
+    }
 }
