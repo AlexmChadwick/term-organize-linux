@@ -2398,6 +2398,83 @@ fn requirements_of(rules: Vec<RequirementRule>) -> ProgramRequirements {
 }
 
 #[test]
+fn range_counts_a_one_credit_lab_toward_hours_only() {
+    let range = |count, hours| {
+        requirements_of(vec![simple_rule(
+            "range",
+            RuleKind::Choose {
+                count,
+                hours,
+                options: vec![],
+                ranges: vec![CourseRange {
+                    subject: "CS".into(),
+                    lowest: 2500,
+                    highest: None,
+                    except: vec![],
+                    label: "CS 2500 or higher".into(),
+                }],
+            },
+        )])
+    };
+    let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+    term.courses.push(course("CS 2501", 1.0, "Lab"));
+    let plan = DegreePlan {
+        completed: vec![course("CS 2500", 4.0, "Lecture")],
+        terms: vec![term],
+        ..Default::default()
+    };
+
+    let by_count = run(&plan, &range(Some(2), None));
+    let count = by_count.result_for("range").unwrap();
+    assert_eq!(count.status, AuditStatus::Partial);
+    assert_eq!(count.remaining_count, Some(1));
+    assert!(count.use_for(&key("CS 2501")).is_none());
+
+    let by_hours = run(&plan, &range(None, Some(5.0)));
+    let hours = by_hours.result_for("range").unwrap();
+    assert_eq!(hours.status, AuditStatus::Planned);
+    assert_eq!(hours.remaining_hours, Some(0.0));
+    assert!(hours.use_for(&key("CS 2501")).is_some());
+}
+
+#[test]
+fn a_listed_pair_counts_once_even_when_both_courses_match_the_range() {
+    let requirements = requirements_of(vec![simple_rule(
+        "choice",
+        RuleKind::Choose {
+            count: Some(2),
+            hours: None,
+            options: vec![CourseOption {
+                alternatives: vec![vec![key("CS 3000"), key("CS 3200")]],
+            }],
+            ranges: vec![CourseRange {
+                subject: "CS".into(),
+                lowest: 3000,
+                highest: None,
+                except: vec![],
+                label: "CS 3000 or higher".into(),
+            }],
+        },
+    )]);
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 3000", 4.0, ""), course("CS 3200", 4.0, "")],
+        ..Default::default()
+    };
+    let audit = run(&plan, &requirements);
+    let choice = audit.result_for("choice").unwrap();
+    assert_eq!(choice.status, AuditStatus::Partial);
+    assert_eq!(choice.remaining_count, Some(1));
+    assert_eq!(choice.used.len(), 2);
+
+    plan.completed.push(course("CS 3500", 4.0, ""));
+    let audit = run(&plan, &requirements);
+    let choice = audit.result_for("choice").unwrap();
+    assert_eq!(choice.status, AuditStatus::Complete);
+    assert_eq!(choice.remaining_count, Some(0));
+    assert_eq!(choice.used.len(), 3);
+}
+
+#[test]
 fn matchesAsManyRequirementsAsPossible() {
     let pool = pool();
     let mut generator = SplitMix64 { state: 2026 };
