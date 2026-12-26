@@ -10,7 +10,9 @@ use crate::merge;
 use crate::model::{DegreePlan, UserData};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -363,18 +365,39 @@ fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
     Ok(data)
 }
 
+/// Publish a complete file by renaming within its destination directory.
+/// Each writer owns its temporary file, even when syncing across processes.
+fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, dir.join(name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result?;
+    fs::File::open(dir)?.sync_all()
+}
+
 fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(data).map_err(|error| error.to_string())?;
     let bytes = text.into_bytes();
     let path = dir.join("user.json");
-    let backup = dir.join("user.json.bak");
-    if path.is_file() {
-        std::fs::copy(&path, &backup).map_err(|error| error.to_string())?;
+    match fs::read(&path) {
+        Ok(previous) => atomic_write(dir, "user.json.bak", &previous)
+            .map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
-    let tmp = dir.join("user.json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
+    atomic_write(dir, "user.json", &bytes).map_err(|error| error.to_string())?;
     let written = std::fs::read(&path).map_err(|error| error.to_string())?;
     if written != bytes {
         return Err("user.json changed while it was being saved".to_string());
@@ -463,8 +486,10 @@ impl UserLock {
                         .ok()
                         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
                         .is_some_and(|age| age > STALE_LOCK);
-                    if stale || started.elapsed() > LOCK_WAIT {
-                        let _ = std::fs::remove_file(&path);
+                    if stale {
+                        fs::remove_file(&path).map_err(|error| error.to_string())?;
+                    } else if started.elapsed() > LOCK_WAIT {
+                        return Err("Timed out waiting for user.json.lock".into());
                     } else {
                         std::thread::sleep(Duration::from_millis(20));
                     }
@@ -1039,6 +1064,46 @@ mod tests {
             .iter()
             .any(|plan| plan.name == "Shared from app (edited in app)"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_replaces_both_files_without_modifying_existing_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("atomic");
+        let path = dir.join("user.json");
+        let backup = dir.join("user.json.bak");
+        let mut data = UserData::default();
+        save_user(&dir, &data).unwrap();
+        assert!(!backup.exists());
+        let first = fs::read(&path).unwrap();
+        fs::hard_link(&path, dir.join("first")).unwrap();
+        fs::hard_link(&path, dir.join("user.json.tmp")).unwrap();
+        data.search_history.push("second".into());
+        save_user(&dir, &data).unwrap();
+        let second = fs::read(&path).unwrap();
+        assert_ne!(first, second);
+        fs::hard_link(&backup, dir.join("old-backup")).unwrap();
+        data.search_history.clear();
+        save_user(&dir, &data).unwrap();
+        for name in ["first", "old-backup", "user.json.tmp"] {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), first);
+        }
+        assert_eq!(fs::read(&backup).unwrap(), second);
+        for file in [path, backup] {
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_backup_rename_leaves_primary_intact_and_cleans_up() {
+        let dir = temp_dir("blocked-backup");
+        fs::write(dir.join("user.json"), "{}").unwrap();
+        fs::create_dir(dir.join("user.json.bak")).unwrap();
+        assert!(save_user(&dir, &UserData::default()).is_err());
+        assert_eq!(fs::read(dir.join("user.json")).unwrap(), b"{}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
