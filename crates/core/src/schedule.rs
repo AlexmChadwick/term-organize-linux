@@ -1186,18 +1186,18 @@ fn section_score(section: &CourseSection, intervals: &[Interval], p: &SchedulePr
         let names: HashSet<String> = section
             .instructors
             .as_ref()
-            .map(|list| list.iter().map(|i| i.name.to_ascii_lowercase()).collect())
+            .map(|list| list.iter().map(|i| i.name.to_lowercase()).collect())
             .unwrap_or_default();
         if !names.is_empty() {
             if p.preferred_instructors
                 .iter()
-                .any(|n| names.contains(&n.to_ascii_lowercase()))
+                .any(|n| names.contains(&n.to_lowercase()))
             {
                 score += PREFERRED_INSTRUCTOR;
             }
             if p.avoided_instructors
                 .iter()
-                .any(|n| names.contains(&n.to_ascii_lowercase()))
+                .any(|n| names.contains(&n.to_lowercase()))
             {
                 score += AVOIDED_INSTRUCTOR;
             }
@@ -1415,11 +1415,11 @@ pub fn preference_reasons(
     }
     if !p.preferred_instructors.is_empty() || !p.avoided_instructors.is_empty() {
         let names = |wanted: &[String]| {
-            let set: HashSet<String> = wanted.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let set: HashSet<String> = wanted.iter().map(|s| s.to_lowercase()).collect();
             let mut result = vec![];
             for section in sections {
                 for instructor in section.instructors.as_ref().into_iter().flatten() {
-                    if set.contains(&instructor.name.to_ascii_lowercase())
+                    if set.contains(&instructor.name.to_lowercase())
                         && !result.contains(&instructor.display_name())
                     {
                         result.push(instructor.display_name());

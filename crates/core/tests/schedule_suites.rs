@@ -4649,3 +4649,51 @@ fn openSeatsFilterRejectsAQueuedSection() {
     open.waitlist_count = 0;
     assert!(filters.matches_section(&open));
 }
+
+#[test]
+fn unicode_instructor_preferences_affect_scores_and_reasons_once() {
+    let class = section(
+        "A1",
+        "A",
+        "1",
+        &[1],
+        9.0,
+        10.0,
+        Extra {
+            instructors: &["Écho, Test", "Öther, Test"],
+            ..Extra::default()
+        },
+    );
+    let mut preferences = SchedulePreferences::default();
+    preferences.preferred_instructors = vec!["écho, test".into(), "ÉCHO, TEST".into()];
+    preferences.avoided_instructors = vec!["Écho, Test".into(), "öther, test".into()];
+    let normalized = preferences.normalized();
+    assert_eq!(normalized.preferred_instructors, ["écho, test"]);
+    assert_eq!(normalized.avoided_instructors, ["öther, test"]);
+    let result = generate(&[req("A", "1", vec![class])], &preferences);
+    let best = &result.schedules[0];
+    assert_eq!(best.score, 92.0 + 5.0 - 15.0);
+    assert!(best.reasons.iter().any(|r| r.text == "With Test Écho"));
+    assert!(best.reasons.iter().any(|r| r.text == "With Test Öther"));
+}
+
+#[test]
+fn unicode_block_labels_do_not_double_penalize_or_hide_a_relaxation() {
+    let courses = [req("A", "1", vec![sec("A1", "A", "1", &[1], 9.0, 10.0)])];
+    let mut preferences = SchedulePreferences::default();
+    for label in ["CAFÉ", "café"] {
+        preferences
+            .blocked_times
+            .push(block(label, DaySet::from_indices([1]), 540, 600));
+    }
+    let suggestions =
+        schedule::suggest_relaxations(&courses, &ScheduleFilters::default(), &preferences, false);
+    assert_eq!(suggestions.len(), 1);
+    suggestions[0]
+        .relaxation
+        .apply_preferences(&mut preferences);
+    assert_eq!(
+        generate(&courses, &preferences).schedules[0].score,
+        92.0 - 15.0
+    );
+}
