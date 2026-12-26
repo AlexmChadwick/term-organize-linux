@@ -3789,6 +3789,29 @@ fn optionalCoursesFillInWhenTheyFit() {
 }
 
 #[test]
+fn optional_courses_are_maximal_for_each_required_section() {
+    let courses = [
+        req(
+            "CS",
+            "3000",
+            vec![
+                sec("AM", "CS", "3000", &[1], 9.0, 10.0),
+                sec("PM", "CS", "3000", &[1], 13.0, 14.0),
+            ],
+        ),
+        opt("DS", "3000", vec![sec("A", "DS", "3000", &[1], 9.0, 10.0)]),
+        opt(
+            "MATH",
+            "2331",
+            vec![sec("B", "MATH", "2331", &[1], 10.0, 11.0)],
+        ),
+    ];
+    let result = generate(&courses, &SchedulePreferences::default());
+    assert_eq!(result.total_found, 2);
+    expect_sets(&result, &[&["AM", "B"], &["PM", "A", "B"]]);
+}
+
+#[test]
 fn realCatalogPlanGenerates() {
     let index = catalog();
     let courses = catalog_inputs(index, &["CS 3000", "CS 3001", "MATH 2331"]);
@@ -4568,6 +4591,27 @@ fn queued_with_seats(crn: &str, days: &[i32]) -> CourseSection {
     queued.waitlist_count = 2;
     queued.waitlist_remaining = 8;
     queued
+}
+
+#[test]
+fn open_only_skips_a_queued_optional_until_the_queue_clears() {
+    let mut courses = [
+        req("DS", "3000", vec![sec("R", "DS", "3000", &[2], 9.0, 10.0)]),
+        opt("CS", "3000", vec![queued_with_seats("Q", &[1])]),
+    ];
+    let preferences = SchedulePreferences {
+        seats: SeatPolicy::OpenOnly,
+        ..Default::default()
+    };
+    expect_sets(&generate(&courses, &preferences), &[&["R"]]);
+
+    let section = &mut courses[1].sections[0];
+    section.waitlist_count = 0;
+    section.waitlist_remaining = section.waitlist_capacity;
+    let result = generate(&courses, &preferences);
+    expect_sets(&result, &[&["R", "Q"]]);
+    let schedule = &result.schedules[0];
+    assert_eq!((schedule.min_seats, schedule.total_seats), (5, 15));
 }
 
 #[test]
