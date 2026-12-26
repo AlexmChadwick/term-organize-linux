@@ -623,6 +623,13 @@ impl BuildingTable {
 }
 
 fn intervals_for(section: &CourseSection, buildings: &mut BuildingTable) -> Vec<Interval> {
+    section_intervals(section, |meeting| buildings.id_for(meeting))
+}
+
+fn section_intervals(
+    section: &CourseSection,
+    mut building: impl FnMut(&Meeting) -> u16,
+) -> Vec<Interval> {
     let mut result = vec![];
     let mut seen = HashSet::new();
     for meeting in section.weekly_meetings() {
@@ -630,11 +637,7 @@ fn intervals_for(section: &CourseSection, buildings: &mut BuildingTable) -> Vec<
             continue;
         };
         let in_person = !(section.is_online() || meeting.is_online());
-        let place = if in_person {
-            buildings.id_for(meeting)
-        } else {
-            0
-        };
+        let place = if in_person { building(meeting) } else { 0 };
         for day in meeting.days.indices() {
             let interval = Interval {
                 day: day as u8,
@@ -1057,7 +1060,8 @@ fn preference_rejections(section: &CourseSection, p: &SchedulePreferences) -> u3
     }
     if let Some(cap) = p.max_minutes_per_day {
         let mut per_day = [0i32; 7];
-        for interval in intervals_for(section, &mut BuildingTable::default()) {
+        // The section filter counts a time slot once even when it lists multiple rooms.
+        for interval in section_intervals(section, |_| 0) {
             per_day[interval.day as usize] += interval.end - interval.start;
         }
         if per_day.iter().any(|m| *m > cap) {

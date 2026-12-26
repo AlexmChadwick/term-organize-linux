@@ -4756,3 +4756,25 @@ fn mixed_overlap_and_travel_conflicts_suggest_only_working_changes() {
     suggestion.relaxation.apply_preferences(&mut preferences);
     expect_sets(&generate(&courses, &preferences), &[&["A1", "B2"]]);
 }
+
+#[test]
+fn workload_filter_does_not_report_duplicate_rooms_as_a_blocked_course() {
+    let mut section = sec("A1", "A", "1", &[1], 9.0, 10.0);
+    let mut other_room = section.meetings[0].clone();
+    other_room.building_code = Some("SL".into());
+    section.meetings.push(other_room);
+    let mut preferences = SchedulePreferences::default();
+    preferences.max_minutes_per_day = Some(60);
+    let reasons = |section: &CourseSection| {
+        schedule::rejection_reasons(
+            section,
+            &ScheduleFilters::default(),
+            &preferences,
+            &HashSet::new(),
+        )
+    };
+    assert_eq!(reasons(&section), 0);
+    section.meetings[1].start = Some(600);
+    section.meetings[1].end = Some(660);
+    assert_eq!(reasons(&section), FilterReason::PrefWorkload.bit());
+}
