@@ -1311,6 +1311,35 @@ mod tests {
     }
 
     #[test]
+    fn competing_writers_only_publish_complete_snapshots() {
+        let dir = temp_dir("concurrent");
+        let path = dir.join("user.json");
+        let snapshots = ["A", "B"].map(|tag| {
+            serde_json::to_vec(&serde_json::json!({"searchHistory": [tag.repeat(65536)]})).unwrap()
+        });
+        atomic_write(&dir, "user.json", &snapshots[0]).unwrap();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let dir = &dir;
+            let start = &start;
+            for bytes in &snapshots {
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..8 {
+                        atomic_write(dir, "user.json", bytes).unwrap();
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..128 {
+                assert!(snapshots.contains(&fs::read(&path).unwrap()));
+            }
+        });
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_backup_rename_leaves_primary_intact_and_cleans_up() {
         let dir = temp_dir("blocked-backup");
         fs::write(dir.join("user.json"), "{}").unwrap();

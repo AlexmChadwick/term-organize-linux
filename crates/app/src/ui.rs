@@ -75,6 +75,7 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    save_notices: glib::WeakRef<adw::ToastOverlay>,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -257,7 +258,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
+    let toast = adw::ToastOverlay::new();
     let state = Rc::new(RefCell::new(State {
+        save_notices: toast.downgrade(),
         index,
         data,
         area: 0,
@@ -337,7 +340,6 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     menu_button.set_menu_model(Some(&menu_model()));
     header.pack_end(&menu_button);
 
-    let toast = adw::ToastOverlay::new();
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
@@ -4685,8 +4687,11 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
             imported.preferences.folder_sync_enabled = prefs.folder_sync_enabled;
             imported.preferences.folder_sync_path = prefs.folder_sync_path.clone();
             imported.preferences.include_student_in_export = prefs.include_student_in_export;
-            state.data = imported;
-            persist(&mut state);
+            let previous = std::mem::replace(&mut state.data, imported);
+            if !persist(&mut state) {
+                state.data = previous;
+                return;
+            }
         }
         refresh(&shell);
         toast(&shell, "Data imported");
@@ -4859,17 +4864,30 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
     });
 }
 
-fn persist(state: &mut State) {
+/// Return whether the local save succeeded. A failed sync leaves that save intact.
+fn persist(state: &mut State) -> bool {
     let dir = store::data_dir();
     match store::save_merging(&dir, &state.data, &state.stamp) {
         Ok((data, stamp)) => {
             state.data = data;
             state.stamp = stamp;
-            if let Err(error) = store::push_folder(&dir, &state.data) {
-                eprintln!("Folder sync failed: {error}");
+            if store::push_folder(&dir, &state.data).is_err() {
+                if let Some(overlay) = state.save_notices.upgrade() {
+                    overlay.add_toast(adw::Toast::new(
+                        "Saved locally. Check the sync folder and its user.json file.",
+                    ));
+                }
             }
+            true
         }
-        Err(error) => eprintln!("Local save failed: {error}"),
+        Err(_) => {
+            if let Some(overlay) = state.save_notices.upgrade() {
+                overlay.add_toast(adw::Toast::new(
+                    "Cannot save changes. Check the local user.json file and directory.",
+                ));
+            }
+            false
+        }
     }
 }
 
