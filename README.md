@@ -64,7 +64,7 @@ You need a C compiler (the catalog decoder compiles the vendored LZFSE sources),
 On Ubuntu 24.04 these packages provide GTK 4.14 and libadwaita 1.5:
 
 ```bash
-sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev poppler-utils
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev poppler-utils desktop-file-utils
 cargo test --workspace
 cargo run --release -p termorganize
 ```
@@ -92,20 +92,31 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-`packaging/` has a `.desktop` file, a metainfo file, an icon, a GNOME Shell search-provider service, a seat-watch systemd user timer, and a Flatpak manifest. `packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage on this machine. Installing the desktop files for your user:
+`packaging/` has a `.desktop` file, a metainfo file, an icon, a GNOME Shell search-provider service, a seat-watch systemd user timer, and a Flatpak manifest. `packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage on this machine. For a per-user install, run these commands from the repository root with the default Cargo target directory. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service templates use `/usr/bin`, so the commands below adjust both executable paths.
 
 ```bash
+cargo build --release --locked -p termorganize
 install -Dm755 target/release/termorganize ~/.local/bin/termorganize
+install -Dm644 data/catalog/term-*.catalog -t ~/.local/share/termorganize/catalog/
+install -Dm644 data/legal/LICENSE.txt NOTICE.md -t ~/.local/share/termorganize/
+install -Dm644 crates/core/vendor/lzfse/LICENSE ~/.local/share/termorganize/LZFSE-LICENSE.txt
 install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/applications/org.termorganize.TermOrganize.desktop
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
 install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini ~/.local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service ~/.local/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
+mkdir -p ~/.local/share/dbus-1/services
+sed "s|/usr/bin/termorganize|$HOME/.local/bin/termorganize|" packaging/org.termorganize.TermOrganize.SearchProvider.service > ~/.local/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
+update-desktop-database ~/.local/share/applications
+```
+
+For optional background checks, install `notify-send` (`libnotify-bin` on Ubuntu) and enable the user timer.
+
+```bash
 mkdir -p ~/.config/systemd/user
-sed 's|/usr/bin/termorganize|'"$HOME"'/.local/bin/termorganize|' packaging/termorganize-seat-watch.service > ~/.config/systemd/user/termorganize-seat-watch.service
+sed "s|/usr/bin/termorganize|$HOME/.local/bin/termorganize|" packaging/termorganize-seat-watch.service > ~/.config/systemd/user/termorganize-seat-watch.service
 cp packaging/termorganize-seat-watch.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
 systemctl --user enable --now termorganize-seat-watch.timer
-update-desktop-database ~/.local/share/applications || true
 ```
 
 The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and opening a PDF with Term Organize.

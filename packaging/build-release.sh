@@ -106,6 +106,8 @@ mkdir -p \
 install -Dm755 target/release/termorganize "$appdir/usr/bin/termorganize"
 install -Dm644 data/catalog/term-*.catalog -t "$appdir/usr/share/termorganize/catalog/"
 install -Dm644 data/legal/LICENSE.txt "$appdir/usr/share/termorganize/LICENSE.txt"
+install -Dm644 NOTICE.md "$appdir/usr/share/termorganize/NOTICE.md"
+install -Dm644 crates/core/vendor/lzfse/LICENSE "$appdir/usr/share/termorganize/LZFSE-LICENSE.txt"
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml \
   "$appdir/usr/share/metainfo/org.termorganize.TermOrganize.metainfo.xml"
 install -Dm644 packaging/org.termorganize.TermOrganize.svg \

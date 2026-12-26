@@ -13,16 +13,12 @@ version 3 (SPDX: `AGPL-3.0-only`).
 This program is distributed in the hope that it will be useful, but **WITHOUT ANY
 WARRANTY**; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. See the GNU Affero General Public License for more details. The full
-license text is in [`LICENSE`](LICENSE); the same text ships inside the app and can be read
-under **Settings › Acknowledgements & Licenses**.
-
-If you distribute this app (for example through TestFlight or the App Store) you must make
-its complete corresponding source code available to recipients under the same license
-(AGPL-3.0 §6). Before distributing, set `LegalText.sourceCodeURL`
-(`NEUClassSearch/Logic/Settings/LegalText.swift`) to where the source can be downloaded;
-the app's About and Licenses screens then show that link in their source-code offer. Note
-that app-store terms may impose restrictions that conflict with the AGPL; only the
-copyright holders (including SearchNEU's) can grant an exception for their code.
+license text is in the repository's [`LICENSE`](https://github.com/AlexmChadwick/term-organize-linux/blob/main/LICENSE). Linux packages include
+the same text as `share/termorganize/LICENSE.txt` under their install prefix.
+**About Term Organize** identifies the license and links to the source repository.
+If you distribute this app, make the complete corresponding source available to
+recipients under the same license (AGPL-3.0 §6). For a modified build, update
+`SOURCE_CODE_URL` in `crates/core/src/legal.rs` to point to the corresponding source.
 
 ## Based on SearchNEU
 
@@ -31,6 +27,7 @@ SearchNEU is copyright (C) Sandbox at Northeastern University and the SearchNEU 
 and is licensed under the GNU Affero General Public License v3. Upstream revision consulted:
 `3ffa0f2402054ffe1115178b92bb3b99da1bdcba` (2026-09-30).
 
+The table records the Swift project paths and upstream sources for the Linux port.
 The following parts were ported from SearchNEU's TypeScript sources to Swift and modified
 on 2026-10-02 to 2026-10-05. Each file carries a notice naming its upstream source files, the upstream
 copyright holder, the license, and the date and nature of the modification.
@@ -64,12 +61,10 @@ affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University
 Course, section, seat and instructor information is retrieved from Northeastern
 University's public class search (<https://nubanner.neu.edu/StudentRegistrationSsb>),
 the same source SearchNEU uses. Course titles, descriptions and other catalog content are
-© Northeastern University. The bundled snapshot
-(`NEUClassSearch/Resources/Catalog/term-202710.catalog`) was generated on 2026-10-03 with
-`Tools/build-catalog-snapshot.sh`. It includes the instructor names and the
-`northeastern.edu` and `neu.edu` addresses (including their subdomains) that
-Northeastern publishes in its class search. Any other address Banner had stored
-in those fields was removed from the bundled snapshot. This data belongs to Northeastern
+© Northeastern University. The Linux app bundles Fall 2026 and Spring 2027 snapshots in
+`data/catalog/term-202710.catalog` and `data/catalog/term-202730.catalog`.
+The instructor email filter allows only the exact domains `northeastern.edu`
+and `neu.edu`. It excludes subdomains. This data belongs to Northeastern
 University and is **not** covered by this project's AGPL license grant. "Northeastern
 University" and "NUpath" are used only descriptively; no Northeastern logos or other marks
 are included.
@@ -88,29 +83,23 @@ The degree plan importer reads, and the exporter reproduces, the text layout of 
 Northeastern's degree audit planner creates with *View Plan* (header fields, “Completed
 Courses”, semester headings and course lines, on A4 pages in Helvetica). The layout was
 reimplemented from a sample export; no code, templates or other material from the degree
-audit system are included, and the PDF library that system uses is not used here (exports
-are drawn with Apple's UIKit). Imported plans stay on the device.
-
-## Third-party software
-
-No third-party libraries or assets are used; the only third-party code is the
-SearchNEU-derived code listed above. The app uses only Apple system frameworks (such as
-SwiftUI, WidgetKit, EventKit, UserNotifications, BackgroundTasks, AppIntents, CoreSpotlight,
-CloudKit, FoundationModels, NaturalLanguage, PDFKit, UniformTypeIdentifiers and Foundation).
-Apple Intelligence (FoundationModels) runs on the device; nothing typed into the schedule
-description is sent anywhere. SF Symbols are used in the interface under Apple's terms; the
-app icon is an original vector drawing and does not use SF Symbols.
+audit system are included. Linux imports text using Poppler's `pdftotext` and writes PDFs
+with `crates/core/src/degree_format.rs`. Optional folder sync writes plan data without
+the student name and ID. PDF and JSON exports omit those fields by default.
 
 ## Linux port
 
-The GNOME build in this tree (`crates/core`, `crates/app`) is a further modification of the
+The GNOME build in this tree (`crates/core`, `crates/app`, `crates/mcp`) is a further modification of the
 Swift sources above, released under the same AGPL-3.0-only terms. Search, schedule generation,
 degree audit, NUpath matching, requisite parsing, and seat comparison follow those Swift
 files, which themselves follow SearchNEU where the table says so. The window uses GTK 4 and
-libadwaita. iCloud is a folder of JSON. Spotlight is a GNOME Shell search provider. Schedule
+libadwaita. Folder sync uses JSON. GNOME Shell provides desktop search. Schedule
 descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sent to a model.
 
-The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library in
+## Third-party software
+
+The Rust dependencies are listed in the crate manifests and pinned in `Cargo.lock`.
+The bundled catalog snapshots are LZFSE-compressed. The decoder is the vendored C library in
 `crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
 (`crates/core/vendor/lzfse/LICENSE`). HTTP uses the `ureq` crate. Neither is covered by the
 SearchNEU grant; both are separate third-party components.

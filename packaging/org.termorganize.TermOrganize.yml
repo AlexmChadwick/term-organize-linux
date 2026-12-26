@@ -36,6 +36,8 @@ modules:
       - install -Dm644 data/catalog/term-202710.catalog /app/share/termorganize/catalog/term-202710.catalog
       - install -Dm644 data/catalog/term-202730.catalog /app/share/termorganize/catalog/term-202730.catalog
       - install -Dm644 data/legal/LICENSE.txt /app/share/termorganize/LICENSE.txt
+      - install -Dm644 NOTICE.md /app/share/termorganize/NOTICE.md
+      - install -Dm644 crates/core/vendor/lzfse/LICENSE /app/share/termorganize/LZFSE-LICENSE.txt
       - install -Dm644 packaging/org.termorganize.TermOrganize.desktop /app/share/applications/org.termorganize.TermOrganize.desktop
       - install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml /app/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
       - install -Dm644 packaging/org.termorganize.TermOrganize.svg /app/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg

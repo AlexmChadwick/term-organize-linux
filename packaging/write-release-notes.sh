@@ -7,6 +7,8 @@ Term Organize ${tag} is a draft build for testing. It is not a published release
 
 Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.
 
+[Source code](https://github.com/AlexmChadwick/term-organize-linux/tree/${tag}) is available under AGPL-3.0-only. Course information is © Northeastern University and is outside that grant.
+
 ## Verify
 
 The signing key is \`Term Organize Releases (unofficial)\`, fingerprint \`5276 3E58 9A37 573E 2C75 5AE2 A120 52B3 ED28 4C89\`.
