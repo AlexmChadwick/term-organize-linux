@@ -12,7 +12,7 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account and does not collect analytics or tracking. The app stores schedules, degree plans, and the watchlist locally. If you enable folder sync, it also writes a copy of `user.json` to the folder you choose. On startup it reads that copy if it is newer than the local file. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
@@ -22,23 +22,23 @@ One window. The sidebar is Search, Subjects, Saved, Professors, Free Rooms, Sche
 
 This repository ships `data/catalog/term-202710.catalog` and `data/catalog/term-202730.catalog` (Fall 2026 and Spring 2027). Those files are enough to search, build schedules, and read sections offline.
 
-**Search.** The box takes a course, a professor, a CRN, or a short name such as "orgo". A linked control filters **All**, **Undergrad**, or **Grad**. Undergrad is a course number below 5000. Grad is 5000 and up. That band combines with the other filters: open seats, honors, no prerequisites, no corequisites, subject, campus, in person or online, NUpath, level, credits, weekdays, and a start or end time. Sort is relevance, course number, title, or open seats.
+**Search.** The box takes a course, a professor, a CRN, or a short name such as "orgo". A linked control filters **All**, **Undergrad**, or **Grad**. Undergrad is a course number below 5000. Grad is 5000 and up. That band combines with the other filters: open seats, honors, no prerequisites, no corequisites, subject, campus, class type, in person or online, NUpath, level, credits, weekdays, and a start or end time. Sort is relevance, course number, title, or open seats.
 
 Course lists and section lists are single-selection list views. Arrow keys move one row while that list has focus, and the selected row scrolls into view. Activating a course opens it. Activating a section copies its CRN. On the saved list, Delete or Backspace removes the selected course.
 
-**Seats and waitlist.** A section row shows seats remaining and waitlist remaining, for example `4 seats · waitlist 2`. The detail under the list shows enrollment and waitlist against capacity: `Enrollment 28 / 40 · Waitlist 2 / 10`. Search rows show how many sections are open.
+**Seats and waitlist.** Section rows show available seats and the number of people waiting. For example, `4 of 40 open · Waitlist 0/10` means four seats are open and nobody is waiting. A queue takes priority over spare seats, so `0 of 40 open · Waitlist 2/10` counts as closed for search, scheduling, and seat alerts. If Banner omits the waitlist capacity, the row shows just the queue length when someone is waiting.
 
 **CPS restriction.** When loaded restrictions limit every known section to College of Professional Studies students, the course says "Restricted to CPS (College of Professional Studies) students". A mix says "Some sections are CPS only". A CPS-only section repeats the longer note. Restrictions that have not been loaded stay blank.
 
 **Variable credits.** A course whose low and high credit values differ is variable credit. Search shows the range. On a schedule row and on a degree-plan semester, that course has a whole-number stepper labeled like `Credits: 4 (1 to 8)`. The value stays inside the catalog range.
 
-**Schedules.** Add courses, mark which ones are required, and generate. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
+**Schedules.** Add courses, mark which ones are required, and generate. The page draws the week. **Export .ics** saves weekly meetings and final exams for the selected result. The app reports entries skipped for unusable dates and skips the save dialog if there are no events. The calendar name combines the plan and term (`My Plan - Fall 2026`) or uses just the term for an unnamed plan. **Export image** writes a PNG of the week. **Copy CRNs** copies the selected result.
 
 **Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
 
 **Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
 
-**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. Free rooms draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
+**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. Free rooms draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). For a course missing from the open term, the app checks other bundled terms before asking Banner.
 
 Shortcuts:
 
@@ -71,9 +71,9 @@ cargo run --release -p termorganize
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb.
+`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb. CI also runs the otherwise ignored background portal regression in a D-Bus session under Xvfb.
 
-Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
+Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file by default.
 
 ## Commands
 
