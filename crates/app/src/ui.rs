@@ -224,7 +224,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.present();
         return;
     };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
+    let (mut stamp, warning) = store::load_with_warning(&store::data_dir());
+    let mut data = stamp.baseline.clone();
     if data.preferences.selected_term_code.is_none() {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
@@ -236,7 +237,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             stamp = next;
         }
     }
-    pull_folder(&mut data);
+    if warning.is_none() {
+        pull_folder(&mut data);
+    }
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -334,6 +337,11 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     column.append(&header);
     column.append(&split);
     toast.set_child(Some(&column));
+    if let Some(message) = warning {
+        let notice = adw::Toast::new(message);
+        notice.set_timeout(0);
+        toast.add_toast(notice);
+    }
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -4658,10 +4666,17 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
-        let imported = store::import_json(&text);
+        let Ok(mut imported) = store::import_snapshot(&text) else {
+            toast(&shell, "Cannot import incomplete or unsupported user data");
+            return;
+        };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
+            let prefs = &state.data.preferences;
+            imported.preferences.folder_sync_enabled = prefs.folder_sync_enabled;
+            imported.preferences.folder_sync_path = prefs.folder_sync_path.clone();
+            imported.preferences.include_student_in_export = prefs.include_student_in_export;
             state.data = imported;
             persist(&mut state);
         }
@@ -4840,6 +4855,8 @@ fn persist(state: &mut State) {
     if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
         state.data = data;
         state.stamp = stamp;
+    } else {
+        return;
     }
     if state.data.preferences.folder_sync_enabled {
         if let Some(dir) = &state.data.preferences.folder_sync_path {

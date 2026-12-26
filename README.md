@@ -75,6 +75,8 @@ cargo run --release -p termorganize
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
 
+Each local save keeps the previous file in `user.json.bak`. If the app cannot decode `user.json`, it warns you and shows the backup when available. Changes cannot be saved while the file is invalid. Close the app and MCP server, preserve both files, then restore a known good copy as `user.json`. For a newer file version, use a compatible app version.
+
 ## Commands
 
 ```text

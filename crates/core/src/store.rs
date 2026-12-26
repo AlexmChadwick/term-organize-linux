@@ -102,19 +102,35 @@ pub fn load_stamped(dir: &Path) -> (UserData, FileStamp) {
 }
 
 pub fn read_stamp(dir: &Path) -> FileStamp {
-    match inspect(dir) {
-        Ok(disk) if disk.unreadable => FileStamp {
-            baseline: UserData::default(),
-            hash: disk.hash,
-            mtime: disk.mtime,
-        },
-        Ok(disk) => FileStamp {
-            baseline: disk.data.unwrap_or_default(),
-            hash: disk.hash,
-            mtime: disk.mtime,
-        },
-        Err(_) => FileStamp::empty(),
+    load_with_warning(dir).0
+}
+
+/// A damaged primary stays in place and blocks writes. Only the app may
+/// display the backup. Plan tools must still report a storage error.
+pub fn load_with_warning(dir: &Path) -> (FileStamp, Option<&'static str>) {
+    let Ok(disk) = inspect(dir) else {
+        return (
+            FileStamp::empty(),
+            Some("Cannot read user.json. Changes may not be saved."),
+        );
+    };
+    let mut stamp = FileStamp {
+        baseline: disk.data.unwrap_or_default(),
+        hash: disk.hash,
+        mtime: disk.mtime,
+    };
+    if !disk.unreadable {
+        return (stamp, None);
     }
+    let backup = dir.join("user.json.bak");
+    if let Some(data) = fs::read_to_string(&backup)
+        .ok()
+        .and_then(|text| parse_user_text(&backup, &text).ok())
+    {
+        stamp.baseline = data;
+        return (stamp, Some("Cannot load user.json. Showing user.json.bak. Changes cannot be saved until user.json is repaired."));
+    }
+    (stamp, Some("Cannot load user.json or its backup. Changes cannot be saved until user.json is repaired."))
 }
 
 /// True when `user.json` changed since `stamp` was taken.
@@ -140,7 +156,7 @@ pub(crate) fn file_changed(
 }
 
 pub fn load_user(dir: &Path) -> UserData {
-    load_user_checked(dir).unwrap_or_else(|_| UserData::default())
+    read_stamp(dir).baseline
 }
 
 /// Read `user.json` for a plan tool.
@@ -165,6 +181,10 @@ pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
 fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
+    parse_user_value(path, value)
+}
+
+fn parse_user_value(path: &Path, value: serde_json::Value) -> Result<UserData, String> {
     let Some(object) = value.as_object() else {
         return Err(format!(
             "{} is malformed JSON (expected an object)",
@@ -185,7 +205,8 @@ fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
             ));
         }
     }
-    let mut data = UserData::from_json_lossy(text);
+    let mut data: UserData = serde_json::from_value(value)
+        .map_err(|_| format!("{} is malformed JSON (invalid user data)", path.display()))?;
     keep_one_primary(&mut data);
     Ok(data)
 }
@@ -319,50 +340,29 @@ struct DiskFile {
 
 fn inspect(dir: &Path) -> Result<DiskFile, String> {
     let path = dir.join("user.json");
-    if !path.is_file() {
-        return Ok(DiskFile {
-            hash: String::new(),
-            mtime: None,
-            data: None,
-            unreadable: false,
-        });
-    }
-    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(DiskFile {
+                hash: String::new(),
+                mtime: None,
+                data: None,
+                unreadable: false,
+            })
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let hash = sha256_hex(&bytes);
     let mtime = file_mtime(&path);
-    match parsed_user(&bytes) {
-        Ok(data) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: Some(data),
-            unreadable: false,
-        }),
-        Err(()) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: None,
-            unreadable: true,
-        }),
-    }
-}
-
-fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if !value.is_object() {
-        return Err(());
-    }
-    if let Some(version) = value.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err(());
-        };
-        if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(());
-        }
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let mut data = UserData::from_json_lossy(&text);
-    keep_one_primary(&mut data);
-    Ok(data)
+    let data = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| parse_user_text(&path, text).ok());
+    Ok(DiskFile {
+        hash,
+        mtime,
+        unreadable: data.is_none(),
+        data,
+    })
 }
 
 /// Publish a complete file by renaming within its destination directory.
@@ -392,8 +392,9 @@ fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
     let bytes = text.into_bytes();
     let path = dir.join("user.json");
     match fs::read(&path) {
-        Ok(previous) => atomic_write(dir, "user.json.bak", &previous)
-            .map_err(|error| error.to_string())?,
+        Ok(previous) => {
+            atomic_write(dir, "user.json.bak", &previous).map_err(|error| error.to_string())?
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
@@ -538,6 +539,25 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
         }
     }
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
+}
+
+/// Replacing all user data requires a complete export. A partial object
+/// would otherwise silently clear any collections omitted from the input.
+pub fn import_snapshot(text: &str) -> Result<UserData, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    for field in [
+        "version",
+        "preferences",
+        "plans",
+        "saved",
+        "degreePlans",
+        "watchlist",
+    ] {
+        if value.get(field).is_none() {
+            return Err(format!("Missing {field} in user data"));
+        }
+    }
+    parse_user_value(Path::new("user.json"), value)
 }
 
 pub fn import_json(text: &str) -> UserData {
@@ -1103,6 +1123,47 @@ mod tests {
         assert!(save_user(&dir, &UserData::default()).is_err());
         assert_eq!(fs::read(dir.join("user.json")).unwrap(), b"{}");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_displays_backup_but_never_overwrites_an_invalid_primary() {
+        let dir = temp_dir("recovery");
+        let path = dir.join("user.json");
+        let mut data = UserData::default();
+        data.add_degree_plan(degree("Recovery"));
+        save_user(&dir, &data).unwrap();
+        let good = fs::read(&path).unwrap();
+        save_user(&dir, &UserData::default()).unwrap();
+        for bad in [
+            b"{".as_slice(),
+            b"\xff",
+            b"null",
+            b"[]",
+            br#"{"version":"1"}"#,
+            br#"{"version":99}"#,
+            br#"{"degreePlans":[false]}"#,
+            br#"{"plans":{}}"#,
+        ] {
+            fs::write(&path, bad).unwrap();
+            let (stamp, warning) = load_with_warning(&dir);
+            assert!(warning.is_some());
+            assert_eq!(names(&stamp.baseline), ["Recovery"]);
+            assert_eq!(load_user(&dir), stamp.baseline);
+            assert!(load_user_checked(&dir).is_err());
+            assert!(save_user(&dir, &data).is_err());
+            assert!(save_merging(&dir, &data, &stamp).is_err());
+            assert!(fold_external(&dir, &data, &stamp).unwrap().is_none());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+            assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), good);
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(load_user(&dir), UserData::default());
+        assert!(load_with_warning(&dir).1.is_none());
+        fs::write(&path, "{").unwrap();
+        fs::write(dir.join("user.json.bak"), "[]").unwrap();
+        assert_eq!(load_user(&dir), UserData::default());
+        assert!(load_with_warning(&dir).1.is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 
