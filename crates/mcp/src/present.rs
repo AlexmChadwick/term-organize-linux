@@ -3,7 +3,7 @@
 //! the core Northeastern filter before they leave the process.
 
 use serde_json::{json, Value};
-use termorganize_core::email::retain_northeastern_addresses;
+use termorganize_core::email::{redact_json_emails, retain_northeastern_addresses};
 use termorganize_core::model::{
     course_cps_only, credit_number, label_minutes, Course, CourseSection, Instructor,
 };
@@ -45,6 +45,9 @@ pub fn kept_email(field: &str) -> Option<String> {
 
 pub fn instructor_json(instructor: &Instructor) -> Value {
     let mut value = json!({ "name": instructor.display_name() });
+    if instructor.name.contains('@') {
+        redact_json_emails(&mut value["name"]);
+    }
     if let Some(email) = instructor.email.as_deref().and_then(kept_email) {
         value["email"] = json!(email);
     }
@@ -176,6 +179,27 @@ mod tests {
             assert_eq!(out["waitlist_count"], count);
             assert_eq!(out["waitlist_capacity"], capacity);
         }
+    }
+
+    #[test]
+    fn instructor_output_scrubs_names_and_omits_disallowed_email_fields() {
+        let mut instructor = Instructor {
+            name: "Example, Faculty private@example.org".into(),
+            primary: true,
+            email: Some("personal@example.org; alias@husky.neu.edu".into()),
+        };
+        assert_eq!(
+            instructor_json(&instructor),
+            json!({"name": "Faculty Example"})
+        );
+        instructor.email = Some(
+            "faculty@NEU.EDU, private@example.org; second@northeastern.edu bad@neu.edu.example"
+                .into(),
+        );
+        assert_eq!(
+            instructor_json(&instructor),
+            json!({"name": "Faculty Example", "email": "faculty@NEU.EDU second@northeastern.edu"})
+        );
     }
 
     #[test]
