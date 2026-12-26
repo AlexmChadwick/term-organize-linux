@@ -2845,6 +2845,13 @@ pub struct IcsExport {
     pub skipped_finals: usize,
 }
 
+impl IcsExport {
+    /// A calendar with only headers has nothing to save.
+    pub fn is_empty(&self) -> bool {
+        self.weekly_meetings == 0 && self.final_exams == 0
+    }
+}
+
 /// The calendar and file label for a plan: `<plan> - <term>`, or the term alone when the plan name is blank.
 pub fn calendar_name(plan_name: &str, term_name: &str) -> String {
     if plan_name.trim().is_empty() {
