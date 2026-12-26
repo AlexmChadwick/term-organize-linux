@@ -386,3 +386,69 @@ fn old_files_take_the_default_and_a_refresh_clamps_a_saved_choice() {
     assert!((rows[1].credits - 6.0).abs() < 1e-9);
     assert!((rows[2].credits - 0.0).abs() < 1e-9);
 }
+
+#[test]
+fn view_plan_preserves_repeated_rows_and_their_chosen_hours() {
+    use termorganize_core::degree_format::{hours_label, parse, pdf, pdf_text, text};
+
+    let input = "Plan Name: Readings\nStudent: TEST_NAME\nStudentID: TEST_ID\n\
+                 Completed Courses:\nCS 8982 (0.5 Hours) Readings\n\
+                 Fall 2027 (99.0 Hours)\nCS8982 (1.0 Hour) Readings\n\
+                 CS  8982 (1.0 Hour) Readings\nCS 8982 (8.0 Hours) Readings";
+    let plan = parse(input, None).unwrap().plan;
+    let mut data = UserData {
+        degree_plans: vec![plan],
+        ..UserData::default()
+    };
+    let second = data.degree_plans[0].terms[0].courses[1].id;
+    planlogic::set_chosen_credits(&mut data, CreditEdit::DegreeRow(second), 3.0);
+    let plan = &data.degree_plans[0];
+    assert_eq!(hours_label(1.01), "(1.0 Hours)");
+    assert!(text(plan, 0, false).contains("Fall  2027 (12.0 Hours)"));
+
+    let check = |output: &str| {
+        let result = parse(output, None).unwrap();
+        assert!(
+            result.skipped_lines.is_empty(),
+            "{:?}",
+            result.skipped_lines
+        );
+        let copy = result.plan;
+        assert_eq!(copy.student_name, None);
+        assert_eq!(copy.student_id, None);
+        assert_eq!(copy.completed.len(), 1);
+        assert_eq!(copy.completed_credits(), 0.5);
+        assert_eq!(copy.terms.len(), 1);
+        let rows = &copy.terms[0].courses;
+        assert_eq!(
+            rows.iter().map(|r| r.credits).collect::<Vec<_>>(),
+            [1.0, 3.0, 8.0]
+        );
+        assert_eq!(copy.planned_credits(), 12.0);
+        let all = copy.completed.iter().chain(rows);
+        assert!(all
+            .clone()
+            .all(|r| r.label == "CS 8982" && r.title == "Readings"));
+        assert_eq!(all.map(|r| r.id).collect::<HashSet<_>>().len(), 4);
+    };
+    check(&text(plan, 0, false));
+    let bytes = pdf(plan, 0, false);
+    check(&pdf_text(&bytes));
+
+    // Exercise the same layout extraction as the app when Poppler is installed.
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new("pdftotext")
+        .args(["-layout", "-nopgbrk", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        result => result.unwrap(),
+    };
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    check(&String::from_utf8(output.stdout).unwrap());
+}
