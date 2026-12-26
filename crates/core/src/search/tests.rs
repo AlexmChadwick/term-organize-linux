@@ -32,12 +32,14 @@ fn shorthand_respects_whole_words_subjects_and_code_prefixes() {
     );
     let index = catalog(
         json!([
-            {"subject":"CS", "number":"1200", "title":"Political Economy"},
+            {"subject":"ECON", "number":"1100", "title":"Political Economy"},
+            {"subject":"CS", "number":"1200", "title":"Design"},
             {"subject":"CS", "number":"2100", "title":"Program Design and Implementation 1"}
         ]),
         json!([]),
     );
-    for text in ["poli", "cs1", "CS 12"] {
+    assert_eq!(find(&index, "poli").results[0].course.code(), "ECON 1100");
+    for text in ["cs1", "CS 12"] {
         let results = find(&index, text).results;
         assert_eq!(results.len(), 1, "{text}");
         assert_eq!(results[0].course.number, "1200");
