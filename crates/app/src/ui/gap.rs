@@ -277,7 +277,7 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
     });
 }
 
-fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
+pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
     let code = index.catalog.term.code.clone();
     {
         let shell_ref = shell.borrow();

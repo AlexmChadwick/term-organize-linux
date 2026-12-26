@@ -1372,6 +1372,7 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
 
 #[derive(Clone)]
 struct SectionLine {
+    term: String,
     section: CourseSection,
     seats: String,
     style: Option<&'static str>,
@@ -1390,11 +1391,21 @@ fn section_list(
         column.append(&dim_label("No sections in this term."));
         return column.upcast();
     }
+    let term = shell
+        .borrow()
+        .state
+        .borrow()
+        .index
+        .catalog
+        .term
+        .code
+        .clone();
     let lines: Vec<SectionLine> = sections
         .iter()
         .map(|section| {
             let (seats, style) = seat_display(section);
             SectionLine {
+                term: term.clone(),
                 seats,
                 style,
                 summary: format!(
@@ -1472,7 +1483,7 @@ fn section_list(
                         move || {
                             let crn = row.widget_name().to_string();
                             if let Some(line) = by_crn.get(&crn) {
-                                watch_section(&shell, &line.section, &course_title);
+                                watch_section(&shell, &line.term, &line.section, &course_title);
                             }
                         }
                     }),
@@ -1637,9 +1648,10 @@ fn fill_section_details(
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
     let shell_watch = shell.clone();
+    let term = line.term.clone();
     let section = line.section.clone();
     let course_title = course_title.to_string();
-    watch.connect_clicked(move |_| watch_section(&shell_watch, &section, &course_title));
+    watch.connect_clicked(move |_| watch_section(&shell_watch, &term, &section, &course_title));
     buttons.append(&copy);
     buttons.append(&watch);
     host.append(&buttons);
@@ -2930,26 +2942,15 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
 }
 
 fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let rows = {
+    let (watched, missing) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let now = now_secs();
-        state
-            .data
-            .watchlist
-            .iter()
-            .map(|w| {
-                let missing = state.missing_watch.contains(&w.id());
-                (
-                    w.crn.clone(),
-                    w.course_key.clone(),
-                    format!("{} · {}", w.course_key, w.course_title),
-                    watchlist::row_line(w, missing, now),
-                    w.notify_on_waitlist,
-                )
-            })
-            .collect::<Vec<_>>()
+        (
+            Rc::new(state.data.watchlist.clone()),
+            state.missing_watch.clone(),
+        )
     };
+    let now = now_secs();
     let root = page_column("Watchlist", "Seat alerts run while Term Organize is open, and termorganize --seat-watch can run from a timer.");
     let check = gtk::Button::with_label("Check seats");
     check.add_css_class("suggested-action");
@@ -2959,7 +2960,7 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         move |_| check_seats(&shell)
     });
     root.append(&check);
-    if rows.is_empty() {
+    if watched.is_empty() {
         let status = adw::StatusPage::new();
         status.set_icon_name(Some("alarm-symbolic"));
         status.set_title("No sections watched");
@@ -2972,12 +2973,9 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
-    let watched: Rc<Vec<(String, CourseKey)>> = Rc::new(
-        rows.iter()
-            .map(|(crn, key, _, _, _)| (crn.clone(), key.clone()))
-            .collect(),
-    );
-    for (crn, key, title, seats, wait) in rows {
+    for watch in watched.iter() {
+        let id = watch.id();
+        let seats = watchlist::row_line(watch, missing.contains(&id), now);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(8);
         row.set_margin_bottom(8);
@@ -2987,21 +2985,25 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         text.set_hexpand(true);
         text.append(
             &gtk::Label::builder()
-                .label(format!("CRN {crn} · {title}"))
+                .label(format!(
+                    "{} · CRN {} · {} · {}",
+                    watch.term_code, watch.crn, watch.course_key, watch.course_title
+                ))
+                .ellipsize(gtk::pango::EllipsizeMode::End)
                 .xalign(0.0)
                 .build(),
         );
         text.append(&dim_label(&seats));
         row.append(&text);
         let toggle = gtk::CheckButton::with_label("Waitlist");
-        toggle.set_active(wait);
+        toggle.set_active(watch.notify_on_waitlist);
         let shell_t = shell.clone();
-        let crn_t = crn.clone();
-        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &crn_t, b.is_active()));
+        let toggle_id = id.clone();
+        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &toggle_id, b.is_active()));
         let remove = gtk::Button::with_label("Remove");
         let shell_r = shell.clone();
-        let crn_r = crn.clone();
-        remove.connect_clicked(move |_| remove_watch(&shell_r, &crn_r));
+        let remove_id = id.clone();
+        remove.connect_clicked(move |_| remove_watch(&shell_r, &remove_id));
         row.append(&toggle);
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
@@ -3011,17 +3013,17 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             vec![
                 menu_action("Open", {
                     let shell = shell.clone();
-                    let key = key.clone();
-                    move || gap::open_course_window(&shell, &key)
+                    let watch = watch.clone();
+                    move || open_watch(&shell, &watch)
                 }),
                 menu_action("Copy CRN", {
                     let shell = shell.clone();
-                    let crn = crn.clone();
+                    let crn = watch.crn.clone();
                     move || copy_text(&shell, &crn, "CRN copied")
                 }),
                 menu_action("Remove", {
                     let shell = shell.clone();
-                    move || remove_watch(&shell, &crn)
+                    move || remove_watch(&shell, &id)
                 }),
             ],
         );
@@ -3031,16 +3033,16 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let shell = shell.clone();
         let watched = watched.clone();
         move |_, row| {
-            if let Some((_, key)) = watched.get(row.index() as usize) {
-                gap::open_course_window(&shell, key);
+            if let Some(watch) = watched.get(row.index() as usize) {
+                open_watch(&shell, watch);
             }
         }
     });
     attach_delete_key(&list, {
         let shell = shell.clone();
         Rc::new(move |index| {
-            if let Some((crn, _)) = watched.get(index as usize) {
-                remove_watch(&shell, crn);
+            if let Some(watch) = watched.get(index as usize) {
+                remove_watch(&shell, &watch.id());
             }
         })
     });
@@ -4267,16 +4269,29 @@ fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     persist(&mut state);
 }
 
-fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &str) {
+fn open_watch(shell: &Rc<RefCell<Shell>>, watch: &WatchItem) {
+    if shell.borrow().state.borrow().index.catalog.term.code != watch.term_code {
+        let Some(index) = index_for_code(&watch.term_code) else {
+            toast(
+                shell,
+                &format!("Download term {} to open this course.", watch.term_code),
+            );
+            return;
+        };
+        gap::install_index(shell, index);
+    }
+    gap::open_course_window(shell, &watch.course_key);
+}
+
+fn watch_section(shell: &Rc<RefCell<Shell>>, term: &str, section: &CourseSection, title: &str) {
     let already = {
         let shell = shell.borrow();
         let state = shell.state.borrow();
-        let term = &state.index.catalog.term.code;
         state
             .data
             .watchlist
             .iter()
-            .any(|w| &w.term_code == term && w.crn == section.crn)
+            .any(|w| w.term_code == term && w.crn == section.crn)
     };
     if already {
         toast(shell, "Already watched");
@@ -4285,9 +4300,8 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
         state.data.watchlist.push(WatchItem {
-            term_code: term,
+            term_code: term.into(),
             course_title: title.into(),
             added_at: now_secs(),
             ..WatchItem::seed(section)
@@ -4297,22 +4311,21 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
     toast(shell, "Watching that section");
 }
 
-fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) {
+fn set_waitlist(shell: &Rc<RefCell<Shell>>, id: &str, on: bool) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
-            item.notify_on_waitlist = on;
-        }
+        state.data.set_watch_waitlist(id, on);
         persist(&mut state);
     }
 }
 
-fn remove_watch(shell: &Rc<RefCell<Shell>>, crn: &str) {
+fn remove_watch(shell: &Rc<RefCell<Shell>>, id: &str) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data.watchlist.retain(|w| w.crn != crn);
+        state.data.remove_watch(id);
+        state.missing_watch.remove(id);
         persist(&mut state);
     }
     refresh(shell);
@@ -4773,9 +4786,13 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
             }
             for alert in alerts {
                 let _ = std::process::Command::new("notify-send")
-                    .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
+                    .args([
+                        "--app-name=Term Organize",
+                        &alert.notification_title(),
+                        &alert.body(),
+                    ])
                     .status();
-                toast(&shell, &alert.title());
+                toast(&shell, &alert.notification_title());
             }
             refresh(&shell);
             glib::ControlFlow::Break

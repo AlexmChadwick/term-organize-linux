@@ -418,6 +418,16 @@ impl Default for UserData {
 }
 
 impl UserData {
+    pub fn set_watch_waitlist(&mut self, id: &str, on: bool) {
+        if let Some(item) = self.watchlist.iter_mut().find(|w| w.id() == id) {
+            item.notify_on_waitlist = on;
+        }
+    }
+
+    pub fn remove_watch(&mut self, id: &str) {
+        self.watchlist.retain(|w| w.id() != id);
+    }
+
     /// Decode lists item by item so one unreadable entry does not drop the rest.
     pub fn from_json_lossy(text: &str) -> Self {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -601,6 +611,24 @@ mod watch_seed_tests {
             "waitlistRemaining": 10 - wait_count,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn watch_actions_only_affect_the_selected_term() {
+        let mut data = UserData::default();
+        for term in ["202710", "202730"] {
+            data.watchlist.push(WatchItem {
+                term_code: term.into(),
+                ..WatchItem::seed(&section(0, 2))
+            });
+        }
+        let first = data.watchlist[0].clone();
+        let id = data.watchlist[1].id();
+        data.set_watch_waitlist(&id, true);
+        assert!(data.watchlist[1].notify_on_waitlist);
+        assert_eq!(data.watchlist[0], first);
+        data.remove_watch(&id);
+        assert_eq!(data.watchlist, [first]);
     }
 
     #[test]

@@ -32,6 +32,9 @@ impl WatchlistAlert {
             AlertKind::Waitlist => format!("Waitlist spot open in {}", self.course_key),
         }
     }
+    pub fn notification_title(&self) -> String {
+        format!("{} · {}", self.title(), self.term_code)
+    }
     pub fn body(&self) -> String {
         match self.kind {
             AlertKind::Seats => {

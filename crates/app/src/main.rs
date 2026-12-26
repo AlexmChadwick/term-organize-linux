@@ -112,7 +112,11 @@ fn seat_watch() -> i32 {
     }
     for alert in &report.alerts {
         let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
+            .args([
+                "--app-name=Term Organize",
+                &alert.notification_title(),
+                &alert.body(),
+            ])
             .status();
         println!("alert\t{}\t{}", alert.crn, alert.body());
     }
