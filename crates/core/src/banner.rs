@@ -683,20 +683,24 @@ fn course_sections(
     }
     match page.get("data") {
         Some(serde_json::Value::Array(_)) => {}
-        None | Some(serde_json::Value::Null)
+        Some(serde_json::Value::Null)
             if page.get("success").and_then(|value| value.as_bool()) == Some(true) =>
         {
             return Ok(Vec::new());
         }
         _ => return Err("Banner did not return a section list".into()),
     }
-    Ok(sections_of(page)?
+    let rows = sections_of(page)?;
+    if rows.iter().any(|row| {
+        row.subject.is_empty()
+            || row.course_number.is_empty()
+            || row.course_reference_number.is_empty()
+    }) {
+        return Err("Banner returned a section without a course or CRN".into());
+    }
+    Ok(rows
         .into_iter()
-        .filter(|section| {
-            section.subject == key.subject
-                && section.course_number == key.number
-                && !section.course_reference_number.is_empty()
-        })
+        .filter(|section| section.subject == key.subject && section.course_number == key.number)
         .collect())
 }
 
@@ -926,20 +930,18 @@ impl BannerClient {
     }
 
     /// Open a Banner search session and read current seats for one course.
-    /// Falls back to the bundled snapshot when Banner is unreachable.
+    /// Propagate failures so callers can keep the last successful check.
     pub fn live_seats(
         &self,
         term: &str,
         subject: &str,
         number: &str,
     ) -> Result<Vec<LiveSeat>, String> {
-        let cookie = self.open_session(term)?;
-        let page = self.search_page(&cookie, term, Some(subject), Some(number), 0, 500)?;
-        parse_live_seats(
-            &serde_json::to_string(&page).map_err(|e| e.to_string())?,
-            subject,
-            number,
-        )
+        let key = CourseKey {
+            subject: subject.into(),
+            number: number.into(),
+        };
+        live_counts(self.fetch_course_sections(term, &key)?)
     }
 
     /// Current seats for each distinct subject and number. One failure fails the batch
@@ -1146,12 +1148,9 @@ impl BannerClient {
                 .get("totalCount")
                 .and_then(|value| value.as_i64())
                 .unwrap_or(0);
-            let success = page.get("success").and_then(|value| value.as_bool());
             let rows = page.get("data").and_then(|value| value.as_array());
-            if success == Some(false)
-                || (rows.is_none() && success != Some(true))
-                || (total > i64::from(offset) && rows.is_none_or(Vec::is_empty))
-            {
+            let expected = (total - i64::from(offset)).clamp(0, i64::from(PAGE_SIZE));
+            if rows.map_or(0, Vec::len) < expected as usize {
                 return Err("Banner returned an incomplete section list".into());
             }
             if rows.into_iter().flatten().any(|row| {
@@ -1576,55 +1575,51 @@ pub struct LiveSeat {
 
 pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<LiveSeat>, String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let mut seats = Vec::new();
-    let Some(rows) = value.get("data").and_then(|d| d.as_array()) else {
-        if value.get("success").and_then(|v| v.as_bool()) == Some(true) {
-            return Ok(Vec::new());
-        }
-        return Err("Banner did not return a section list".into());
+    let key = CourseKey {
+        subject: subject.into(),
+        number: number.into(),
     };
-    for item in rows {
-        let crn = item
-            .get("courseReferenceNumber")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if crn.is_empty() {
-            continue;
-        }
-        let same_subject = item.get("subject").and_then(|v| v.as_str()) == Some(subject);
-        let same_number = item.get("courseNumber").and_then(|v| v.as_str()) == Some(number);
-        if !same_subject || !same_number {
-            continue;
-        }
-        let seats_remaining = item
-            .get("crossListAvailable")
-            .and_then(|v| v.as_i64())
-            .or_else(|| item.get("seatsAvailable").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-        let waitlist_remaining = item
-            .get("waitAvailable")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        let waitlist_count = item.get("waitCount").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        let waitlist_capacity = item
-            .get("waitCapacity")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        let seat_capacity = item
-            .get("maximumEnrollment")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        seats.push(LiveSeat {
-            crn,
-            seats_remaining,
-            waitlist_remaining,
-            waitlist_count,
-            waitlist_capacity,
-            seat_capacity,
-        });
+    let rows = course_sections(&value, &key)?;
+    let returned = value["data"].as_array().map_or(0, Vec::len);
+    if value["totalCount"]
+        .as_u64()
+        .is_some_and(|total| total > returned as u64)
+    {
+        return Err("Banner returned an incomplete section list".into());
     }
-    Ok(seats)
+    live_counts(rows)
+}
+
+fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
+    rows.into_iter()
+        .map(|row| {
+            let waitlist_capacity = row.wait_capacity.unwrap_or(0);
+            let waitlist_count = match (row.wait_count, row.wait_available) {
+                (Some(count), _) => count,
+                (None, Some(left)) => waitlist_capacity.saturating_sub(left).max(0),
+                (None, None) if waitlist_capacity > 0 => {
+                    return Err("Banner omitted waitlist counts".into())
+                }
+                _ => 0,
+            };
+            Ok(LiveSeat {
+                crn: row.course_reference_number,
+                seats_remaining: row
+                    .cross_list_available
+                    .or(row.seats_available)
+                    .ok_or("Banner omitted available seats")?,
+                waitlist_remaining: row
+                    .wait_available
+                    .unwrap_or_else(|| waitlist_capacity.saturating_sub(waitlist_count).max(0)),
+                waitlist_count,
+                waitlist_capacity,
+                seat_capacity: row
+                    .cross_list_capacity
+                    .or(row.maximum_enrollment)
+                    .unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 /// Overlay a live seat response onto the snapshot sections a watchlist cares about.
@@ -2048,6 +2043,44 @@ mod tests {
         assert_eq!(faculty[3].email, None);
         assert!(faculty_instructors("<html>Unavailable</html>").is_err());
         assert!(faculty_instructors(r#"{"fmt":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_or_incomplete_search_is_not_a_missing_watch() {
+        for body in [
+            r#"{"success":false,"data":[]}"#,
+            r#"{"success":true,"data":{}}"#,
+            r#"{"success":true,"totalCount":1,"data":null}"#,
+            r#"{"success":true,"data":[{}]}"#,
+            r#"{"data":[{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000"}]}"#,
+        ] {
+            assert!(parse_live_seats(body, "CS", "3000").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn live_search_rejects_the_wrong_term_then_recovers_with_queue_counts() {
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let page = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[{"term":"202710",
+            "courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+            "crossListCapacity":50,"maximumEnrollment":20,"crossListAvailable":2.0,
+            "seatsAvailable":0,"waitCapacity":10,"waitAvailable":8}]}"#,
+        );
+        let (client, server) = tcp_fixture([session, page, session, page]);
+        assert!(client.live_seats("202730", "CS", "3000").is_err());
+        let seats = client.live_seats("202710", "CS", "3000").unwrap();
+        assert_eq!(
+            (
+                seats[0].seats_remaining,
+                seats[0].seat_capacity,
+                seats[0].waitlist_count
+            ),
+            (2, 50, 2)
+        );
+        server.join().unwrap();
     }
 
     #[test]
