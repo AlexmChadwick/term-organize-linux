@@ -167,3 +167,67 @@ fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
     let draft = interpret("work Fridays 6 am-8 pm").unwrap();
     assert_eq!(draft.blocked_times.unwrap()[0].start, "06:00");
 }
+
+#[test]
+fn class_and_hour_caps_count_as_one_setting() {
+    let draft = interpret("No more than three classes a day and at most 5 hours of class each day")
+        .unwrap();
+    assert_eq!(draft.filled_count(), 1);
+    let p = draft.applied(&SchedulePreferences::default());
+    assert_eq!(p.max_classes_per_day, Some(3));
+    assert_eq!(p.max_minutes_per_day, Some(300));
+    for text in [
+        "9 classes per day",
+        "13 hours a day",
+        "at least 3 classes a day",
+        "2 classes per week",
+        "0 hours daily",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn avoided_times_win_without_overwriting_other_preferences() {
+    let draft = interpret("I like mornings but avoid early mornings and prefer evenings").unwrap();
+    let p = draft.applied(&SchedulePreferences::default());
+    assert_eq!(p.band(TimeBand::EarlyMorning), TimePreference::Avoid);
+    assert_eq!(p.band(TimeBand::Morning), TimePreference::Prefer);
+    assert_eq!(p.band(TimeBand::Evening), TimePreference::Prefer);
+    assert_eq!(draft.filled_count(), 2);
+    let draft = interpret("No mornings, prefer afternoons, avoid nights").unwrap();
+    assert_eq!(draft.preferred_times, Some(vec![DraftTime::Afternoon]));
+    assert_eq!(
+        draft.avoided_times,
+        Some(vec![
+            DraftTime::EarlyMorning,
+            DraftTime::Morning,
+            DraftTime::Night
+        ])
+    );
+    assert!(interpret("nothing before 10 in the morning")
+        .unwrap()
+        .preferred_times
+        .is_none());
+}
+
+#[test]
+fn survey_options_and_seat_polarity() {
+    let draft =
+        interpret("I want fewer days, time to walk, hybrid classes and no waitlists").unwrap();
+    assert_eq!(draft.layout, Some(DraftLayout::FewerDays));
+    assert_eq!(draft.breaks, Some(DraftBreaks::TimeToWalk));
+    assert_eq!(draft.format, Some(DraftFormat::Hybrid));
+    assert_eq!(draft.seats, Some(DraftSeats::OpenSeatsOnly));
+    let draft = interpret(
+        "Spread my classes out, in-person, wait lists are fine, avoid back-to-back classes",
+    )
+    .unwrap();
+    assert_eq!(draft.layout, Some(DraftLayout::SpreadOut));
+    assert_eq!(draft.breaks, Some(DraftBreaks::AvoidBackToBack));
+    assert_eq!(draft.format, Some(DraftFormat::InPerson));
+    assert_eq!(draft.seats, Some(DraftSeats::WaitlistOk));
+}

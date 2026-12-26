@@ -474,27 +474,17 @@ impl PreferencesDraft {
     }
 }
 
+const NUMBERS: [&str; 12] = [
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+    "twelve",
+];
+
 fn has_quantity(text: &str) -> bool {
     text.chars().any(char::is_numeric)
-        || [
-            "one",
-            "two",
-            "three",
-            "four",
-            "five",
-            "six",
-            "seven",
-            "eight",
-            "nine",
-            "ten",
-            "twelve",
-            "couple",
-            "no more than",
-            "at most",
-            "max",
-        ]
-        .iter()
-        .any(|w| text.contains(w))
+        || NUMBERS
+            .into_iter()
+            .chain(["couple", "no more than", "at most", "max"])
+            .any(|word| text.contains(word))
 }
 
 fn clauses_of(text: &str) -> Vec<String> {
@@ -620,6 +610,64 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     Ok(draft)
 }
 
+fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
+    static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([0-9]+|[a-z]+) (class(?:es)?|hours?)(?: of class(?:es)?)? (?:per day|a day|each day|every day|in a day|in one day|daily|on the same day)\b").unwrap()
+    });
+    for m in LIMIT.captures_iter(text) {
+        let prefix = text[..m.get(0).unwrap().start()].trim_end();
+        if prefix.ends_with("at least") || prefix.ends_with("minimum of") {
+            continue;
+        }
+        let number = m[1].parse::<i32>().ok().or_else(|| {
+            NUMBERS
+                .into_iter()
+                .position(|word| word == &m[1])
+                .map(|i| i as i32 + 1)
+        });
+        match number {
+            Some(n @ 1..=8) if m[2].starts_with("class") => draft.max_classes_per_day = Some(n),
+            Some(n @ 1..=12) if m[2].starts_with("hour") => draft.max_hours_per_day = Some(n),
+            _ => {}
+        }
+    }
+}
+
+fn time_bands(text: &str, draft: &mut PreferencesDraft) {
+    use DraftTime::*;
+    static BAND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:(avoid|no|not a|dislike|don't want|don’t want) |(?:prefer|like|love) )?(early mornings?|morning person|mornings?|midday|afternoons?|evenings?|night owl|nights?)\b").unwrap()
+    });
+    for m in BAND.captures_iter(text) {
+        let bands: &[DraftTime] = match &m[2] {
+            "early morning" | "early mornings" => &[EarlyMorning],
+            "morning person" | "mornings" => &[EarlyMorning, Morning],
+            "morning" => &[Morning],
+            "midday" => &[Midday],
+            "afternoon" | "afternoons" => &[Afternoon],
+            "evening" | "evenings" => &[Evening],
+            "night owl" => &[Afternoon, Evening, Night],
+            _ => &[Night],
+        };
+        // A time qualifier like "before 10 in the morning" is not a preference.
+        if m[0] == m[2] && !m[2].ends_with('s') && !matches!(&m[2], "morning person" | "night owl")
+        {
+            continue;
+        }
+        let target = if m.get(1).is_some() {
+            &mut draft.avoided_times
+        } else {
+            &mut draft.preferred_times
+        };
+        let times = target.get_or_insert_with(Vec::new);
+        for band in bands {
+            if !times.contains(band) {
+                times.push(*band);
+            }
+        }
+    }
+}
+
 fn extract(text: &str) -> PreferencesDraft {
     let lower = text.to_ascii_lowercase();
     let mut draft = PreferencesDraft {
@@ -630,16 +678,8 @@ fn extract(text: &str) -> PreferencesDraft {
     if lower.contains("lunch") || lower.contains("meal") {
         draft.wants_lunch = Some(true);
     }
-    if lower.contains("morning person") || lower.contains("mornings") {
-        draft.preferred_times = Some(vec![DraftTime::EarlyMorning, DraftTime::Morning]);
-    }
-    if lower.contains("night owl") || lower.contains("evenings") {
-        draft.preferred_times = Some(vec![
-            DraftTime::Afternoon,
-            DraftTime::Evening,
-            DraftTime::Night,
-        ]);
-    }
+    time_bands(&lower, &mut draft);
+    daily_limits(&lower, &mut draft);
     if lower.contains("fewer days") || lower.contains("long weekend") {
         draft.layout = Some(DraftLayout::FewerDays);
     }
@@ -659,15 +699,19 @@ fn extract(text: &str) -> PreferencesDraft {
     } else if lower.contains("in person") || lower.contains("in-person") {
         draft.format = Some(DraftFormat::InPerson);
     }
-    if lower.contains("waitlist") {
-        draft.seats = Some(DraftSeats::WaitlistOk);
-    } else if lower.contains("open seat") {
+    if ["no waitlist", "no wait list", "no wait-list", "open seat"]
+        .iter()
+        .any(|cue| lower.contains(cue))
+    {
         draft.seats = Some(DraftSeats::OpenSeatsOnly);
+    } else if lower.contains("waitlist")
+        || lower.contains("wait list")
+        || lower.contains("wait-list")
+    {
+        draft.seats = Some(DraftSeats::WaitlistOk);
     }
-    draft.blocked_times = Some(find_blocks(&lower));
-    if draft.blocked_times.as_ref().is_some_and(|b| b.is_empty()) {
-        draft.blocked_times = None;
-    }
+    let blocks = find_blocks(&lower);
+    draft.blocked_times = (!blocks.is_empty()).then_some(blocks);
     draft
 }
 
