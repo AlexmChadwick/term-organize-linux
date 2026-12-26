@@ -131,3 +131,89 @@ fn professor_limit_uses_display_order_and_topic_hits_require_special_topics() {
     assert_eq!(topics[0].course.subject, "ZZ");
     assert_eq!(topics[0].match_note.as_deref(), Some("Topic match"));
 }
+
+#[test]
+fn combined_filters_require_one_qualifying_section_and_sort_by_its_seats() {
+    let course = |number: &str| {
+        json!({
+            "subject":"CS", "number":number, "title":"Algorithms",
+            "attributes":["NCND","NCFQ"], "minCredits":1, "maxCredits":4
+        })
+    };
+    let section = |number: &str, crn: &str, seats: i32| {
+        json!({
+            "subject":"CS", "number":number, "crn":crn, "seatsRemaining":seats,
+            "campus":"Boston", "instructionMethod":"Online", "classType":"Lecture",
+            "honors":true, "meetings":[
+                {"days":2,"start":540,"end":600},
+                {"days":32,"start":480,"end":700,"kind":"Final Exam"},
+                {"days":32}
+            ]
+        })
+    };
+    let mut other_campus = section("5000", "10001", 40);
+    other_campus["campus"] = json!("Seattle");
+    let mut queued = section("5002", "10004", 10);
+    queued["waitlistCount"] = json!(1);
+    let mut extra_meeting = section("5002", "10005", 12);
+    extra_meeting["meetings"][1]["kind"] = json!("Lecture");
+    let mut missing_path = course("5003");
+    missing_path["attributes"] = json!(["NCND"]);
+    let index = catalog(
+        json!([course("5000"), course("5001"), course("5002"), missing_path]),
+        json!([
+            other_campus,
+            section("5000", "10002", 2),
+            section("5001", "10003", 5),
+            queued,
+            extra_meeting,
+            section("5003", "10006", 9)
+        ]),
+    );
+    let mut query = SearchQuery {
+        filters: SearchFilters {
+            subjects: HashSet::from(["CS".into()]),
+            nupaths: HashSet::from([NuPath::Nd, NuPath::Fq]),
+            levels: HashSet::from([5]),
+            course_level: CourseLevel::Grad,
+            min_credits: Some(4.0),
+            max_credits: Some(4.0),
+            no_prerequisites: true,
+            no_corequisites: true,
+            campuses: HashSet::from(["Boston".into()]),
+            class_types: HashSet::from(["Lecture".into()]),
+            honors_only: true,
+            open_seats_only: true,
+            instruction: InstructionFilter::Online,
+            allowed_days: Some(DaySet::MONDAY),
+            starts_after: Some(540),
+            ends_before: Some(600),
+        },
+        sort: SearchSort::OpenSeats,
+        ..Default::default()
+    };
+    assert_eq!(query.filters.active_count(), 14);
+    for text in ["", "cs5", "algo"] {
+        query.text = text.into();
+        let results = search(&query, &index).results;
+        let rows: Vec<_> = results
+            .iter()
+            .map(|r| {
+                (
+                    r.course.number.as_str(),
+                    r.stats.section_count,
+                    r.stats.seats_remaining,
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("5001", 1, 5), ("5000", 1, 2)], "{text}");
+    }
+    query.filters.starts_after = Some(541);
+    assert!(search(&query, &index).results.is_empty());
+    query.filters.starts_after = None;
+    query.filters.ends_before = Some(599);
+    assert!(search(&query, &index).results.is_empty());
+    query.filters.ends_before = None;
+    query.filters.course_level = CourseLevel::Undergrad;
+    assert!(search(&query, &index).results.is_empty());
+}
