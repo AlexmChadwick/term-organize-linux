@@ -34,6 +34,7 @@ const DEVICE_PREF_FIELDS: &[&str] = &[
     "seatCheckMinutes",
     "autoRefreshSeats",
     "colorScheme",
+    "includeStudentInExport",
 ];
 
 pub fn record_key_plan(id: &str) -> String {
@@ -146,7 +147,8 @@ pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
 
 pub fn export_snapshot(data: &UserData) -> Vec<Record> {
     let mut records = vec![];
-    let prefs = serde_json::to_value(&data.preferences).unwrap_or(serde_json::json!({}));
+    let prefs = serde_json::to_value(SyncedPreferences::from_app(&data.preferences))
+        .unwrap_or(serde_json::json!({}));
     records.push(Record {
         key: "preferences".into(),
         kind: "preferences".into(),
@@ -641,8 +643,7 @@ pub fn modified_at(
 
 pub fn synced_form(plan: &DegreePlan) -> DegreePlan {
     let mut plan = plan.clone();
-    plan.student_name = None;
-    plan.student_id = None;
+    strip_device_fields(&mut plan);
     plan
 }
 
@@ -1181,10 +1182,12 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
     match remote {
         RemoteValue::SchedulePlan(plan) => Entity::SchedulePlan(plan.clone()),
         RemoteValue::DegreePlan(plan) => {
-            let mut plan = plan.clone();
+            let mut plan = synced_form(plan);
             if let Some(Entity::DegreePlan(local)) = current {
-                plan.student_name = local.student_name.clone();
-                plan.student_id = local.student_id.clone();
+                if local.id == plan.id {
+                    plan.student_name.clone_from(&local.student_name);
+                    plan.student_id.clone_from(&local.student_id);
+                }
             }
             Entity::DegreePlan(plan)
         }

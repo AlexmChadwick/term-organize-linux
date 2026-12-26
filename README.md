@@ -77,6 +77,8 @@ Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog
 
 Each local save keeps the previous file in `user.json.bak`. If the app cannot decode `user.json`, it warns you and shows the backup when available. Changes cannot be saved while the file is invalid. Close the app and MCP server, preserve both files, then restore a known good copy as `user.json`. For a newer file version, use a compatible app version.
 
+Choose a separate sync folder and apply the folder path. On launch, a newer complete folder snapshot replaces local collections. Student names and IDs are restored only from local degree plans with matching IDs. Search history, folder settings and the export opt-in stay local. If the folder file is invalid or from a newer version, sync leaves it alone until you repair or move it.
+
 ## Commands
 
 ```text

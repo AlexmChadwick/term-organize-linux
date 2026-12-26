@@ -8,6 +8,7 @@
 
 use crate::merge;
 use crate::model::{DegreePlan, UserData};
+use crate::sync::{strip_device_fields, SyncedPreferences};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -534,8 +535,7 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
     let mut copy = data.clone();
     if !include_student {
         for plan in &mut copy.degree_plans {
-            plan.student_name = None;
-            plan.student_id = None;
+            strip_device_fields(plan);
         }
     }
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
@@ -566,17 +566,73 @@ pub fn import_json(text: &str) -> UserData {
     data
 }
 
-/// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores `student_name`/`student_id` from the local plan with the same id.
-pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let mut data = import_json(text);
+/// Never accept identity fields from a folder, even for a newly added plan.
+fn folder_snapshot(text: &str, local: &UserData) -> Result<UserData, String> {
+    let mut data = import_snapshot(text)?;
     for plan in &mut data.degree_plans {
+        strip_device_fields(plan);
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
-            plan.student_name = mine.student_name.clone().or(plan.student_name.take());
-            plan.student_id = mine.student_id.clone().or(plan.student_id.take());
+            plan.student_name.clone_from(&mine.student_name);
+            plan.student_id.clone_from(&mine.student_id);
         }
     }
-    data
+    data.preferences = SyncedPreferences::from_app(&data.preferences).applied(&local.preferences);
+    data.search_history.clone_from(&local.search_history);
+    Ok(data)
+}
+
+pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
+    folder_snapshot(text, local).unwrap_or_else(|_| local.clone())
+}
+
+fn sync_dir(data: &UserData) -> Option<&Path> {
+    let prefs = &data.preferences;
+    prefs
+        .folder_sync_path
+        .as_deref()
+        .filter(|path| prefs.folder_sync_enabled && !path.trim().is_empty())
+        .map(Path::new)
+}
+
+/// Pull before any startup saves can advance the local modification time.
+pub fn pull_folder(local: &UserData, stamp: &FileStamp) -> Result<Option<UserData>, String> {
+    let Some(dir) = sync_dir(local) else {
+        return Ok(None);
+    };
+    if !should_pull_folder(user_file_mtime(dir), stamp.mtime) {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(dir.join("user.json")).map_err(|e| e.to_string())?;
+    folder_snapshot(&text, local).map(Some)
+}
+
+/// Only call after a successful local save. Never publish a local backup or
+/// replace an unreadable or newer-format folder file.
+pub fn push_folder(local_dir: &Path, data: &UserData) -> Result<(), String> {
+    let Some(dir) = sync_dir(data) else {
+        return Ok(());
+    };
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+    if dir == local_dir.canonicalize().map_err(|e| e.to_string())? {
+        return Err("Choose a sync folder separate from the local data directory".into());
+    }
+    match fs::read_to_string(dir.join("user.json")) {
+        Ok(text) => {
+            import_snapshot(&text)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let mut shared = data.clone();
+    for plan in &mut shared.degree_plans {
+        strip_device_fields(plan);
+    }
+    shared.preferences =
+        SyncedPreferences::from_app(&data.preferences).applied(&Default::default());
+    shared.search_history.clear();
+    let bytes = serde_json::to_vec_pretty(&shared).map_err(|e| e.to_string())?;
+    atomic_write(&dir, "user.json", &bytes).map_err(|e| e.to_string())
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -703,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_import_keeps_folder_student_info_when_local_has_none() {
+    fn folder_import_rejects_folder_student_info_when_local_has_none() {
         let mut plan = student_plan("Plan", Some(("Folder", "F-1")));
         let folder = export_json(
             &UserData {
@@ -719,11 +775,150 @@ mod tests {
             ..UserData::default()
         };
         let imported = import_folder_json(&folder, &local);
-        assert_eq!(
-            imported.degree_plans[0].student_name.as_deref(),
-            Some("Folder")
+        assert_eq!(imported.degree_plans[0].student_name, None);
+        assert_eq!(imported.degree_plans[0].student_id, None);
+    }
+
+    #[test]
+    fn folder_writes_are_atomic_and_private_even_with_export_opt_in() {
+        let dir = temp_dir("sync-out");
+        let folder = dir.join("shared");
+        let path = folder.join("user.json");
+        let mut data = UserData::default();
+        data.add_degree_plan(student_plan("Plan", Some(("NAME_MARKER", "ID_MARKER"))));
+        data.search_history.push("PRIVATE_QUERY".into());
+        data.preferences.include_student_in_export = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        push_folder(&dir, &data).unwrap();
+        assert!(!folder.exists());
+        data.preferences.folder_sync_enabled = true;
+        save_user(&dir, &data).unwrap();
+        push_folder(&dir, &data).unwrap();
+        let first = fs::read_to_string(&path).unwrap();
+        let local = fs::read_to_string(dir.join("user.json")).unwrap();
+        for key in [
+            "studentName",
+            "studentId",
+            "NAME_MARKER",
+            "ID_MARKER",
+            "PRIVATE_QUERY",
+            "folderSyncPath",
+        ] {
+            assert!(!first.contains(key));
+            assert!(local.contains(key));
+        }
+        assert!(
+            !import_snapshot(&first)
+                .unwrap()
+                .preferences
+                .include_student_in_export
         );
-        assert_eq!(imported.degree_plans[0].student_id.as_deref(), Some("F-1"));
+        assert!(export_json(&data, true).contains("ID_MARKER"));
+        assert!(!export_json(&data, false).contains("ID_MARKER"));
+        let old = dir.join("old");
+        fs::hard_link(&path, &old).unwrap();
+        data.degree_plans[0].name = "Edited".into();
+        push_folder(&dir, &data).unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), first);
+        assert_eq!(names(&load_user_checked(&folder).unwrap()), ["Edited"]);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(dir.join("user.json")).unwrap(), local);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_cannot_replace_local_file_through_a_directory_alias() {
+        let dir = temp_dir("sync-alias");
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let mut data = UserData::default();
+        data.add_degree_plan(student_plan("Plan", Some(("LOCAL", "LOCAL_ID"))));
+        data.preferences.folder_sync_enabled = true;
+        save_user(&dir, &data).unwrap();
+        let before = fs::read(dir.join("user.json")).unwrap();
+        for path in [&dir, &alias] {
+            data.preferences.folder_sync_path = Some(path.display().to_string());
+            assert!(push_folder(&dir, &data).is_err());
+            assert_eq!(fs::read(dir.join("user.json")).unwrap(), before);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn newer_folder_restores_only_matching_local_fields_and_preferences() {
+        let dir = temp_dir("sync-in");
+        let folder = dir.join("shared");
+        fs::create_dir(&folder).unwrap();
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        local.preferences.seat_check_minutes = 30;
+        local.search_history.push("local query".into());
+        local.add_degree_plan(student_plan("Original", Some(("LOCAL", "unused"))));
+        local.degree_plans[0].student_id = None;
+        save_user(&dir, &local).unwrap();
+        let stamp = read_stamp(&dir);
+        let mut remote = UserData::default();
+        remote.preferences.include_student_in_export = true;
+        remote.preferences.show_weekends = true;
+        let mut plan = student_plan("Changed", Some(("REMOTE", "REMOTE_ID")));
+        plan.id = local.degree_plans[0].id;
+        remote.degree_plans = vec![student_plan("New", Some(("OTHER", "OTHER_ID"))), plan];
+        let path = folder.join("user.json");
+        fs::write(&path, export_json(&remote, true)).unwrap();
+        let time = stamp.mtime.unwrap();
+        set_mtime(&path, time);
+        assert!(pull_folder(&local, &stamp).unwrap().is_none());
+        set_mtime(&path, time + Duration::from_secs(10));
+        let incoming = pull_folder(&local, &stamp).unwrap().unwrap();
+        let (saved, _) = save_merging(&dir, &incoming, &stamp).unwrap();
+        assert_eq!(saved, load_user_checked(&dir).unwrap());
+        assert_eq!(names(&saved), ["New", "Changed"]);
+        assert_eq!(saved.degree_plans[0].student_name, None);
+        assert_eq!(saved.degree_plans[0].student_id, None);
+        assert_eq!(saved.degree_plans[1].student_name.as_deref(), Some("LOCAL"));
+        assert_eq!(saved.degree_plans[1].student_id, None);
+        assert_eq!(saved.search_history, local.search_history);
+        local.preferences.show_weekends = true;
+        assert_eq!(saved.preferences, local.preferences);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_folder_files_cannot_clear_local_data_or_be_overwritten() {
+        let dir = temp_dir("sync-invalid");
+        let folder = dir.join("shared");
+        fs::create_dir(&folder).unwrap();
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        data.add_degree_plan(degree("Keep"));
+        save_user(&dir, &data).unwrap();
+        let stamp = read_stamp(&dir);
+        let path = folder.join("user.json");
+        let mut invalid = serde_json::to_value(&data).unwrap();
+        invalid["plans"] = serde_json::json!([false]);
+        let mut future = serde_json::to_value(&data).unwrap();
+        future["version"] = 99.into();
+        for bad in [
+            "",
+            "{",
+            "null",
+            "[]",
+            "{}",
+            r#"{"unrelated":true}"#,
+            &invalid.to_string(),
+            &future.to_string(),
+        ] {
+            fs::write(&path, bad).unwrap();
+            set_mtime(&path, stamp.mtime.unwrap() + Duration::from_secs(10));
+            assert!(pull_folder(&data, &stamp).is_err());
+            assert_eq!(import_folder_json(bad, &data), data);
+            assert!(push_folder(&dir, &data).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+            assert_eq!(load_user_checked(&dir).unwrap(), stamp.baseline);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {

@@ -224,28 +224,35 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.present();
         return;
     };
-    let (mut stamp, warning) = store::load_with_warning(&store::data_dir());
+    let dir = store::data_dir();
+    let (mut stamp, mut warning) = store::load_with_warning(&dir);
     let mut data = stamp.baseline.clone();
+    let mut pulled = false;
+    if warning.is_none() {
+        match store::pull_folder(&data, &stamp) {
+            Ok(Some(imported)) => {
+                data = imported;
+                pulled = true;
+            }
+            Ok(None) => {}
+            Err(_) => warning = Some("Cannot load the sync folder file. Using local data."),
+        }
+    }
     if data.preferences.selected_term_code.is_none() {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
     let loaded = data.clone();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    if warning.is_none() {
-        pull_folder(&mut data);
-    }
-    let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
+    if pulled || data != loaded {
+        match store::save_merging(&dir, &data, &stamp) {
+            Ok((saved, next)) => {
+                data = saved;
+                stamp = next;
+            }
+            Err(_) => {
+                data = stamp.baseline.clone();
+                warning = Some("Cannot save startup changes. Using the previous local data.");
+            }
         }
     }
     apply_scheme(&data.preferences);
@@ -4567,7 +4574,8 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             .clone()
             .unwrap_or_default(),
     );
-    path_row.connect_changed({
+    path_row.set_show_apply_button(true);
+    path_row.connect_apply({
         let shell = shell.clone();
         move |row| {
             let text = row.text().trim().to_string();
@@ -4852,19 +4860,16 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
 }
 
 fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
-        state.stamp = stamp;
-    } else {
-        return;
-    }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
+    let dir = store::data_dir();
+    match store::save_merging(&dir, &state.data, &state.stamp) {
+        Ok((data, stamp)) => {
+            state.data = data;
+            state.stamp = stamp;
+            if let Err(error) = store::push_folder(&dir, &state.data) {
+                eprintln!("Folder sync failed: {error}");
+            }
         }
+        Err(error) => eprintln!("Local save failed: {error}"),
     }
 }
 
@@ -4946,31 +4951,6 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         state.stamp = stamp;
     }
     refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
-    };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
-        }
-    }
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
