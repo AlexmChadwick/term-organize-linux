@@ -3,13 +3,11 @@
 mod search_provider;
 mod ui;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use termorganize_core::archive;
-use termorganize_core::banner::{self, BannerClient};
+use termorganize_core::banner::BannerClient;
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::links::{self, AppLink};
-use termorganize_core::model::*;
 use termorganize_core::search::{self, SearchQuery};
 use termorganize_core::store;
 use termorganize_core::watchlist;
@@ -81,81 +79,47 @@ fn print_search(text: &str) {
 }
 
 fn seat_watch() -> i32 {
-    let Some(index) = load_index() else {
-        eprintln!("termorganize: no catalog for seat watch");
-        return 1;
-    };
     let dir = store::data_dir();
     let (mut data, stamp) = store::load_stamped(&dir);
-    let watched = data.watchlist.clone();
-    let client = BannerClient::default();
-    let mut live: HashMap<String, Vec<CourseSection>> = HashMap::new();
-    let mut terms: Vec<String> = watched.iter().map(|item| item.term_code.clone()).collect();
-    terms.sort();
-    terms.dedup();
-    let mut failed = false;
-    for term_code in &terms {
-        let items: Vec<_> = watched
-            .iter()
-            .filter(|item| &item.term_code == term_code)
-            .cloned()
-            .collect();
-        let mut keys: Vec<(String, String)> = items
-            .iter()
-            .map(|item| {
-                (
-                    item.course_key.subject.clone(),
-                    item.course_key.number.clone(),
-                )
-            })
-            .collect();
-        keys.sort();
-        keys.dedup();
-        let pairs: Vec<(String, CourseKey)> = items
-            .iter()
-            .map(|item| (item.crn.clone(), item.course_key.clone()))
-            .collect();
-        match client.live_seats_for_keys(term_code, &keys) {
-            Ok(seats) => {
-                live.insert(
-                    term_code.clone(),
-                    banner::sections_with_live_seats(&index.catalog.sections, &pairs, &seats),
-                );
-            }
-            Err(error) => {
-                eprintln!("termorganize: could not refresh seats for {term_code} ({error})");
-                failed = true;
-            }
-        }
+    if data.watchlist.is_empty() {
+        println!("ok\t0 watched");
+        return 0;
     }
-    if live.is_empty() && !watched.is_empty() {
+    let client = BannerClient::default();
+    let index = load_index();
+    let (term, sections) = index
+        .as_ref()
+        .map(|i| (i.catalog.term.code.as_str(), i.catalog.sections.as_slice()))
+        .unwrap_or_default();
+    let result = watchlist::fetch(&data.watchlist, term, sections, |term, keys| {
+        client.live_seats_for_keys(term, keys)
+    });
+    for error in &result.errors {
+        eprintln!("termorganize: could not refresh seats for {error}");
+    }
+    if result.live.is_empty() {
         return 1;
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let report = watchlist::compare(&watched, &live, now);
-    for updated in &report.items {
-        if let Some(slot) = data.watchlist.iter_mut().find(|w| w.id() == updated.id()) {
-            *slot = updated.clone();
-        }
+    let report = watchlist::compare(&data.watchlist, &result.live, now);
+    data.watchlist = report.items;
+    if let Err(error) = store::save_merging(&dir, &data, &stamp) {
+        eprintln!("termorganize: could not save seat check ({error})");
+        return 1;
     }
-    let _ = store::save_merging(&dir, &data, &stamp);
     for alert in &report.alerts {
         let _ = std::process::Command::new("notify-send")
             .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
             .status();
         println!("alert\t{}\t{}", alert.crn, alert.body());
     }
-    if report.alerts.is_empty() {
-        println!("ok\t{} watched", watched.len());
+    if report.alerts.is_empty() && result.errors.is_empty() {
+        println!("ok\t{} watched", data.watchlist.len());
     }
-    if failed {
-        1
-    } else {
-        0
-    }
+    i32::from(!result.errors.is_empty())
 }
 
 pub fn open_target(raw: &str) -> Option<AppLink> {

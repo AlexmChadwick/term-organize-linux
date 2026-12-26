@@ -4715,7 +4715,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    let (watched, snapshot, terms) = {
+    let (watched, snapshot, term) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let watched = state.data.watchlist.clone();
@@ -4727,74 +4727,45 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
             return;
         }
         let snapshot = state.index.catalog.sections.clone();
-        let mut terms: Vec<String> = watched.iter().map(|item| item.term_code.clone()).collect();
-        terms.sort();
-        terms.dedup();
-        (watched, snapshot, terms)
+        (watched, snapshot, state.index.catalog.term.code.clone())
     };
     toast(shell, "Checking watched sections with Banner…");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let client = BannerClient::default();
-        let mut live = HashMap::new();
-        let mut error = None;
-        for term in &terms {
-            let items: Vec<_> = watched
-                .iter()
-                .filter(|item| &item.term_code == term)
-                .cloned()
-                .collect();
-            let mut keys: Vec<(String, String)> = items
-                .iter()
-                .map(|item| {
-                    (
-                        item.course_key.subject.clone(),
-                        item.course_key.number.clone(),
-                    )
-                })
-                .collect();
-            keys.sort();
-            keys.dedup();
-            let pairs: Vec<(String, CourseKey)> = items
-                .iter()
-                .map(|item| (item.crn.clone(), item.course_key.clone()))
-                .collect();
-            match client.live_seats_for_keys(term, &keys) {
-                Ok(seats) => {
-                    live.insert(
-                        term.clone(),
-                        banner::sections_with_live_seats(&snapshot, &pairs, &seats),
-                    );
-                }
-                Err(message) => error = Some(message),
-            }
-        }
-        let _ = tx.send((live, error));
+        let result = watchlist::fetch(&watched, &term, &snapshot, |term, keys| {
+            client.live_seats_for_keys(term, keys)
+        });
+        let _ = tx.send((watched, result));
     });
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
-        Ok((live, error)) => {
+        Ok((watched, result)) => {
             BUSY.store(false, Ordering::SeqCst);
-            if live.is_empty() {
+            let message = result.errors.join(", ");
+            if result.live.is_empty() {
                 toast(
                     &shell,
-                    &format!(
-                        "Banner unreachable ({}). Showing the last check.",
-                        error.unwrap_or_else(|| "no response".into())
-                    ),
+                    &format!("Seat check failed for {message}. Showing the last check."),
                 );
                 return glib::ControlFlow::Break;
             }
             let alerts = {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
-                let report = watchlist::compare(&state.data.watchlist, &live, now_secs());
-                state.missing_watch = report.missing_ids.iter().cloned().collect();
+                let state = &mut *state;
+                let report = watchlist::apply(
+                    &state.data.watchlist,
+                    &watched,
+                    &result.live,
+                    now_secs(),
+                    &mut state.missing_watch,
+                );
                 state.data.watchlist = report.items;
-                persist(&mut state);
+                persist(state);
                 report.alerts
             };
-            if let Some(message) = error {
+            if !result.errors.is_empty() {
                 toast(
                     &shell,
                     &format!("Some terms could not be checked ({message})."),

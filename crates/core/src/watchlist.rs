@@ -1,9 +1,10 @@
 //! Seat and waitlist alerts. A section alerts when it goes from no seats to some,
 //! or (when asked) when a full section's waitlist gains room.
 
+use crate::banner::{sections_with_live_seats, LiveSeat};
 use crate::links::section_url;
 use crate::model::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AlertKind {
@@ -177,11 +178,66 @@ pub fn section_name(section: &CourseSection) -> String {
     }
 }
 
+/// A failed term has no entry in live. A successful empty term has an empty entry.
+pub struct Refresh {
+    pub live: HashMap<String, Vec<CourseSection>>,
+    pub errors: Vec<String>,
+}
+
+/// Fetch each term independently. A CRN only identifies a section within its term.
+pub fn fetch(
+    items: &[WatchItem],
+    snapshot_term: &str,
+    snapshot: &[CourseSection],
+    mut lookup: impl FnMut(&str, &[(String, String)]) -> Result<Vec<LiveSeat>, String>,
+) -> Refresh {
+    let mut terms = BTreeMap::new();
+    for item in items {
+        terms
+            .entry(item.term_code.as_str())
+            .or_insert_with(Vec::new)
+            .push((item.crn.clone(), item.course_key.clone()));
+    }
+    let mut live = HashMap::new();
+    let mut errors = Vec::new();
+    for (term, pairs) in terms {
+        let mut keys: Vec<_> = pairs
+            .iter()
+            .map(|(_, key)| (key.subject.clone(), key.number.clone()))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        match lookup(term, &keys) {
+            Ok(seats) => {
+                let sections = if term == snapshot_term { snapshot } else { &[] };
+                live.insert(
+                    term.to_owned(),
+                    sections_with_live_seats(sections, &pairs, &seats),
+                );
+            }
+            Err(error) => errors.push(format!("{term} ({error})")),
+        }
+    }
+    Refresh { live, errors }
+}
+
 /// `live` maps term code to the sections fetched for that term. Terms absent from the map are left alone.
 pub fn compare(
     items: &[WatchItem],
     live: &HashMap<String, Vec<CourseSection>>,
     checked_at: f64,
+) -> Outcome {
+    apply(items, items, live, checked_at, &mut HashSet::new())
+}
+
+/// Apply a background check to watches still present and unchanged since dispatch.
+/// Keep current notification preferences and missing flags for unchecked watches.
+pub fn apply(
+    items: &[WatchItem],
+    requested: &[WatchItem],
+    live: &HashMap<String, Vec<CourseSection>>,
+    checked_at: f64,
+    missing_watch: &mut HashSet<String>,
 ) -> Outcome {
     let mut next = Vec::new();
     let mut alerts = Vec::new();
@@ -193,10 +249,22 @@ pub fn compare(
             next.push(item.clone());
             continue;
         };
+        if !requested.iter().any(|w| {
+            w.term_code == item.term_code
+                && w.crn == item.crn
+                && w.course_key == item.course_key
+                && w.added_at == item.added_at
+                && w.last_checked_at == item.last_checked_at
+        }) {
+            next.push(item.clone());
+            continue;
+        }
+        missing_watch.remove(&item.id());
         let found = sections.iter().find(|s| s.crn == item.crn);
         let Some(section) = found else {
             let mut kept = item.clone();
             kept.last_checked_at = Some(checked_at);
+            missing_watch.insert(kept.id());
             missing.push(kept.id());
             next.push(kept);
             continue;
@@ -220,7 +288,12 @@ pub fn compare(
                 crn: item.crn.clone(),
                 course_key: item.course_key.clone(),
                 course_title: item.course_title.clone(),
-                section_name: section_name(section),
+                section_name: if section.section_number.is_empty() && !item.section_label.is_empty()
+                {
+                    format!("Section {}", item.section_label)
+                } else {
+                    section_name(section)
+                },
                 seats_remaining: seats,
                 seat_capacity: section.seat_capacity,
                 waitlist_remaining: wait,
@@ -282,6 +355,110 @@ mod tests {
             row_line(&item(4, 42, Some(1_000.0)), true, 90_000.0),
             "No longer listed · yesterday"
         );
+    }
+
+    fn live_seat(queued: i32) -> LiveSeat {
+        LiveSeat {
+            crn: "12726".into(),
+            seats_remaining: 2,
+            seat_capacity: 42,
+            waitlist_count: queued,
+            waitlist_capacity: 10,
+            waitlist_remaining: 10 - queued,
+        }
+    }
+
+    #[test]
+    fn queue_failure_and_recovery_alert_once_per_opening() {
+        let mut watch = item(0, 42, Some(1.0));
+        watch.notify_on_waitlist = true;
+        let mut items = vec![watch];
+        for (time, queued, expected) in [
+            (2., Some(3), Some(AlertKind::Waitlist)),
+            (3., None, None),
+            (4., Some(2), None),
+            (5., Some(0), Some(AlertKind::Seats)),
+            (6., None, None),
+            (7., Some(0), None),
+            (8., Some(10), None),
+            (9., Some(0), Some(AlertKind::Seats)),
+        ] {
+            let result = fetch(&items, "", &[], |_, _| {
+                queued.map(|n| vec![live_seat(n)]).ok_or("offline".into())
+            });
+            let outcome = compare(&items, &result.live, time);
+            assert_eq!(
+                outcome
+                    .alerts
+                    .iter()
+                    .map(|a| a.kind.clone())
+                    .collect::<Vec<_>>(),
+                expected.iter().cloned().collect::<Vec<_>>()
+            );
+            if queued.is_none() {
+                assert_eq!(outcome.items, items);
+            }
+            assert_eq!(
+                outcome.items[0].last_notified_at,
+                expected.map(|_| time).or(items[0].last_notified_at)
+            );
+            items = outcome.items;
+        }
+    }
+
+    #[test]
+    fn partial_check_keeps_missing_status_and_isolates_reused_crns() {
+        let first = item(0, 42, Some(1.0));
+        let mut second = first.clone();
+        second.term_code = "202730".into();
+        second.section_label = "09".into();
+        let mut missing = HashSet::from([first.id(), second.id()]);
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "crn":"12726","subject":"CS","number":"3000","sectionNumber":"01"
+        }))
+        .unwrap();
+        let items = vec![first.clone(), second.clone()];
+        let result = fetch(&items, "202710", &[snapshot], |term, _| {
+            if term == "202710" {
+                Err("offline".into())
+            } else {
+                Ok(vec![live_seat(0)])
+            }
+        });
+        assert_eq!(result.errors, ["202710 (offline)"]);
+        let outcome = apply(&items, &items, &result.live, 2., &mut missing);
+        assert_eq!(outcome.checked_term_codes, ["202730"]);
+        assert_eq!(outcome.items[0], first);
+        assert_eq!(missing, HashSet::from([first.id()]));
+        assert_eq!(outcome.alerts.len(), 1);
+        assert_eq!(outcome.alerts[0].term_code, second.term_code);
+        assert_eq!(outcome.alerts[0].section_name, "Section 09");
+        let recovered = fetch(&items, "", &[], |_, _| Ok(vec![live_seat(0)]));
+        let again = apply(
+            &outcome.items,
+            &outcome.items,
+            &recovered.live,
+            3.,
+            &mut missing,
+        );
+        assert!(missing.is_empty());
+        assert_eq!(again.alerts.len(), 1);
+        assert_eq!(again.alerts[0].term_code, first.term_code);
+    }
+
+    #[test]
+    fn pending_check_skips_new_replaced_and_more_recently_checked_watches() {
+        let original = item(0, 42, Some(1.));
+        let requested = vec![original.clone()];
+        let mut current = vec![original.clone(), original.clone(), original];
+        current[0].crn = "99999".into();
+        current[1].added_at = 2.;
+        current[2].last_checked_at = Some(2.);
+        let live = HashMap::from([("202710".to_string(), vec![])]);
+        let mut missing = HashSet::new();
+        let outcome = apply(&current, &requested, &live, 3., &mut missing);
+        assert_eq!(outcome.items, current);
+        assert!(missing.is_empty());
     }
 
     #[test]
