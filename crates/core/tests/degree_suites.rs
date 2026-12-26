@@ -4233,3 +4233,68 @@ fn findsPlanCoursesByCodeOrTitle() {
     );
     assert!(editing::matching_choices(&choices, "chemistry").is_empty());
 }
+
+#[test]
+fn withdrawal_cannot_fill_a_requirement_or_hide_a_planned_retake() {
+    let option = CourseOption {
+        alternatives: vec![vec![key("CS 3000")]],
+    };
+    let requirements = requirements_of(vec![
+        simple_rule("required", RuleKind::Required(option.clone())),
+        simple_rule(
+            "choice",
+            RuleKind::Choose {
+                count: Some(1),
+                hours: None,
+                options: vec![option],
+                ranges: vec![],
+            },
+        ),
+    ]);
+    let withdrawn = course("CS 3000", 0.0, "");
+    let mut plan = DegreePlan {
+        completed: vec![withdrawn.clone()],
+        ..DegreePlan::default()
+    };
+    assert_eq!(run(&plan, &requirements).satisfied_count(), 0);
+
+    let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+    let retake = course("CS 3000", 4.0, "");
+    term.courses.push(retake.clone());
+    plan.terms = vec![term];
+    plan.substitutions.push(sub(
+        "choice",
+        "choice",
+        SubstitutionChange::count_row(key("CS 3000"), withdrawn.id),
+        "",
+    ));
+    let audit = run(&plan, &requirements);
+    let required = audit.result_for("required").unwrap();
+    assert_eq!(required.status, AuditStatus::Planned);
+    assert_eq!(required.used[0].row_id, retake.id);
+    assert_eq!(audit.planned_hours, 4.0);
+    assert_eq!(status_of(&audit, "choice"), Some(AuditStatus::Missing));
+    assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+}
+
+#[test]
+fn zero_credit_attempts_neither_supply_nupath_nor_delay_a_shortfall() {
+    let mut plan = nupath_plan();
+    plan.completed[0].credits = 0.0;
+    plan.completed.push(course("CS 9999", 0.0, ""));
+    let audit = run_attr(
+        &plan,
+        &nupath_requirements(None),
+        &attributes_of(&nupath_table(), &["CS 9999"]),
+    );
+    let check = nupath_of(&audit);
+    assert!(check.unwrap().counts);
+    assert_eq!(
+        nupath_item(check, NuPath::Wf).unwrap().status,
+        Some(AuditStatus::Missing)
+    );
+    assert_eq!(
+        nupath_item(check, NuPath::Ex).unwrap().status,
+        Some(AuditStatus::Complete)
+    );
+}

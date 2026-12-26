@@ -476,44 +476,13 @@ impl AuditEngine {
                 crn: course.crn.clone(),
                 row_id: course.id,
             };
-            let earlier: Vec<CourseUse> = engine
-                .instances
-                .get(&key)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(|id| engine.pool.get(id).cloned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            // A row with no credit still folds into an earlier copy. Two rows that
-            // both have credit stay, including a warned repeat.
-            if use_.credits <= 0.0 || earlier.iter().any(|prior| prior.credits <= 0.0) {
-                if let Some(repeated) = earlier.iter().find(|prior| {
-                    if crate::planlogic::same_chosen_crn(use_.crn.as_deref(), prior.crn.as_deref())
-                    {
-                        return true;
-                    }
-                    if crate::planlogic::distinct_chosen_crns(
-                        use_.crn.as_deref(),
-                        prior.crn.as_deref(),
-                    ) {
-                        return false;
-                    }
-                    !counts_separately(&use_.title, use_.credits, &prior.title, prior.credits)
-                }) {
-                    let better = if repeated.is_completed() == use_.is_completed() {
-                        use_.credits > repeated.credits
-                    } else {
-                        use_.is_completed()
-                    };
-                    if better {
-                        use_.instance = repeated.instance;
-                        engine.pool.insert(use_.id(), use_);
-                    }
-                    return;
-                }
+            // Keep the first zero-credit row for co-op notes, but never let it
+            // replace a later attempt with credit or absorb that attempt's row ID.
+            let instance = engine.instances.get(&key).map_or(0, Vec::len);
+            if course.credits <= 0.0 && instance > 0 {
+                return;
             }
-            use_.instance = earlier.len() as i32;
+            use_.instance = instance as i32;
             let id = use_.id();
             engine.instances.entry(key).or_default().push(id.clone());
             engine.pool.insert(id, use_);
@@ -1122,7 +1091,7 @@ impl AuditEngine {
         else {
             return None;
         };
-        if count.is_none() && use_.credits <= 0.0 {
+        if use_.credits <= 0.0 {
             return None;
         }
         let counted: HashSet<CourseKey> = self
@@ -1285,7 +1254,7 @@ impl AuditEngine {
 
     fn row_use(&self, row: Uuid) -> Option<String> {
         self.pool.iter().find_map(|(id, use_)| {
-            if use_.row_id == row && self.available.contains(id) {
+            if use_.row_id == row && use_.credits > 0.0 && self.available.contains(id) {
                 Some(id.clone())
             } else {
                 None
@@ -1294,7 +1263,9 @@ impl AuditEngine {
     }
 
     fn stand_in(&self, required: &CourseKey, claimed: &HashSet<String>) -> Option<String> {
-        let free = |id: &String| self.available.contains(id) && !claimed.contains(id);
+        let free = |id: &String| {
+            self.available.contains(id) && !claimed.contains(id) && self.pool[id].credits > 0.0
+        };
         if let Some(own) = self
             .instances
             .get(required)
@@ -1694,6 +1665,9 @@ impl AuditEngine {
         let mut courses = vec![];
         let mut unknown = vec![];
         for use_ in &uses {
+            if use_.credits <= 0.0 && !is_coop(use_) {
+                continue;
+            }
             match self.nupaths_of(use_) {
                 Some(paths) if !paths.is_empty() => courses.push(NuCourse {
                     id: use_.id(),
@@ -2305,7 +2279,10 @@ impl AuditEngine {
                 candidates.extend(engine.instances.get(&eq).cloned().unwrap_or_default());
             }
             for id in candidates {
-                if !free_set.contains(id.as_str()) || claimed.contains(&id) {
+                if !free_set.contains(id.as_str())
+                    || claimed.contains(&id)
+                    || engine.pool[&id].credits <= 0.0
+                {
                     continue;
                 }
                 current.push((key.clone(), id.clone()));
