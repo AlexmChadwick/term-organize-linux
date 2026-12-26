@@ -297,6 +297,32 @@ fn empty_and_repeated_row_ids_are_reassigned() {
 }
 
 #[test]
+fn reassigned_row_ids_never_take_a_later_rows_unique_id() {
+    let repeated = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let later = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let json = plan_json_with_row_ids(&[Some(repeated), Some(repeated), Some(later)]);
+    let loaded: SchedulePlan = serde_json::from_value(json).unwrap();
+    assert_eq!(loaded.courses[0].id.to_string(), repeated);
+    assert_eq!(loaded.courses[2].id.to_string(), later);
+    let unique: HashSet<_> = loaded.courses.iter().map(|row| row.id).collect();
+    assert_eq!(unique.len(), 3);
+
+    // Learn the id row 1 would be given, then keep it on row 2 instead.
+    let mut probe = loaded.clone();
+    probe.courses[1].id = Uuid::nil();
+    probe.normalize_row_ids();
+    let derived = probe.courses[1].id;
+    let mut plan = loaded;
+    plan.courses[1].id = plan.courses[0].id;
+    plan.courses[2].id = derived;
+    plan.normalize_row_ids();
+    assert_eq!(plan.courses[0].id.to_string(), repeated);
+    assert_eq!(plan.courses[2].id, derived);
+    assert_ne!(plan.courses[1].id, derived);
+    assert_ne!(plan.courses[1].id, plan.courses[0].id);
+}
+
+#[test]
 fn legacy_row_ids_are_the_same_on_every_load() {
     let json = plan_json_with_row_ids(&[None, None]);
     let a: SchedulePlan = serde_json::from_value(json.clone()).unwrap();
