@@ -2850,6 +2850,13 @@ pub struct IcsExport {
     pub skipped_finals: usize,
 }
 
+impl IcsExport {
+    /// A calendar with only headers has nothing to save.
+    pub fn is_empty(&self) -> bool {
+        self.weekly_meetings == 0 && self.final_exams == 0
+    }
+}
+
 /// The calendar and file label for a plan: `<plan> - <term>`, or the term alone when the plan name is blank.
 pub fn calendar_name(plan_name: &str, term_name: &str) -> String {
     if plan_name.trim().is_empty() {
@@ -5385,5 +5392,23 @@ mod scoring_tests {
         };
         assert_eq!(score(&[long, short, next]), 92.0);
         assert_eq!(score(&[short, long, next]), 82.0);
+    }
+}
+
+#[cfg(test)]
+mod ics_tests {
+    use super::*;
+
+    #[test]
+    fn calendar_name_escapes_text_only_in_the_ics_property() {
+        let name = calendar_name("Lab, A; B", "Fall 2026");
+        assert_eq!(export_file_name(&name, "ics"), "Lab, A; B - Fall 2026.ics");
+        assert!(ics("plan", &name, &[]).contains("X-WR-CALNAME:Lab\\, A\\; B - Fall 2026\r\n"));
+    }
+
+    #[test]
+    fn eastern_end_of_day_rolls_into_the_next_utc_month_or_year() {
+        assert_eq!(until_stamp((2026, 6, 30)), "20260701T035959Z");
+        assert_eq!(until_stamp((2026, 12, 31)), "20270101T045959Z");
     }
 }
