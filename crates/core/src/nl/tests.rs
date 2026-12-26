@@ -74,3 +74,96 @@ fn repeated_commitments_match_unicode_labels_case_insensitively() {
     assert_eq!(p.blocked_times.len(), 1);
     assert_eq!(p.blocked_times[0].end, 1200);
 }
+
+#[test]
+fn swift_prompt_keeps_choir_separate_from_friday_off() {
+    let draft = interpret("No classes before 10, choir Tuesdays 6-8pm, Fridays off").unwrap();
+    assert_eq!(draft.earliest_start.as_deref(), Some("10:00"));
+    assert_eq!(draft.days_off, Some(vec![DraftWeekday::Friday]));
+    assert_eq!(draft.days_off_required, Some(false));
+    assert_eq!(draft.filled_count(), 3);
+    assert_eq!(
+        draft.blocked_times,
+        Some(vec![DraftBlock {
+            label: "choir".into(),
+            days: vec![DraftWeekday::Tuesday],
+            start: "18:00".into(),
+            end: "20:00".into(),
+        }])
+    );
+}
+
+#[test]
+fn multi_day_commitments_keep_labels_and_hours() {
+    let draft = interpret("I have robotics club Tuesdays and Thursdays 6\u{2013}8pm and work Sundays from 11 to 1 pm, I'd like Fridays off and a lunch break").unwrap();
+    let p = draft.applied(&SchedulePreferences::default());
+    assert_eq!(p.days_off, DaySet::FRIDAY);
+    assert!(p.lunch.is_some());
+    assert_eq!(p.blocked_times.len(), 2);
+    let club = &p.blocked_times[0];
+    assert_eq!(club.label, "robotics club");
+    assert_eq!(club.days, DaySet::TUESDAY.union(DaySet::THURSDAY));
+    assert_eq!((club.start, club.end), (1080, 1200));
+    let work = &p.blocked_times[1];
+    assert_eq!(work.label, "work");
+    assert_eq!(work.days, DaySet::SUNDAY);
+    assert_eq!((work.start, work.end), (660, 780));
+}
+
+#[test]
+fn only_explicit_days_off_are_selected() {
+    use DraftWeekday::*;
+    for (text, days) in [
+        (
+            "No classes on Mondays and Wednesdays",
+            vec![Monday, Wednesday],
+        ),
+        ("Tues, Thurs & Sat off", vec![Tuesday, Thursday, Saturday]),
+        ("No Fridays", vec![Friday]),
+        ("No classes before 10 and work Mondays 6am-8pm", vec![]),
+        ("coffee Monday, lunch Tuesday", vec![]),
+    ] {
+        assert_eq!(
+            interpret(text).unwrap().days_off.unwrap_or_default(),
+            days,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn end_times_keep_explicit_clocks_and_infer_afternoon() {
+    for (text, end) in [
+        ("done by 5", "17:00"),
+        ("finish by 5:30 and lunch", "17:30"),
+        ("out by 5 a.m. on Monday", "05:00"),
+        ("end by 05:00", "05:00"),
+        ("no classes after 6 p.m. please", "18:00"),
+        ("nothing after noon", "12:00"),
+        ("done by 1730", "17:30"),
+        ("done by midnight", "24:00"),
+    ] {
+        assert_eq!(
+            interpret(text).unwrap().latest_end.as_deref(),
+            Some(end),
+            "{text}"
+        );
+    }
+    let draft = interpret("no classes before 1 pm and done by 5").unwrap();
+    let p = draft.applied(&SchedulePreferences::default());
+    assert_eq!(p.earliest_start.unwrap().minutes, 780);
+    assert_eq!(p.latest_end.unwrap().minutes, 1020);
+}
+
+#[test]
+fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
+    for text in [
+        "work Tuesdays 25-27",
+        "Fridays off, work 6-8pm",
+        "work someday 6-8pm",
+    ] {
+        assert!(find_blocks(&text.to_lowercase()).is_empty());
+    }
+    let draft = interpret("work Fridays 6 am-8 pm").unwrap();
+    assert_eq!(draft.blocked_times.unwrap()[0].start, "06:00");
+}

@@ -2,6 +2,8 @@
 //! the same draft, grounding, and clock-time rules, filled by a parser instead of a model.
 
 use crate::model::*;
+use regex::Regex;
+use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
@@ -620,51 +622,11 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
 
 fn extract(text: &str) -> PreferencesDraft {
     let lower = text.to_ascii_lowercase();
-    let mut draft = PreferencesDraft::default();
-    if let Some(mins) = find_time_after(
-        &lower,
-        &[
-            "before",
-            "no classes before",
-            "nothing before",
-            "not before",
-        ],
-    ) {
-        draft.earliest_start = Some(clock_string(mins));
-    }
-    if let Some(mins) = find_time_after(
-        &lower,
-        &[
-            "done by",
-            "out by",
-            "end by",
-            "finish by",
-            "before the end",
-            "no classes after",
-        ],
-    ) {
-        draft.latest_end = Some(clock_string(mins));
-    }
-    let mut days = Vec::new();
-    for (word, day) in [
-        ("monday", DraftWeekday::Monday),
-        ("tuesday", DraftWeekday::Tuesday),
-        ("wednesday", DraftWeekday::Wednesday),
-        ("thursday", DraftWeekday::Thursday),
-        ("friday", DraftWeekday::Friday),
-        ("saturday", DraftWeekday::Saturday),
-        ("sunday", DraftWeekday::Sunday),
-    ] {
-        if lower.contains(word)
-            && (lower.contains("off") || lower.contains("free") || lower.contains("no class"))
-            && !days.contains(&day)
-        {
-            days.push(day);
-        }
-    }
-    if !days.is_empty() {
-        draft.days_off = Some(days);
-    }
+    let mut draft = PreferencesDraft {
+        days_off: days_off(&lower),
+        ..Default::default()
+    };
+    time_limits(&lower, &mut draft);
     if lower.contains("lunch") || lower.contains("meal") {
         draft.wants_lunch = Some(true);
     }
@@ -702,7 +664,7 @@ fn extract(text: &str) -> PreferencesDraft {
     } else if lower.contains("open seat") {
         draft.seats = Some(DraftSeats::OpenSeatsOnly);
     }
-    draft.blocked_times = Some(find_blocks(text));
+    draft.blocked_times = Some(find_blocks(&lower));
     if draft.blocked_times.as_ref().is_some_and(|b| b.is_empty()) {
         draft.blocked_times = None;
     }
@@ -713,71 +675,118 @@ fn clock_string(minutes: i32) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-fn find_time_after(text: &str, cues: &[&str]) -> Option<i32> {
-    for cue in cues {
-        if let Some(idx) = text.find(cue) {
-            let rest = &text[idx + cue.len()..];
-            let token: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| {
-                    c.is_ascii_digit() || *c == ':' || c.is_ascii_alphabetic() || *c == ' '
-                })
-                .take(12)
-                .collect();
-            if let Some(m) = minutes_from_clock(token.trim()) {
-                return Some(m);
-            }
-            let word = token.split_whitespace().next().unwrap_or("");
-            if let Some(m) = minutes_from_clock(word) {
-                return Some(m);
+const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{2}|[0-9]{2})?(?:\s*[ap]\.?m)?)\b\.?";
+const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
+
+fn day_list() -> String {
+    format!(r"{DAY}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*){DAY})*")
+}
+
+fn weekdays(text: &str) -> Vec<DraftWeekday> {
+    let mut days = Vec::new();
+    for word in text.split(|c: char| !c.is_ascii_alphabetic()) {
+        if let Some(day) = DraftWeekday::parse(word) {
+            if !days.contains(&day) {
+                days.push(day);
             }
         }
     }
-    None
+    days
+}
+
+fn days_off(text: &str) -> Option<Vec<DraftWeekday>> {
+    static OFF: LazyLock<Regex> = LazyLock::new(|| {
+        let days = day_list();
+        Regex::new(&format!(
+            r"\b(?:no class(?:es)?(?: on)?|nothing on|skip|no|free)\s+({days})|({days})\s+(?:off|free|without classes|(?:so )?i (?:need|want) (?:them )?off)\b"
+        )).unwrap()
+    });
+    let mut days = Vec::new();
+    for m in OFF.captures_iter(text) {
+        for day in weekdays(m.get(1).or_else(|| m.get(2)).unwrap().as_str()) {
+            if !days.contains(&day) {
+                days.push(day);
+            }
+        }
+    }
+    (!days.is_empty()).then_some(days)
+}
+
+fn time_limits(text: &str, draft: &mut PreferencesDraft) {
+    static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"\b(?:(done by|out by|end by|finish by|before the end|no classes after|nothing after|no later than)|before|no earlier than|start after)\s+({CLOCK})"
+        )).unwrap()
+    });
+    for m in LIMIT.captures_iter(text) {
+        let Some(mut minutes) = minutes_from_clock(&m[2]) else {
+            continue;
+        };
+        if m.get(1).is_some() {
+            // The Swift prompt interprets "done by 5" as 17:00. Keep explicit
+            // meridiems and zero-padded 24-hour clocks as written.
+            if (60..720).contains(&minutes) && bare_hour(&m[2]) {
+                minutes += 720;
+            }
+            draft
+                .latest_end
+                .get_or_insert_with(|| clock_string(minutes));
+        } else {
+            draft
+                .earliest_start
+                .get_or_insert_with(|| clock_string(minutes));
+        }
+    }
+}
+
+fn bare_hour(clock: &str) -> bool {
+    let hour = clock.split([':', '.']).next().unwrap_or_default();
+    !hour.starts_with('0') && hour.len() <= 2 && !clock.contains(['a', 'p'])
 }
 
 fn find_blocks(text: &str) -> Vec<DraftBlock> {
-    let lower = text.to_ascii_lowercase();
-    let day_re = regex::Regex::new(
-        r"(?i)(mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?)",
-    )
-    .unwrap();
+    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"({})\s+(?:from\s+)?({CLOCK})\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
+            day_list()
+        ))
+        .unwrap()
+    });
     let mut blocks = Vec::new();
-    // "robotics club Tuesdays and Thursdays 6-8pm"
-    let range = regex::Regex::new(&format!(r"(?i)(\d{{1,2}}(?::\d{{2}})?\s*(?:[ap]\.?m\.?)?)\s*{}\s*(\d{{1,2}}(?::\d{{2}})?\s*(?:[ap]\.?m\.?)?)", DASH_CLASS)).unwrap();
-    if let Some(m) = range.captures(&lower) {
-        let mut days = Vec::new();
-        let start = m.get(0).map(|c| c.start()).unwrap_or(0);
-        let window = lower[..start]
-            .chars()
-            .rev()
-            .take(80)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect::<String>();
-        for cap in day_re.captures_iter(&window) {
-            if let Some(day) = DraftWeekday::parse(&cap[1]) {
-                if !days.contains(&day) {
-                    days.push(day);
-                }
-            }
+    let mut previous_end = 0;
+    for m in BLOCK.captures_iter(text) {
+        let range = m.get(0).unwrap();
+        let prefix = &text[previous_end..range.start()];
+        previous_end = range.end();
+        let (Some(mut start), Some(end)) = (minutes_from_clock(&m[2]), minutes_from_clock(&m[3]))
+        else {
+            continue;
+        };
+        // Share the trailing PM only if the resulting interval still fits.
+        // This distinguishes 6-8pm from 11-1pm.
+        if bare_hour(&m[2]) && m[3].contains('p') && start + 720 < end {
+            start += 720;
         }
-        if !days.is_empty() {
-            let label = label_before(&window);
-            blocks.push(DraftBlock {
-                label,
-                days,
-                start: normalize_clock(&m[1]),
-                end: normalize_clock(&m[2]),
-            });
+        blocks.push(DraftBlock {
+            label: label_before(
+                prefix
+                    .rsplit([',', ';', '.', '\n'])
+                    .next()
+                    .unwrap_or_default(),
+            ),
+            days: weekdays(&m[1]),
+            start: clock_string(start),
+            end: clock_string(end),
+        });
+        if blocks.len() == PreferencesDraft::MAX_BLOCKS {
+            break;
         }
     }
     blocks
 }
 
 fn label_before(window: &str) -> String {
+    let window = window.rsplit(" and ").next().unwrap_or_default();
     let words: Vec<&str> = window.split_whitespace().collect();
     let skip = ["and", "on", "the", "a", "i", "have", "my"];
     let kept: Vec<&str> = words
@@ -794,12 +803,6 @@ fn label_before(window: &str) -> String {
     } else {
         label
     }
-}
-
-fn normalize_clock(text: &str) -> String {
-    minutes_from_clock(text)
-        .map(clock_string)
-        .unwrap_or_else(|| text.trim().to_string())
 }
 
 /// Whether a description can be read by the on-device model. The survey still works either way.
