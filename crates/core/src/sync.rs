@@ -34,6 +34,7 @@ const DEVICE_PREF_FIELDS: &[&str] = &[
     "seatCheckMinutes",
     "autoRefreshSeats",
     "colorScheme",
+    "includeStudentInExport",
 ];
 
 pub fn record_key_plan(id: &str) -> String {
@@ -122,6 +123,8 @@ pub fn merge_preferences(
 pub fn strip_device_fields(plan: &mut DegreePlan) {
     plan.student_name = None;
     plan.student_id = None;
+    // The original PDF filename can contain the same identifiers.
+    plan.imported_from = None;
 }
 
 pub fn strip_watch_checks(item: &mut WatchItem) {
@@ -641,8 +644,7 @@ pub fn modified_at(
 
 pub fn synced_form(plan: &DegreePlan) -> DegreePlan {
     let mut plan = plan.clone();
-    plan.student_name = None;
-    plan.student_id = None;
+    strip_device_fields(&mut plan);
     plan
 }
 
@@ -1185,6 +1187,7 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
             if let Some(Entity::DegreePlan(local)) = current {
                 plan.student_name = local.student_name.clone();
                 plan.student_id = local.student_id.clone();
+                plan.imported_from = local.imported_from.clone();
             }
             Entity::DegreePlan(plan)
         }

@@ -507,9 +507,9 @@ pub fn keep_one_primary(data: &mut UserData) {
 pub fn export_json(data: &UserData, include_student: bool) -> String {
     let mut copy = data.clone();
     if !include_student {
+        copy.preferences.include_student_in_export = false;
         for plan in &mut copy.degree_plans {
-            plan.student_name = None;
-            plan.student_id = None;
+            crate::sync::strip_device_fields(plan);
         }
     }
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
@@ -517,18 +517,22 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
 
 pub fn import_json(text: &str) -> UserData {
     let mut data = UserData::from_json_lossy(text);
+    // A backup cannot opt this device into disclosing student info.
+    data.preferences.include_student_in_export = false;
     keep_one_primary(&mut data);
     data
 }
 
 /// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores `student_name`/`student_id` from the local plan with the same id.
+/// and restores local PDF metadata and the local export preference.
 pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
     let mut data = import_json(text);
+    data.preferences.include_student_in_export = local.preferences.include_student_in_export;
     for plan in &mut data.degree_plans {
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
             plan.student_name = mine.student_name.clone().or(plan.student_name.take());
             plan.student_id = mine.student_id.clone().or(plan.student_id.take());
+            plan.imported_from = mine.imported_from.clone();
         }
     }
     data
@@ -627,6 +631,33 @@ mod tests {
         plan.student_name = student.map(|(name, _)| name.to_string());
         plan.student_id = student.map(|(_, id)| id.to_string());
         plan
+    }
+
+    #[test]
+    fn pdf_identity_and_export_consent_stay_local() {
+        let mut plan = student_plan("Plan", Some(("TEST_NAME", "TEST_ID")));
+        plan.imported_from = Some("TEST_NAME_TEST_ID.pdf".into());
+        let mut local = UserData {
+            degree_plans: vec![plan.clone()],
+            ..UserData::default()
+        };
+        let mut remote = local.clone();
+        remote.preferences.include_student_in_export = true;
+        let shared = export_json(&remote, false);
+        assert!(!shared.contains("TEST_NAME"));
+        assert!(!shared.contains("TEST_ID"));
+        assert_eq!(crate::sync::synced_form(&plan).imported_from, None);
+        assert!(!import_json(&shared).preferences.include_student_in_export);
+        let legacy = export_json(&remote, true);
+        assert!(!import_json(&legacy).preferences.include_student_in_export);
+        let pulled = import_folder_json(&legacy, &local);
+        assert!(!pulled.preferences.include_student_in_export);
+        assert_eq!(pulled.degree_plans[0].imported_from, plan.imported_from);
+        assert_eq!(pulled.degree_plans[0].student_id, plan.student_id);
+
+        local.preferences.include_student_in_export = true;
+        let pulled = import_folder_json(&export_json(&UserData::default(), false), &local);
+        assert!(pulled.preferences.include_student_in_export);
     }
 
     #[test]
