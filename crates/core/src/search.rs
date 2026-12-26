@@ -282,7 +282,7 @@ impl SearchDocument {
             instructor_words: instructor_names.iter().flat_map(|n| words(n)).collect(),
             description_words: words(&course.description)
                 .into_iter()
-                .filter(|w| w.len() >= 3)
+                .filter(|w| w.chars().count() >= 3)
                 .collect(),
             topic_words: section_titles.iter().flat_map(|t| words(t)).collect(),
             nupath_shorts: course
@@ -295,7 +295,19 @@ impl SearchDocument {
 }
 
 pub fn normalize(s: &str) -> String {
-    let folded = s.to_lowercase();
+    let folded = if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        // Decompose accents before filtering, then recompose scripts such as Hangul.
+        let folded = icu_casemap::CaseMapper::new().fold_string(s);
+        let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
+        let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+        let accents = icu_properties::CodePointSetData::new::<icu_properties::props::Diacritic>();
+        let letters = nfd
+            .normalize_iter(folded.chars())
+            .filter(|&ch| !accents.contains(ch) || ch.is_alphanumeric());
+        nfc.normalize_iter(letters).collect()
+    };
     let mut out = String::new();
     let mut last_space = true;
     for ch in folded.chars() {
@@ -360,7 +372,8 @@ fn alias(word: &str) -> Option<&'static str> {
         "acct" => "accounting",
         "mktg" => "marketing",
         "philo" => "philosophy",
-        "poli" | "polisci" => "political science",
+        "poli" => "political",
+        "polisci" => "political science",
         "comm" | "comms" => "communication",
         _ => return None,
     })
@@ -450,7 +463,7 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
                 .collect::<Vec<_>>(),
         )
     };
-    if text.len() == 5 && text.chars().all(|c| c.is_ascii_digit()) {
+    if text.chars().count() == 5 && text.chars().all(char::is_numeric) {
         response.crn_match = index.section_crn(text).cloned();
     }
     if text.is_empty() {
@@ -491,15 +504,13 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
             subject.code.to_ascii_lowercase() == raw
                 || name == raw
                 || name == normalized
-                || (raw.len() >= 4 && name.starts_with(&raw))
+                || (raw.chars().count() >= 4 && name.starts_with(&raw))
         })
         .cloned()
         .collect();
     let raw_tokens: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
-    if raw_tokens.iter().all(|t| t.len() >= 2)
-        && !raw_tokens
-            .iter()
-            .all(|t| t.chars().all(|c| c.is_ascii_digit()))
+    if raw_tokens.iter().all(|t| t.chars().count() >= 2)
+        && !raw_tokens.iter().all(|t| t.chars().all(char::is_numeric))
     {
         response.instructors = index
             .instructors
@@ -605,6 +616,7 @@ fn score_tokens(
     let mut title_hits = 0;
     let mut note = None;
     for token in used.iter().copied() {
+        let token_len = token.chars().count();
         let mut best = 0.0f64;
         let mut best_note = None;
         if token == &doc.subject_lower {
@@ -612,28 +624,28 @@ fn score_tokens(
         }
         if token == &doc.number_lower {
             best = best.max(60.0);
-        } else if token.chars().all(|c| c.is_ascii_digit()) && doc.number_lower.starts_with(token) {
+        } else if token.chars().all(char::is_numeric) && doc.number_lower.starts_with(token) {
             best = best.max(30.0);
         }
         if doc.title_words.iter().any(|w| w == token) {
             best = best.max(40.0);
             title_hits += 1;
-        } else if token.len() >= 2 && doc.title_words.iter().any(|w| w.starts_with(token)) {
+        } else if token_len >= 2 && doc.title_words.iter().any(|w| w.starts_with(token)) {
             best = best.max(28.0);
             title_hits += 1;
         }
         if doc.subject_words.iter().any(|w| w.starts_with(token)) {
-            best = best.max(if token.len() >= 3 { 20.0 } else { 8.0 });
+            best = best.max(if token_len >= 3 { 20.0 } else { 8.0 });
         }
         if doc.nupath_shorts.contains(token) {
             best = best.max(15.0);
         }
-        if best == 0.0 && token.len() >= 2 && doc.topic_words.iter().any(|w| w.starts_with(token)) {
+        if best == 0.0 && token_len >= 2 && doc.topic_words.iter().any(|w| w.starts_with(token)) {
             best = 24.0;
             best_note = Some("Topic match".to_string());
         }
         if best == 0.0
-            && token.len() >= 2
+            && token_len >= 2
             && doc.instructor_words.iter().any(|w| w.starts_with(token))
         {
             best = 22.0;
@@ -646,19 +658,19 @@ fn score_tokens(
             }
         }
         if best == 0.0
-            && token.len() >= 3
+            && token_len >= 3
             && (doc.description_words.contains(token)
-                || (token.len() >= 5 && doc.description_words.iter().any(|w| w.starts_with(token))))
+                || (token_len >= 5 && doc.description_words.iter().any(|w| w.starts_with(token))))
         {
             best = 6.0;
             best_note = Some(format!("Description mentions “{token}”"));
         }
-        if best == 0.0 && token.len() >= 4 {
-            let limit = if token.len() >= 7 { 2 } else { 1 };
+        if best == 0.0 && token_len >= 4 {
+            let limit = if token_len >= 7 { 2 } else { 1 };
             if doc.title_words.iter().any(|w| {
                 edit_distance(w, token, limit) <= limit
-                    || (w.chars().count() > token.chars().count()
-                        && edit_distance(char_prefix(w, token.chars().count()), token, 1) <= 1)
+                    || (w.chars().count() > token_len
+                        && edit_distance(char_prefix(w, token_len), token, 1) <= 1)
             }) {
                 best = 12.0;
                 title_hits += 1;
@@ -676,7 +688,7 @@ fn score_tokens(
         total += 150.0;
     } else if doc.title_normalized.starts_with(phrase) {
         total += 80.0;
-    } else if phrase.len() >= 4 && doc.title_normalized.contains(phrase) {
+    } else if phrase.chars().count() >= 4 && doc.title_normalized.contains(phrase) {
         total += 50.0;
     }
     let meaningful_count = tokens
@@ -1090,3 +1102,6 @@ pub fn search_examples(index: &CatalogIndex) -> Vec<SearchExample> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests;
