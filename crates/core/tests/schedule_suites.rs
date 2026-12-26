@@ -4697,3 +4697,62 @@ fn unicode_block_labels_do_not_double_penalize_or_hide_a_relaxation() {
         92.0 - 15.0
     );
 }
+
+#[test]
+fn compact_days_and_long_weekends_share_the_fewer_days_preference() {
+    use SchedulePreset::{CompactDays, LongWeekends};
+    let mut preferences = SchedulePreferences::default();
+    preferences.days_off = DaySet::MONDAY;
+    let both = CompactDays.toggled(&LongWeekends.toggled(&preferences));
+    let courses = [
+        req("A", "1", vec![sec("A1", "A", "1", &[5], 9.0, 10.0)]),
+        req("B", "1", vec![sec("B1", "B", "1", &[5], 10.5, 11.5)]),
+    ];
+    let score = |p: &SchedulePreferences| generate(&courses, p).schedules[0].score;
+    assert_eq!(score(&both), 100.0 - 14.0 - 12.0 - 9.0);
+    let compact = LongWeekends.toggled(&both);
+    let weekends = CompactDays.toggled(&both);
+    assert_eq!(score(&compact), 100.0 - 14.0 - 9.0);
+    assert_eq!(score(&weekends), 100.0 - 14.0 - 12.0 - 3.0);
+    assert_eq!(CompactDays.toggled(&compact), preferences);
+    assert_eq!(LongWeekends.toggled(&weekends), preferences);
+}
+
+#[test]
+fn mixed_overlap_and_travel_conflicts_suggest_only_working_changes() {
+    let mut nearby = sec("B2", "B", "1", &[1], 10.1, 11.0);
+    nearby.meetings[0].building_code = Some("SL".into());
+    let courses = [
+        req("A", "1", vec![sec("A1", "A", "1", &[1], 9.0, 10.0)]),
+        req("B", "1", vec![sec("B1", "B", "1", &[1], 9.5, 10.5), nearby]),
+    ];
+    let mut preferences = SchedulePreferences::default();
+    preferences.breaks = BreakPreference::AtLeast;
+    preferences.minimum_break_minutes = 15;
+    preferences.minimum_break_strength = PreferenceStrength::Required;
+    let result = generate(&courses, &preferences);
+    assert_eq!(result.total_found, 0);
+    assert_eq!(
+        result.diagnostics.conflicting_pairs[0].reason,
+        ConflictReason::TravelTime
+    );
+    let analysis = schedule::analyze_empty_result(
+        &courses,
+        &ScheduleFilters::default(),
+        &preferences,
+        &result.diagnostics,
+        true,
+    );
+    assert_eq!(analysis.blockers.options.len(), 2);
+    assert_eq!(analysis.blockers.blocking_courses(), [key("A", "1")]);
+    assert_eq!(analysis.blockers.options[0].schedule_count, 2);
+    assert_eq!(analysis.suggestions.len(), 1);
+    let suggestion = &analysis.suggestions[0];
+    assert_eq!(
+        suggestion.relaxation,
+        Relaxation::Preference(PreferenceRelaxation::SoftenMinimumBreak)
+    );
+    assert_eq!(suggestion.schedule_count, 1);
+    suggestion.relaxation.apply_preferences(&mut preferences);
+    expect_sets(&generate(&courses, &preferences), &[&["A1", "B2"]]);
+}

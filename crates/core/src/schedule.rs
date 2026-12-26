@@ -702,7 +702,8 @@ pub fn measure_sections(sections: &[CourseSection]) -> Measure {
 
 pub(crate) fn measure(intervals: &[Interval], options: &MeasureOptions) -> Measure {
     let mut items = intervals.to_vec();
-    items.sort_by_key(|i| (i.day, i.start, i.end));
+    // Keep catalog order for equal starts. The last meeting supplies the building for the next walk.
+    items.sort_by_key(|i| (i.day, i.start));
     let mut result = Measure::default();
     let mut k = 0;
     while k < items.len() {
@@ -5349,4 +5350,36 @@ pub fn reorder_load_offline(
     .iter()
     .map(|suggestion| ReorderOption::from_suggestion(suggestion, origin.id))
     .collect()
+}
+
+#[cfg(test)]
+mod scoring_tests {
+    use super::*;
+
+    #[test]
+    fn equal_starts_preserve_the_previous_building_for_travel_scoring() {
+        let interval = |start, end, building| Interval {
+            day: 1,
+            in_person: true,
+            start,
+            end,
+            building,
+        };
+        // Two parts of the term share a start time but end in different buildings.
+        let long = interval(540, 600, 1);
+        let short = interval(540, 590, 2);
+        let next = interval(605, 660, 2);
+        let preferences = SchedulePreferences {
+            breaks: BreakPreference::AtLeast,
+            minimum_break_minutes: 15,
+            minimum_break_strength: PreferenceStrength::Preferred,
+            ..Default::default()
+        };
+        let weights = Weights::from_preferences(&preferences);
+        let score = |items: &[Interval]| {
+            weights.score(&measure(items, &measure_options(&preferences)), 0, 10)
+        };
+        assert_eq!(score(&[long, short, next]), 92.0);
+        assert_eq!(score(&[short, long, next]), 82.0);
+    }
 }
