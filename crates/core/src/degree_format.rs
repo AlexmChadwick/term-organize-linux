@@ -45,29 +45,7 @@ pub fn parse(text: &str, file_name: Option<&str>) -> Result<ParseResult, ImportE
         if line.is_empty() || line == "-" || line == "•" {
             continue;
         }
-        if let Some(value) = header_value(&line, "Printed:") {
-            plan.printed_at = parse_printed_date(&value).map(|t| t.to_string());
-            continue;
-        }
-        if let Some(value) =
-            header_value(&line, "StudentID:").or_else(|| header_value(&line, "Student ID:"))
-        {
-            plan.student_id = blank_none(&value);
-            continue;
-        }
-        if let Some(value) = header_value(&line, "Student:") {
-            plan.student_name = blank_none(&value);
-            continue;
-        }
-        if let Some(value) = header_value(&line, "Degree Audit Plan Name:")
-            .or_else(|| header_value(&line, "Plan Name:"))
-        {
-            plan.name = value;
-            saw = true;
-            continue;
-        }
-        if let Some(value) = header_value(&line, "Program:") {
-            plan.program = blank_none(&value);
+        if parse_header(&line, &mut plan, &mut saw) {
             continue;
         }
         if line.to_ascii_lowercase().starts_with("completed courses") {
@@ -184,15 +162,42 @@ fn is_separator(line: &str) -> bool {
     line.chars().count() >= 10 && line.chars().all(|c| c == '-' || c == '_' || c == '=')
 }
 
-fn header_value(line: &str, label: &str) -> Option<String> {
-    if line
-        .to_ascii_lowercase()
-        .starts_with(&label.to_ascii_lowercase())
-    {
-        Some(line[label.len()..].trim().to_string())
-    } else {
-        None
+// Poppler can put adjacent header columns on one line. Split them before
+// storing public fields so a student label never becomes part of the plan name.
+fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
+    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i-u)(?:^| )(?:printed|student ?id|student|degree audit plan name|plan name|program):",
+        )
+        .unwrap()
+    });
+    let mut labels = LABEL.find_iter(line).peekable();
+    if labels.peek().is_none_or(|c| c.start() != 0) {
+        return false;
     }
+    while let Some(label) = labels.next() {
+        let start = label.end();
+        let end = labels.peek().map_or(line.len(), |c| c.start());
+        let value = line[start..end].trim();
+        match label
+            .as_str()
+            .trim()
+            .trim_end_matches(':')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "printed" => plan.printed_at = parse_printed_date(value).map(|t| t.to_string()),
+            "studentid" | "student id" => plan.student_id = blank_none(value),
+            "student" => plan.student_name = blank_none(value),
+            "degree audit plan name" | "plan name" => {
+                plan.name = value.to_string();
+                *saw = true;
+            }
+            "program" => plan.program = blank_none(value),
+            _ => unreachable!(),
+        }
+    }
+    true
 }
 
 fn blank_none(s: &str) -> Option<String> {
@@ -206,11 +211,7 @@ fn blank_none(s: &str) -> Option<String> {
 
 pub fn hours_label(credits: f64) -> String {
     let credits = if credits == 0.0 { 0.0 } else { credits };
-    let word = if (credits - 1.0).abs() < 1e-9 {
-        "Hour"
-    } else {
-        "Hours"
-    };
+    let word = if credits == 1.0 { "Hour" } else { "Hours" };
     format!("({credits:.1} {word})")
 }
 
@@ -623,4 +624,40 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_student_fields_are_private_by_default() {
+        let input = "Degree Audit Plan Name: Test Plan\tStudent: TEST_NAME\n\
+                     Program: TEST_PROGRAM   Student ID: TEST_ID\nCompleted Courses:";
+        let plan = parse(input, Some("TEST_ID.pdf")).unwrap().plan;
+        assert_eq!(plan.name, "Test Plan");
+        assert_eq!(plan.program.as_deref(), Some("TEST_PROGRAM"));
+        assert_eq!(plan.student_name.as_deref(), Some("TEST_NAME"));
+        assert_eq!(plan.student_id.as_deref(), Some("TEST_ID"));
+
+        for prefs in [
+            AppPreferences::default(),
+            serde_json::from_str("{}").unwrap(),
+        ] {
+            let include = prefs.include_student_in_export;
+            let bytes = pdf(&plan, 0, include);
+            let raw = String::from_utf8_lossy(&bytes);
+            let plain = text(&plan, 0, include);
+            for marker in ["Student:", "StudentID:", "TEST_NAME", "TEST_ID"] {
+                assert!(!raw.contains(marker));
+                assert!(!plain.contains(marker));
+            }
+            let hidden = parse(&pdf_text(&bytes), None).unwrap().plan;
+            assert_eq!(hidden.student_name, None);
+            assert_eq!(hidden.student_id, None);
+        }
+        let visible = parse(&pdf_text(&pdf(&plan, 0, true)), None).unwrap().plan;
+        assert_eq!(visible.student_name, plan.student_name);
+        assert_eq!(visible.student_id, plan.student_id);
+    }
 }
