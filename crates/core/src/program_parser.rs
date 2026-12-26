@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn current_edition(html: &str) -> Option<CatalogYear> {
     let text = crate::html::decode_entities(html);
     for pattern in [
-        r"Academic Catalog\s+\d{4}\s*[-\x{2013}]\s*\d{2,4}",
-        r"\d{4}\s*[-\x{2013}]\s*\d{2,4}\s+Edition",
+        format!(r"Academic Catalog\s+\d{{4}}\s*{}\s*\d{{2,4}}", DASH_CLASS),
+        format!(r"\d{{4}}\s*{}\s*\d{{2,4}}\s+Edition", DASH_CLASS),
     ] {
-        if let Some(m) = Regex::new(pattern).ok().and_then(|re| re.find(&text)) {
+        if let Some(m) = Regex::new(&pattern).ok().and_then(|re| re.find(&text)) {
             if let Some(year) = CatalogYear::parse(m.as_str()) {
                 return Some(year);
             }
@@ -328,7 +328,7 @@ pub fn course_range(text: &str) -> Option<CourseRange> {
             label: cleaned,
         });
     }
-    let span = Regex::new(r"^([A-Z]{2,5}) (\d{4}) (?:to|through|-|\x{2013}) (?:([A-Z]{2,5}) )?(\d{4})(?:,? (?:except|excluding|but not) (.+?))?\.?$").unwrap();
+    let span = Regex::new(&format!(r"^([A-Z]{{2,5}}) (\d{{4}}) (?:to|through|{}) (?:([A-Z]{{2,5}}) )?(\d{{4}})(?:,? (?:except|excluding|but not) (.+?))?\.?$", DASH_CLASS)).unwrap();
     if let Some(m) = span.captures(&cleaned) {
         if m.get(3).is_some_and(|g| g.as_str() != &m[1]) {
             return None;
@@ -356,9 +356,10 @@ pub fn choose_amount(text: &str) -> Option<(Option<i32>, Option<f64>)> {
     {
         return None;
     }
-    if let Some(m) = Regex::new(
-        r"(\d+(?:\.\d+)?)(?:\s*[-\x{2013}]\s*\d+)?\s+(?:semester hours?|credits?|credit hours?|sh)\b",
-    )
+    if let Some(m) = Regex::new(&format!(
+        r"(\d+(?:\.\d+)?)(?:\s*{}\s*\d+)?\s+(?:semester hours?|credits?|credit hours?|sh)\b",
+        DASH_CLASS
+    ))
     .unwrap()
     .captures(&lower)
     {
@@ -851,4 +852,44 @@ fn unique(id: &str, used: &mut BTreeSet<String>) -> String {
 #[allow(dead_code)]
 fn _rows(html: &str) -> Option<Vec<Vec<String>>> {
     table_rows(html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_dash(d: &str) {
+        assert_eq!(
+            current_edition(&format!("Academic Catalog 2024{d}25")),
+            Some(CatalogYear::new(2024)),
+            "current_edition with {d:?}"
+        );
+        let range = course_range(&format!("CS 1110 {d} 2500")).expect("course_range span");
+        assert_eq!((range.lowest, range.highest), (1110, Some(2500)));
+        assert_eq!(
+            choose_amount(&format!("take 4{d}6 credits")),
+            Some((None, Some(4.0))),
+            "choose_amount with {d:?}"
+        );
+    }
+
+    #[test]
+    fn ranges_accept_hyphen_minus() {
+        check_dash("-");
+    }
+
+    #[test]
+    fn ranges_accept_en_dash() {
+        check_dash("\u{2013}");
+    }
+
+    #[test]
+    fn ranges_accept_em_dash() {
+        check_dash("\u{2014}");
+    }
+
+    #[test]
+    fn ranges_accept_minus_sign() {
+        check_dash("\u{2212}");
+    }
 }

@@ -743,7 +743,7 @@ fn find_blocks(text: &str) -> Vec<DraftBlock> {
     .unwrap();
     let mut blocks = Vec::new();
     // "robotics club Tuesdays and Thursdays 6-8pm"
-    let range = regex::Regex::new(r"(?i)(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)\s*[\x{2013}\x{2014}-]\s*(\d{1,2}(?::\d{2})?\s*(?:[ap]\.?m\.?)?)").unwrap();
+    let range = regex::Regex::new(&format!(r"(?i)(\d{{1,2}}(?::\d{{2}})?\s*(?:[ap]\.?m\.?)?)\s*{}\s*(\d{{1,2}}(?::\d{{2}})?\s*(?:[ap]\.?m\.?)?)", DASH_CLASS)).unwrap();
     if let Some(m) = range.captures(&lower) {
         let mut days = Vec::new();
         let start = m.get(0).map(|c| c.start()).unwrap_or(0);
