@@ -96,20 +96,32 @@ pub fn section_json(section: &CourseSection) -> Value {
         .as_ref()
         .map(|list| list.iter().map(instructor_json).collect::<Vec<_>>())
         .unwrap_or_default();
-    json!({
+    let open = section.is_open();
+    let mut value = json!({
         "crn": section.crn,
         "section": section.section_number,
         "days": section.meeting_days().compact_label(),
         "times": times_label(section),
         "location": location_label(section),
         "instructors": instructors,
-        "open": section.is_open(),
+        "open": open,
         "seats_remaining": section.open_seats(),
         "seat_capacity": section.seat_capacity,
         "waitlist_count": section.waitlist_count,
         "waitlist_capacity": section.waitlist_capacity,
         "cps_only": json_flag(section.cps_only()),
-    })
+    });
+    // Swift exposes raw Banner counts separately from availability.
+    if section.seat_capacity > 0 || section.seats_remaining > 0 {
+        value["seats"] = json!({
+            "remaining": section.seats_remaining,
+            "capacity": section.seat_capacity,
+            "open": open,
+            "waitlist_count": section.waitlist_count,
+            "waitlist_capacity": section.waitlist_capacity,
+        });
+    }
+    value
 }
 
 #[cfg(test)]
@@ -129,12 +141,20 @@ mod tests {
         assert_eq!(out["seats_remaining"], 0);
         assert_eq!(out["waitlist_count"], 7);
         assert_eq!(out["waitlist_capacity"], 10);
+        assert_eq!(
+            out["seats"],
+            json!({
+                "remaining": 3, "capacity": 15, "open": false,
+                "waitlist_count": 7, "waitlist_capacity": 10,
+            })
+        );
         let open: CourseSection = serde_json::from_value(json!({
             "crn": "1", "subject": "CS", "number": "1", "seatsRemaining": 3,
         }))
         .unwrap();
         let out = section_json(&open);
         assert_eq!(out["open"], true);
+        assert_eq!(out["seats"]["open"], true);
         assert_eq!(out["seats_remaining"], 3);
         assert_eq!(out["waitlist_count"], 0);
         assert_eq!(out["waitlist_capacity"], 0);
@@ -146,6 +166,11 @@ mod tests {
                 waitlist_capacity: capacity,
                 ..open.clone()
             });
+            if seats == 0 {
+                assert!(out.get("seats").is_none());
+            } else {
+                assert_eq!(out["seats"]["open"], false);
+            }
             assert_eq!(out["open"], false);
             assert_eq!(out["seats_remaining"], 0);
             assert_eq!(out["waitlist_count"], count);
