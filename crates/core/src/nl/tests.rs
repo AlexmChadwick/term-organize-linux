@@ -45,6 +45,7 @@ fn clock_forms_and_boundaries() {
         ("NOON", 720),
         ("12 PM", 720),
         ("6:30 p.m.", 1110),
+        ("5:3", 303),
         ("930", 570),
         ("+930", 570),
         ("1800", 1080),
@@ -185,6 +186,8 @@ fn only_explicit_days_off_are_selected() {
 fn end_times_keep_explicit_clocks_and_infer_afternoon() {
     for (text, end) in [
         ("done by 5", "17:00"),
+        ("Done by 5:3", "17:03"),
+        ("Done by 5:3 a.m.", "05:03"),
         ("finish by 5:30 and lunch", "17:30"),
         ("out by 5 a.m. on Monday", "05:00"),
         ("end by 05:00", "05:00"),
@@ -206,10 +209,35 @@ fn end_times_keep_explicit_clocks_and_infer_afternoon() {
 }
 
 #[test]
+fn clock_tokens_are_consumed_before_inferring_the_hour() {
+    let base = existing_survey();
+    for clock in ["5:", "5:xx", "5:60", "5:123", "5:30:10", "5:3pmx", "5.5"] {
+        let text = format!("Done by {clock}, hybrid classes");
+        let draft = interpret(&text).unwrap();
+        assert!(draft.latest_end.is_none(), "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+    let draft = interpret("Nothing before 9:4, done by 5:3.").unwrap();
+    let p = draft.applied(&base);
+    assert_eq!(p.earliest_start.unwrap().minutes, 544);
+    assert_eq!(p.latest_end.unwrap().minutes, 1023);
+}
+
+#[test]
 fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
     let base = existing_survey();
     for text in [
         "work Tuesdays 25-27",
+        "Work Mondays 6-6pm",
+        "Work Mondays 8-6pm",
+        "Work Mondays 6:30-6pm",
+        "Work Mondays 6-6",
+        "Work Mondays 8-6",
+        "Work Mondays 6am-6am",
+        "Work Mondays 8pm-6pm",
+        "Work Mondays 18:00-08:00",
+        "Work Mondays 6-8:xx",
+        "Work Mondays 6-8:30:10",
         "Fridays off, work 6-8pm",
         "work someday 6-8pm",
     ] {
@@ -219,6 +247,10 @@ fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
     }
     let draft = interpret("work Fridays 6 am-8 pm").unwrap();
     assert_eq!(draft.blocked_times.unwrap()[0].start, "06:00");
+    let draft = interpret("Work Mondays 6am-6pm and Lab Tuesdays 9-5pm").unwrap();
+    let blocks = draft.applied(&base).blocked_times;
+    assert_eq!((blocks[1].start, blocks[1].end), (360, 1080));
+    assert_eq!((blocks[2].start, blocks[2].end), (540, 1020));
 }
 
 #[test]

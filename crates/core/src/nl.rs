@@ -257,7 +257,7 @@ impl PreferencesDraft {
             let Some(mut end) = minutes_from_clock(&block.end) else {
                 continue;
             };
-            if end <= start && end < 12 * 60 && end + 12 * 60 <= 24 * 60 {
+            if end < start && end < 12 * 60 {
                 end += 12 * 60;
             }
             let days = block.days.iter().fold(DaySet(0), |a, d| a.union(d.day()));
@@ -726,7 +726,9 @@ fn clock_string(minutes: i32) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{2}|[0-9]{2})?(?:\s*[ap]\.?m)?)\b\.?";
+const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\s*[ap]\.?m)?)\b";
+// A word boundary alone can end a match inside a malformed clock such as 5:30:10.
+const CLOCK_END: &str = r"(?:$|[^\w:.]|\.(?:$|[^\w:]))";
 const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
 
 fn day_list() -> String {
@@ -766,7 +768,7 @@ fn days_off(text: &str) -> Option<Vec<DraftWeekday>> {
 fn time_limits(text: &str, draft: &mut PreferencesDraft) {
     static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"\b(?:(done by|out by|end by|finish by|before the end|no classes after|nothing after|no later than)|before|no earlier than|start after)\s+({CLOCK})"
+            r"\b(?:(done by|out by|end by|finish by|before the end|no classes after|nothing after|no later than)|before|no earlier than|start after)\s+({CLOCK}){CLOCK_END}"
         )).unwrap()
     });
     for m in LIMIT.captures_iter(text) {
@@ -795,10 +797,22 @@ fn bare_hour(clock: &str) -> bool {
     !hour.starts_with('0') && hour.len() <= 2 && !clock.contains(['a', 'p'])
 }
 
+fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
+    let mut start = minutes_from_clock(from)?;
+    let end = minutes_from_clock(to)?;
+    // Keep a morning-to-afternoon interval like 11-1pm or 9-5pm.
+    // Otherwise share the trailing PM and reject equal or reversed times.
+    let crosses_noon = start >= 9 * 60 && end <= 17 * 60;
+    if bare_hour(from) && start < 12 * 60 && to.contains('p') && !crosses_noon {
+        start += 12 * 60;
+    }
+    (start < end).then_some((start, end))
+}
+
 fn find_blocks(text: &str, lower: &str) -> Vec<DraftBlock> {
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"({})(?:\s+|\s*[,:]\s*)(?:from\s+)?({CLOCK})\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
+            r"({})(?:\s+|\s*[,:]\s*)(?:from\s+)?({CLOCK})\.?\s*(?:{DASH_CLASS}|to)\s*({CLOCK}){CLOCK_END}",
             day_list()
         ))
         .unwrap()
@@ -809,16 +823,10 @@ fn find_blocks(text: &str, lower: &str) -> Vec<DraftBlock> {
     for m in BLOCK.captures_iter(lower) {
         let range = m.get(0).unwrap();
         let prefix = &text[previous_end..range.start()];
-        previous_end = range.end();
-        let (Some(mut start), Some(end)) = (minutes_from_clock(&m[2]), minutes_from_clock(&m[3]))
-        else {
+        previous_end = m.get(3).unwrap().end();
+        let Some((start, end)) = block_range(&m[2], &m[3]) else {
             continue;
         };
-        // Share the trailing PM only if the resulting interval still fits.
-        // This distinguishes 6-8pm from 11-1pm.
-        if bare_hour(&m[2]) && m[3].contains('p') && start + 720 < end {
-            start += 720;
-        }
         blocks.push(DraftBlock {
             label: label_before(
                 prefix
