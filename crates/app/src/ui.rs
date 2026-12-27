@@ -32,7 +32,12 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 mod gap;
+mod persistence;
 pub(crate) use gap::index_for_code;
+use persistence::{
+    dialog_parent, persist, persist_with_notice, read_import, save_error, save_notice,
+    selected_file,
+};
 
 const AREAS: &[(&str, &str)] = &[
     ("system-search-symbolic", "Search"),
@@ -3021,7 +3026,11 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         toggle.set_active(wait);
         let shell_t = shell.clone();
         let crn_t = crn.clone();
-        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &crn_t, b.is_active()));
+        toggle.connect_toggled(move |b| {
+            if !set_waitlist(&shell_t, &crn_t, b.is_active()) {
+                b.set_active(!b.is_active());
+            }
+        });
         let remove = gtk::Button::with_label("Remove");
         let shell_r = shell.clone();
         let crn_r = crn.clone();
@@ -3550,7 +3559,7 @@ fn attach_schedule_drop(widget: &impl IsA<gtk::Widget>, shell: &Rc<RefCell<Shell
 }
 
 fn new_schedule(shell: &Rc<RefCell<Shell>>) {
-    let id = {
+    {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         let term = state.index.catalog.term.code.clone();
@@ -3577,15 +3586,14 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
             updated_at: now_secs(),
         };
         let id = state.data.add_schedule(plan);
+        if !persist_with_notice(&mut state, Some("New schedule")) {
+            return;
+        }
         state.plan = Some(id);
         state.area = 5;
         state.generated.clear();
-        persist(&mut state);
-        id
-    };
-    let _ = id;
+    }
     select_area(shell, 5);
-    toast(shell, "New schedule");
 }
 
 fn new_degree(shell: &Rc<RefCell<Shell>>) {
@@ -3601,9 +3609,11 @@ fn new_degree(shell: &Rc<RefCell<Shell>>) {
             name,
             ..DegreePlan::default()
         });
+        if !persist(&mut state) {
+            return;
+        }
         state.degree = Some(id);
         state.area = 6;
-        persist(&mut state);
     }
     select_area(shell, 6);
 }
@@ -3680,9 +3690,8 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
             }
         }
         state.generated.clear();
-        persist(&mut state);
+        persist_with_notice(&mut state, Some(&format!("Added {key}")));
     }
-    toast(shell, &format!("Added {key}"));
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -3846,7 +3855,9 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                         note = prefs.summary_parts().join(" · ");
                         plan.preferences = Some(prefs);
                         plan.updated_at = now_secs();
-                        persist(&mut state);
+                        if !persist(&mut state) {
+                            return;
+                        }
                     }
                 } else {
                     note = "Make a schedule first".into();
@@ -4034,7 +4045,9 @@ fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
         repeat
     };
     if let Some(message) = repeat {
@@ -4044,7 +4057,7 @@ fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
 }
 
 fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
-    let added = {
+    {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         let Some(id) = active_degree_id(&state) else {
@@ -4101,13 +4114,9 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
-        n
-    };
-    toast(
-        shell,
-        &format!("Added {added} courses the audit still needs"),
-    );
+        let message = format!("Added {n} courses the audit still needs");
+        persist_with_notice(&mut state, Some(&message));
+    }
     refresh(shell);
 }
 
@@ -4212,35 +4221,53 @@ fn import_degree(shell: &Rc<RefCell<Shell>>) {
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
+    let window = dialog_parent(&shell.borrow());
     dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        match import_pdf(&path) {
-            Ok(plan) => {
-                let shell_ref = shell.borrow();
-                let mut state = shell_ref.state.borrow_mut();
-                let id = state.data.add_degree_plan(plan);
-                state.degree = Some(id);
-                state.area = 6;
-                persist(&mut state);
-                drop(state);
-                drop(shell_ref);
-                select_area(&shell, 6);
-                toast(&shell, "Degree plan imported");
+        match selected_file(result) {
+            Ok(Some(file)) => {
+                import_degree_file(&shell, file.path());
             }
-            Err(error) => toast(&shell, &error),
+            Ok(None) => {}
+            Err(message) => save_error(&shell.borrow().state.borrow(), message),
         }
     });
 }
 
+fn import_degree_file(shell: &Rc<RefCell<Shell>>, path: Option<PathBuf>) -> bool {
+    let Some(path) = path else {
+        save_error(&shell.borrow().state.borrow(), "Cannot read the PDF file.");
+        return false;
+    };
+    let plan = match import_pdf(&path) {
+        Ok(plan) => plan,
+        Err(error) => {
+            save_error(&shell.borrow().state.borrow(), &error);
+            return false;
+        }
+    };
+    {
+        let shell = shell.borrow();
+        let mut state = shell.state.borrow_mut();
+        let id = state.data.add_degree_plan(plan);
+        if !persist_with_notice(&mut state, Some("Degree plan imported")) {
+            return false;
+        }
+        state.degree = Some(id);
+        state.area = 6;
+    }
+    select_area(shell, 6);
+    true
+}
+
 fn import_pdf(path: &std::path::Path) -> Result<DegreePlan, String> {
     let output = std::process::Command::new("pdftotext")
-        .args(["-layout", "-nopgbrk", path.to_str().unwrap_or(""), "-"])
+        .args(["-layout", "-nopgbrk"])
+        .arg(path)
+        .arg("-")
         .output()
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err("Cannot read the PDF file. Check the file and try again.".into());
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let name = path.file_name().and_then(|s| s.to_str());
@@ -4250,25 +4277,24 @@ fn import_pdf(path: &std::path::Path) -> Result<DegreePlan, String> {
 }
 
 fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+    let shell = shell.borrow();
+    let mut state = shell.state.borrow_mut();
+    let term = state.index.catalog.term.code.clone();
+    if !state
+        .data
+        .saved
+        .iter()
+        .any(|s| s.term_code == term && s.key == *key)
     {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
-        if !state
-            .data
-            .saved
-            .iter()
-            .any(|s| s.term_code == term && s.key == *key)
-        {
-            state.data.saved.push(SavedCourse {
-                term_code: term,
-                key: key.clone(),
-                saved_at: now_secs(),
-            });
-            persist(&mut state);
-        }
+        state.data.saved.push(SavedCourse {
+            term_code: term,
+            key: key.clone(),
+            saved_at: now_secs(),
+        });
+        persist_with_notice(&mut state, Some("Saved"));
+    } else {
+        save_notice(&state, "Already saved", adw::ToastPriority::Normal);
     }
-    toast(shell, "Saved");
 }
 
 fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
@@ -4316,20 +4342,20 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
             added_at: now_secs(),
             ..WatchItem::seed(section)
         });
-        persist(&mut state);
+        persist_with_notice(&mut state, Some("Watching that section"));
     }
-    toast(shell, "Watching that section");
 }
 
-fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) {
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
+fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) -> bool {
+    let shell = shell.borrow();
+    let mut state = shell.state.borrow_mut();
+    if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
+        if item.notify_on_waitlist != on {
             item.notify_on_waitlist = on;
+            return persist(&mut state);
         }
-        persist(&mut state);
     }
+    true
 }
 
 fn remove_watch(shell: &Rc<RefCell<Shell>>, crn: &str) {
@@ -4382,14 +4408,8 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
         AppLink::DegreePlans => shell.borrow().state.borrow_mut().area = 6,
         AppLink::File { path } => {
             if path.to_ascii_lowercase().ends_with(".pdf") {
-                if let Ok(plan) = import_pdf(std::path::Path::new(&path)) {
-                    let shell_ref = shell.borrow();
-                    let mut state = shell_ref.state.borrow_mut();
-                    let id = state.data.add_degree_plan(plan);
-                    state.degree = Some(id);
-                    state.area = 6;
-                    persist(&mut state);
-                }
+                import_degree_file(shell, Some(path.into()));
+                return;
             } else if let Ok(html) = std::fs::read_to_string(&path) {
                 if let Some(id) = shell.borrow().state.borrow().degree {
                     if let Some(requirements) = program_parser::requirements_from_html(
@@ -4436,6 +4456,23 @@ fn configure_folder(state: &mut State, enabled: bool, path: Option<String>) -> b
     true
 }
 
+// Reset a rejected preference on the row only after releasing the state
+// borrow. GTK can emit another notification when the control is reset.
+fn change_setting<T: PartialEq + Clone>(
+    shell: &Rc<RefCell<Shell>>,
+    value: T,
+    field: impl Fn(&mut AppPreferences) -> &mut T,
+) -> T {
+    let shell = shell.borrow();
+    let mut state = shell.state.borrow_mut();
+    let current = field(&mut state.data.preferences);
+    if *current != value {
+        *current = value;
+        persist(&mut state);
+    }
+    field(&mut state.data.preferences).clone()
+}
+
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
     shell
@@ -4458,20 +4495,14 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
         "Light",
         "Dark",
     ])));
-    let current = shell
-        .borrow()
-        .state
-        .borrow()
-        .data
-        .preferences
-        .color_scheme
-        .clone()
-        .unwrap_or_else(|| "default".into());
-    scheme.set_selected(match current.as_str() {
-        "light" => 1,
-        "dark" => 2,
+    let scheme_index = |scheme: Option<&str>| match scheme {
+        Some("light") => 1,
+        Some("dark") => 2,
         _ => 0,
-    });
+    };
+    let state = shell.borrow().state.clone();
+    let current = state.borrow().data.preferences.color_scheme.clone();
+    scheme.set_selected(scheme_index(current.as_deref()));
     scheme.connect_selected_notify({
         let shell = shell.clone();
         move |row| {
@@ -4480,13 +4511,9 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
                 2 => Some("dark".into()),
                 _ => None,
             };
-            {
-                let shell = shell.borrow();
-                let mut state = shell.state.borrow_mut();
-                state.data.preferences.color_scheme = value;
-                apply_scheme(&state.data.preferences);
-                persist(&mut state);
-            }
+            let saved = change_setting(&shell, value, |prefs| &mut prefs.color_scheme);
+            row.set_selected(scheme_index(saved.as_deref()));
+            apply_scheme(&shell.borrow().state.borrow().data.preferences);
         }
     });
     appearance.add(&scheme);
@@ -4496,10 +4523,8 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     weekends.connect_active_notify({
         let shell = shell.clone();
         move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.show_weekends = row.is_active();
-            persist(&mut state);
+            let saved = change_setting(&shell, row.is_active(), |prefs| &mut prefs.show_weekends);
+            row.set_active(saved);
         }
     });
     appearance.add(&weekends);
@@ -4525,10 +4550,10 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     auto.connect_active_notify({
         let shell = shell.clone();
         move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.auto_refresh_seats = row.is_active();
-            persist(&mut state);
+            let saved = change_setting(&shell, row.is_active(), |prefs| {
+                &mut prefs.auto_refresh_seats
+            });
+            row.set_active(saved);
         }
     });
     alerts.add(&auto);
@@ -4543,13 +4568,13 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             .preferences
             .seat_check_minutes as f64,
     );
-    minutes.connect_changed({
+    minutes.connect_value_notify({
         let shell = shell.clone();
         move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.seat_check_minutes = row.value() as i32;
-            persist(&mut state);
+            let saved = change_setting(&shell, row.value() as i32, |prefs| {
+                &mut prefs.seat_check_minutes
+            });
+            row.set_value(saved as f64);
         }
     });
     alerts.add(&minutes);
@@ -4560,7 +4585,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     data_group.set_description(Some("Connecting a folder merges its plans with yours. If the folder changes while you work, reconnect to merge again."));
     let include = adw::SwitchRow::new();
     include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
+    include.set_subtitle("JSON also includes the PDF filename. Sync excludes all three.");
     include.set_active(
         shell
             .borrow()
@@ -4573,10 +4598,10 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     include.connect_active_notify({
         let shell = shell.clone();
         move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.include_student_in_export = row.is_active();
-            persist(&mut state);
+            let saved = change_setting(&shell, row.is_active(), |prefs| {
+                &mut prefs.include_student_in_export
+            });
+            row.set_active(saved);
         }
     });
     data_group.add(&include);
@@ -4723,32 +4748,32 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         .title("Import Term Organize data")
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
+    let window = dialog_parent(&shell.borrow());
     dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let Ok(mut imported) = store::import_snapshot(&text) else {
-            toast(&shell, "Cannot import incomplete or unsupported user data");
-            return;
-        };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            let prefs = &state.data.preferences;
-            imported.preferences.folder_sync_enabled = prefs.folder_sync_enabled;
-            imported.preferences.folder_sync_path = prefs.folder_sync_path.clone();
-            imported.preferences.include_student_in_export = prefs.include_student_in_export;
-            let previous = std::mem::replace(&mut state.data, imported);
-            if !persist(&mut state) {
-                state.data = previous;
+            let imported = selected_file(result).and_then(|file| {
+                file.map(|file| read_import(&file, &state.data.preferences))
+                    .transpose()
+            });
+            match imported {
+                Ok(None) => return,
+                Ok(Some(data)) => state.data = data,
+                Err(message) => {
+                    save_error(&state, message);
+                    return;
+                }
+            }
+            if !persist_with_notice(&mut state, Some("Data imported")) {
                 return;
             }
+            state.generated.clear();
+            state.plan = None;
+            state.degree = None;
+            apply_scheme(&state.data.preferences);
         }
         refresh(&shell);
-        toast(&shell, "Data imported");
     });
 }
 
@@ -4867,9 +4892,11 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
                 let report = watchlist::compare(&state.data.watchlist, &live, now_secs());
-                state.missing_watch = report.missing_ids.iter().cloned().collect();
                 state.data.watchlist = report.items;
-                persist(&mut state);
+                if !persist(&mut state) {
+                    return glib::ControlFlow::Break;
+                }
+                state.missing_watch = report.missing_ids.iter().cloned().collect();
                 report.alerts
             };
             if let Some(message) = error {
@@ -4906,59 +4933,27 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
         .initial_name(name)
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
+    let window = dialog_parent(&shell.borrow());
     let bytes = bytes.to_vec();
     let message = message.to_string();
     dialog.save(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        if std::fs::write(path, bytes).is_ok() {
-            toast(&shell, &message);
+        let shell = shell.borrow();
+        let state = shell.state.borrow();
+        match selected_file(result) {
+            Ok(Some(file)) => {
+                let saved = file
+                    .path()
+                    .is_some_and(|path| std::fs::write(path, bytes).is_ok());
+                if saved {
+                    save_notice(&state, &message, adw::ToastPriority::Normal);
+                } else {
+                    save_error(&state, "Cannot save the export. Choose a writable file.");
+                }
+            }
+            Ok(None) => {}
+            Err(message) => save_error(&state, message),
         }
     });
-}
-
-fn save_error(state: &State, message: &str) {
-    let notice = adw::Toast::new(message);
-    notice.set_priority(adw::ToastPriority::High);
-    if let Some(window) = state
-        .preferences_window
-        .upgrade()
-        .filter(|w| w.is_visible())
-    {
-        window.announce(message, gtk::AccessibleAnnouncementPriority::High);
-        window.add_toast(notice);
-    } else if let Some(overlay) = state.save_notices.upgrade() {
-        overlay.announce(message, gtk::AccessibleAnnouncementPriority::High);
-        overlay.add_toast(notice);
-    }
-}
-
-/// Return whether the local save succeeded. A failed sync leaves that save intact.
-fn persist(state: &mut State) -> bool {
-    let dir = store::data_dir();
-    match store::save_merging(&dir, &state.data, &state.stamp) {
-        Ok((data, stamp)) => {
-            state.data = data;
-            state.stamp = stamp;
-            if let Some(message) = state.stamp.durability_warning {
-                save_error(state, message);
-            } else if state.folder_sync.push(&dir, &state.data).is_err() {
-                save_error(
-                    state,
-                    "Saved locally. Check the sync folder and reconnect to merge.",
-                );
-            }
-            true
-        }
-        Err(_) => {
-            save_error(
-                state,
-                "Cannot save changes. Check the local user.json file and directory.",
-            );
-            false
-        }
-    }
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -5507,7 +5502,9 @@ fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         clamp.set_tightening_threshold(480);
         clamp.set_vexpand(true);
         clamp.set_child(Some(&page));
-        window.set_content(Some(&clamp));
+        if let Some(overlay) = window.content().and_downcast::<adw::ToastOverlay>() {
+            overlay.set_child(Some(&clamp));
+        }
     }
 }
 
@@ -5559,28 +5556,7 @@ fn install_drop(shell: &Rc<RefCell<Shell>>) {
         let Ok(file) = value.get::<gio::File>() else {
             return false;
         };
-        let Some(path) = file.path() else {
-            return false;
-        };
-        match import_pdf(&path) {
-            Ok(plan) => {
-                let shell_ref = dropped.borrow();
-                let mut state = shell_ref.state.borrow_mut();
-                let id = state.data.add_degree_plan(plan);
-                state.degree = Some(id);
-                state.area = 6;
-                persist(&mut state);
-                std::mem::drop(state);
-                std::mem::drop(shell_ref);
-                select_area(&dropped, 6);
-                toast(&dropped, "Degree plan imported");
-                true
-            }
-            Err(error) => {
-                toast(&dropped, &error);
-                false
-            }
-        }
+        import_degree_file(&dropped, file.path())
     });
     shell.borrow().window.add_controller(target);
 }

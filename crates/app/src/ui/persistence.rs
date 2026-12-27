@@ -1,0 +1,250 @@
+//! Commit edits before reporting success or changing the selected plan.
+
+use super::*;
+use std::path::Path;
+
+const READ_ERROR: &str = "Cannot read the import file. Choose a readable UTF-8 JSON file.";
+const INVALID_IMPORT: &str = "Cannot import incomplete or unsupported user data.";
+
+pub(super) fn read_import(
+    file: &gio::File,
+    local: &AppPreferences,
+) -> Result<UserData, &'static str> {
+    let (bytes, _) = file
+        .load_contents(None::<&gio::Cancellable>)
+        .map_err(|_| READ_ERROR)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| READ_ERROR)?;
+    let mut imported = store::import_snapshot(text).map_err(|_| INVALID_IMPORT)?;
+    imported.preferences.folder_sync_enabled = local.folder_sync_enabled;
+    imported
+        .preferences
+        .folder_sync_path
+        .clone_from(&local.folder_sync_path);
+    imported.preferences.include_student_in_export = local.include_student_in_export;
+    Ok(imported)
+}
+
+pub(super) fn selected_file(
+    result: Result<gio::File, glib::Error>,
+) -> Result<Option<gio::File>, &'static str> {
+    match result {
+        Ok(file) => Ok(Some(file)),
+        Err(error)
+            if error.matches(gtk::DialogError::Dismissed)
+                || error.matches(gtk::DialogError::Cancelled)
+                || error.matches(gio::IOErrorEnum::Cancelled) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("Cannot open the selected file. Check access and try again."),
+    }
+}
+
+fn preferences(state: &State) -> Option<adw::PreferencesWindow> {
+    state
+        .preferences_window
+        .upgrade()
+        .filter(|window| window.is_visible())
+}
+
+pub(super) fn dialog_parent(shell: &Shell) -> gtk::Window {
+    preferences(&shell.state.borrow())
+        .map(|window| window.upcast())
+        .unwrap_or_else(|| shell.window.clone().upcast())
+}
+
+fn active_overlay(state: &State) -> Option<adw::ToastOverlay> {
+    gio::Application::default()
+        .and_downcast::<gtk::Application>()
+        .and_then(|app| app.active_window())
+        .and_downcast::<adw::Window>()
+        .and_then(|window| window.content())
+        .and_downcast::<adw::ToastOverlay>()
+        .or_else(|| state.save_notices.upgrade())
+}
+
+pub(super) fn save_notice(state: &State, message: &str, priority: adw::ToastPriority) {
+    let notice = adw::Toast::new(message);
+    notice.set_use_markup(false);
+    notice.set_priority(priority);
+    let announcement = if priority == adw::ToastPriority::High {
+        gtk::AccessibleAnnouncementPriority::High
+    } else {
+        gtk::AccessibleAnnouncementPriority::Medium
+    };
+    if let Some(window) = preferences(state) {
+        window.announce(message, announcement);
+        window.add_toast(notice);
+    } else if let Some(overlay) = active_overlay(state) {
+        overlay.announce(message, announcement);
+        overlay.add_toast(notice);
+    }
+}
+
+pub(super) fn save_error(state: &State, message: &str) {
+    save_notice(state, message, adw::ToastPriority::High);
+}
+
+/// An error means nothing was committed. A warning means the local rename
+/// succeeded, even if durability or folder sync could not be confirmed.
+fn save_changes(
+    dir: &Path,
+    data: &mut UserData,
+    stamp: &mut store::FileStamp,
+    sync: &mut store::FolderSync,
+) -> Result<Option<&'static str>, &'static str> {
+    let Ok((saved, next)) = store::save_merging(dir, data, stamp) else {
+        data.clone_from(&stamp.baseline);
+        return Err("Changes were not saved. Check the local user.json file and directory.");
+    };
+    *data = saved;
+    *stamp = next;
+    if let Some(message) = stamp.durability_warning {
+        return Ok(Some(message));
+    }
+    if sync.push(dir, data).is_err() {
+        return Ok(Some(
+            "Saved locally. Check the sync folder and reconnect to merge.",
+        ));
+    }
+    Ok(None)
+}
+
+pub(super) fn persist(state: &mut State) -> bool {
+    persist_with_notice(state, None)
+}
+
+pub(super) fn persist_with_notice(state: &mut State, success: Option<&str>) -> bool {
+    let result = save_changes(
+        &store::data_dir(),
+        &mut state.data,
+        &mut state.stamp,
+        &mut state.folder_sync,
+    );
+    match result {
+        Err(message) => {
+            save_error(state, message);
+            return false;
+        }
+        Ok(Some(message)) => save_error(state, message),
+        Ok(None) => {
+            if let Some(message) = success {
+                save_notice(state, message, adw::ToastPriority::Normal);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("termorganize-ui-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_course_pdf_and_setting_saves_restore_the_last_commit() {
+        let dir = test_dir();
+        let mut data = UserData::default();
+        data.create_plan("Keep", "202710");
+        store::save_user(&dir, &data).unwrap();
+        let mut stamp = store::read_stamp(&dir);
+        let original = stamp.baseline.clone();
+        let bytes = fs::read(dir.join("user.json")).unwrap();
+        let mut sync = store::FolderSync::default();
+
+        // Refuse the backup rename even when running as root.
+        fs::create_dir(dir.join("user.json.bak")).unwrap();
+        data.saved.push(SavedCourse {
+            term_code: "202710".into(),
+            key: CourseKey::parse("CS 3000").unwrap(),
+            saved_at: 1.0,
+        });
+        assert!(save_changes(&dir, &mut data, &mut stamp, &mut sync).is_err());
+        assert_eq!(data, original);
+
+        let audit = degree_format::parse("Plan Name: Imported", Some("MARKER.pdf")).unwrap();
+        data.add_degree_plan(audit.plan);
+        assert!(save_changes(&dir, &mut data, &mut stamp, &mut sync).is_err());
+        assert_eq!(data, original);
+
+        data.preferences.include_student_in_export = true;
+        assert!(save_changes(&dir, &mut data, &mut stamp, &mut sync).is_err());
+        assert_eq!(data, original);
+        assert_eq!(stamp.baseline, original);
+        assert_eq!(fs::read(dir.join("user.json")).unwrap(), bytes);
+
+        fs::remove_dir(dir.join("user.json.bak")).unwrap();
+        data.preferences.show_weekends = true;
+        let result = save_changes(&dir, &mut data, &mut stamp, &mut sync);
+        assert_eq!(result, Ok(None));
+        assert_eq!(store::load_user_checked(&dir).unwrap(), data);
+        assert!(data.saved.is_empty() && data.degree_plans.is_empty());
+        assert!(!data.preferences.include_student_in_export);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_conflict_warns_and_keeps_the_local_commit() {
+        let dir = test_dir();
+        let folder = dir.join("shared");
+        let path = Some(folder.display().to_string());
+        let mut stamp = store::FileStamp::empty();
+        let (mut sync, mut data) =
+            store::FolderSync::configure(&dir, &stamp.baseline, true, path).unwrap();
+        let mut remote = UserData::default();
+        remote.create_plan("Another writer", "202710");
+        store::save_user(&folder, &remote).unwrap();
+        data.create_plan("Mine", "202710");
+
+        let warning = save_changes(&dir, &mut data, &mut stamp, &mut sync).unwrap();
+        assert!(warning.unwrap().contains("Saved locally"));
+        assert_eq!(stamp.baseline, data);
+        assert_eq!(store::load_user_checked(&dir).unwrap(), data);
+        assert_eq!(store::load_user_checked(&folder).unwrap(), remote);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_non_utf8_and_incomplete_imports_preserve_existing_data() {
+        let dir = test_dir();
+        let mut local = UserData::default();
+        local.create_plan("Keep", "202710");
+        local.preferences.folder_sync_path = Some("local".into());
+        store::save_user(&dir, &local).unwrap();
+        let path = dir.join("import.json");
+        let file = gio::File::for_path(&path);
+        let read = || read_import(&file, &local.preferences);
+        assert_eq!(read(), Err(READ_ERROR));
+        fs::write(&path, b"\xff").unwrap();
+        assert_eq!(read(), Err(READ_ERROR));
+        fs::write(&path, b"{}").unwrap();
+        assert_eq!(read(), Err(INVALID_IMPORT));
+        assert_eq!(store::load_user_checked(&dir).unwrap(), local);
+
+        let mut imported = UserData::default();
+        imported.preferences.folder_sync_enabled = true;
+        imported.preferences.include_student_in_export = true;
+        imported.create_plan("Replacement", "202710");
+        fs::write(&path, store::export_json(&imported, true)).unwrap();
+        let replacement = read().unwrap();
+        assert_eq!(replacement.plans, imported.plans);
+        assert_eq!(replacement.preferences, local.preferences);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_picker_is_silent_but_open_errors_are_reported() {
+        for kind in [gtk::DialogError::Cancelled, gtk::DialogError::Dismissed] {
+            let error = glib::Error::new(kind, "cancelled");
+            assert!(selected_file(Err(error)).unwrap().is_none());
+        }
+        let error = glib::Error::new(gtk::DialogError::Failed, "failed");
+        assert!(selected_file(Err(error)).is_err());
+    }
+}
