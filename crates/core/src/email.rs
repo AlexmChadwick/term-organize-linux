@@ -109,6 +109,11 @@ fn redact_email_node(value: &mut Value, scan: &mut AddressRedaction) {
     }
 }
 
+/// Remove disallowed addresses from free text before formatting it for display.
+pub fn redact_prose_emails(text: &str) -> String {
+    redact_text(text, &mut AddressRedaction::default())
+}
+
 fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
     let spans = email_spans(text, true);
     if spans.is_empty() {
@@ -150,7 +155,7 @@ fn note(scan: &mut AddressRedaction, address: &str) {
 }
 
 fn domain_of(address: &str) -> Option<String> {
-    let (_, domain) = address.split_once('@')?;
+    let (_, domain) = address.rsplit_once('@')?;
     if domain.is_empty() {
         None
     } else {
@@ -178,24 +183,40 @@ fn tidy_gap(text: &str) -> String {
     out
 }
 
-/// Candidates are the full run of local bytes before an `@` and the full run of
-/// non-delimiter bytes after it. The domain is never trimmed, so validation
-/// sees exactly what follows the `@`. With `prose`, a single trailing period
-/// is dropped from the candidate first.
+/// A quoted local part can itself contain spaces, escaped quotes and at signs.
+/// Recognize it for removal without expanding the set of allowed addresses.
+fn at_after_quoted_local(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return (bytes.get(i + 1) == Some(&b'@')).then_some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Capture the whole local part and domain. Only prose treats one trailing
+/// period as sentence punctuation.
 fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
     let fullwidth_comma = "，".as_bytes();
     let mut spans = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
+        let mut start = index;
         if bytes[index] == b'@' {
-            let mut start = index;
             while start > 0
                 && is_local_byte(bytes[start - 1])
                 && !bytes[..start].ends_with(fullwidth_comma)
             {
                 start -= 1;
             }
+        } else if bytes[index] == b'"' {
+            index = at_after_quoted_local(bytes, start).unwrap_or(index);
+        }
+        if bytes[index] == b'@' {
             let mut end = index + 1;
             while end < bytes.len()
                 && !is_domain_delimiter(bytes[end])
@@ -318,6 +339,22 @@ mod tests {
         assert_eq!(scan.kept, 2);
         assert_eq!(scan.removed_by_domain.get("gmail.com"), Some(&1));
         assert_eq!(scan.removed_by_domain.get("yahoo.com"), Some(&1));
+    }
+
+    #[test]
+    fn quoted_local_parts_are_redacted_as_one_address() {
+        let quoted = r#""private \"box\" work@neu.edu"@example.org"#;
+        let field = format!("{quoted}, faculty@neu.edu");
+        assert_eq!(addresses_in(&field), [quoted, "faculty@neu.edu"]);
+        assert_eq!(
+            retain_northeastern_addresses(&field).as_deref(),
+            Some("faculty@neu.edu")
+        );
+        let mut note = Value::String(format!("Write {quoted} or faculty@neu.edu."));
+        let scan = redact_json_emails(&mut note);
+        assert_eq!(note, "Write or faculty@neu.edu.");
+        assert_eq!(scan.kept, 1);
+        assert_eq!(scan.removed_by_domain.get("example.org"), Some(&1));
     }
 
     #[test]

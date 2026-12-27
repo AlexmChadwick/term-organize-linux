@@ -3,9 +3,9 @@
 //! the core Northeastern filter before they leave the process.
 
 use serde_json::{json, Value};
-use termorganize_core::email::{redact_json_emails, retain_northeastern_addresses};
+use termorganize_core::email::{redact_prose_emails, retain_northeastern_addresses};
 use termorganize_core::model::{
-    course_cps_only, credit_number, label_minutes, Course, CourseSection, Instructor,
+    course_cps_only, credit_number, display_name, label_minutes, Course, CourseSection, Instructor,
 };
 
 pub fn credits_text(min: f64, max: f64) -> String {
@@ -44,10 +44,13 @@ pub fn kept_email(field: &str) -> Option<String> {
 }
 
 pub fn instructor_json(instructor: &Instructor) -> Value {
-    let mut value = json!({ "name": instructor.display_name() });
-    if instructor.name.contains('@') {
-        redact_json_emails(&mut value["name"]);
-    }
+    // Redact before reordering "Last, First" so a comma inside an address stays intact.
+    let name = if instructor.name.contains('@') {
+        display_name(&redact_prose_emails(&instructor.name))
+    } else {
+        instructor.display_name()
+    };
+    let mut value = json!({ "name": name });
     if let Some(email) = instructor.email.as_deref().and_then(kept_email) {
         value["email"] = json!(email);
     }
@@ -200,6 +203,26 @@ mod tests {
             instructor_json(&instructor),
             json!({"name": "Faculty Example", "email": "faculty@NEU.EDU second@northeastern.edu"})
         );
+    }
+
+    #[test]
+    fn section_json_redacts_quoted_addresses_before_formatting_names() {
+        let section: CourseSection = serde_json::from_value(json!({
+            "crn": "1", "subject": "CS", "number": "1",
+            "instructors": [
+                {"name": r#"Ada "private box"@example.org"#},
+                {"name": r#"Lee "private, box"@example.org"#, "email": "faculty@neu.edu"}
+            ]
+        }))
+        .unwrap();
+        let out = section_json(&section);
+        assert_eq!(
+            out["instructors"],
+            json!([{"name": "Ada"}, {"name": "Lee", "email": "faculty@neu.edu"}])
+        );
+        let wire = out.to_string();
+        assert!(!wire.contains("private"));
+        assert!(!wire.contains("example.org"));
     }
 
     #[test]
