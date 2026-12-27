@@ -2,6 +2,7 @@
 //! the same draft, grounding, and clock-time rules, filled by a parser instead of a model.
 
 use crate::model::*;
+use icu_normalizer::ComposingNormalizerBorrowed;
 use regex::Regex;
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -272,12 +273,12 @@ impl PreferencesDraft {
             if !candidate.is_valid() {
                 continue;
             }
-            let label = candidate.label.trim().to_lowercase();
+            let label = label_key(&candidate.label);
             let dup = p.blocked_times.iter().any(|b| {
-                b.label.to_lowercase() == label
-                    && b.days == candidate.days
+                b.days == candidate.days
                     && b.start == candidate.start
                     && b.end == candidate.end
+                    && label_key(&b.label) == label
             });
             if !dup {
                 p.blocked_times.push(candidate);
@@ -472,6 +473,12 @@ impl PreferencesDraft {
         );
         copy
     }
+}
+
+fn label_key(label: &str) -> String {
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&label.trim().to_lowercase())
+        .into_owned()
 }
 
 const NUMBERS: [&str; 12] = [
@@ -710,7 +717,7 @@ fn extract(text: &str) -> PreferencesDraft {
     {
         draft.seats = Some(DraftSeats::WaitlistOk);
     }
-    let blocks = find_blocks(&lower);
+    let blocks = find_blocks(text, &lower);
     draft.blocked_times = (!blocks.is_empty()).then_some(blocks);
     draft
 }
@@ -788,17 +795,18 @@ fn bare_hour(clock: &str) -> bool {
     !hour.starts_with('0') && hour.len() <= 2 && !clock.contains(['a', 'p'])
 }
 
-fn find_blocks(text: &str) -> Vec<DraftBlock> {
+fn find_blocks(text: &str, lower: &str) -> Vec<DraftBlock> {
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"({})\s+(?:from\s+)?({CLOCK})\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
+            r"({})(?:\s+|\s*[,:]\s*)(?:from\s+)?({CLOCK})\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
             day_list()
         ))
         .unwrap()
     });
     let mut blocks = Vec::new();
     let mut previous_end = 0;
-    for m in BLOCK.captures_iter(text) {
+    // ASCII lowercasing preserves byte offsets so labels can use the original spelling.
+    for m in BLOCK.captures_iter(lower) {
         let range = m.get(0).unwrap();
         let prefix = &text[previous_end..range.start()];
         previous_end = range.end();
@@ -830,12 +838,11 @@ fn find_blocks(text: &str) -> Vec<DraftBlock> {
 }
 
 fn label_before(window: &str) -> String {
-    let window = window.rsplit(" and ").next().unwrap_or_default();
-    let words: Vec<&str> = window.split_whitespace().collect();
-    let skip = ["and", "on", "the", "a", "i", "have", "my"];
-    let kept: Vec<&str> = words
-        .into_iter()
+    let skip = ["on", "the", "a", "i", "have", "my"];
+    let kept: Vec<&str> = window
+        .split_whitespace()
         .rev()
+        .take_while(|w| !w.eq_ignore_ascii_case("and"))
         .take(4)
         .filter(|w| {
             !skip.contains(&w.to_ascii_lowercase().as_str()) && DraftWeekday::parse(w).is_none()

@@ -1,5 +1,28 @@
 use super::*;
 
+fn existing_survey() -> SchedulePreferences {
+    let mut survey = SchedulePreferences {
+        earliest_start: Some(TimeLimit {
+            minutes: 540,
+            strength: PreferenceStrength::Preferred,
+        }),
+        latest_end: Some(TimeLimit {
+            minutes: 1080,
+            strength: PreferenceStrength::Preferred,
+        }),
+        days_off: DaySet::FRIDAY,
+        max_classes_per_day: Some(4),
+        max_minutes_per_day: Some(360),
+        format: FormatPreference::Hybrid,
+        seats: SeatPolicy::OpenOnly,
+        blocked_times: vec![BlockedTime::new("Café", DaySet::SUNDAY, 1080, 1200)],
+        ..Default::default()
+    };
+    survey.set_band(TimeBand::Midday, TimePreference::Prefer);
+    survey.set_band(TimeBand::Night, TimePreference::Avoid);
+    survey
+}
+
 #[test]
 fn description_limit_counts_trimmed_graphemes() {
     assert!(matches!(interpret(" \n\t"), Err(InterpretError::Empty)));
@@ -73,6 +96,10 @@ fn repeated_commitments_match_unicode_labels_case_insensitively() {
     let p = draft.applied(&SchedulePreferences::default());
     assert_eq!(p.blocked_times.len(), 1);
     assert_eq!(p.blocked_times[0].end, 1200);
+
+    let base = existing_survey();
+    let draft = interpret("CAFE\u{301} Sundays 6-8pm").unwrap();
+    assert_eq!(draft.applied(&base), base);
 }
 
 #[test]
@@ -85,12 +112,35 @@ fn swift_prompt_keeps_choir_separate_from_friday_off() {
     assert_eq!(
         draft.blocked_times,
         Some(vec![DraftBlock {
+            // The Swift example uses "Choir". Linux preserves the typed label.
             label: "choir".into(),
             days: vec![DraftWeekday::Tuesday],
             start: "18:00".into(),
             end: "20:00".into(),
         }])
     );
+}
+
+#[test]
+fn punctuation_keeps_the_commitment_local_to_its_day() {
+    for (text, label) in [
+        ("Work Tuesdays, 6pm-8pm, Fridays off", "Work"),
+        (
+            "Fridays off and ACM Club Tuesdays: from 6 to 8 PM",
+            "ACM Club",
+        ),
+        ("Fridays off AND iOS Tuesdays,6-8pm", "iOS"),
+    ] {
+        let p = interpret(text)
+            .unwrap()
+            .applied(&SchedulePreferences::default());
+        assert_eq!(p.days_off, DaySet::FRIDAY, "{text}");
+        assert_eq!(p.blocked_times.len(), 1, "{text}");
+        let block = &p.blocked_times[0];
+        assert_eq!(block.label, label);
+        assert_eq!(block.days, DaySet::TUESDAY);
+        assert_eq!((block.start, block.end), (1080, 1200));
+    }
 }
 
 #[test]
@@ -157,12 +207,15 @@ fn end_times_keep_explicit_clocks_and_infer_afternoon() {
 
 #[test]
 fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
+    let base = existing_survey();
     for text in [
         "work Tuesdays 25-27",
         "Fridays off, work 6-8pm",
         "work someday 6-8pm",
     ] {
-        assert!(find_blocks(&text.to_lowercase()).is_empty());
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert!(draft.blocked_times.is_none(), "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
     }
     let draft = interpret("work Fridays 6 am-8 pm").unwrap();
     assert_eq!(draft.blocked_times.unwrap()[0].start, "06:00");
