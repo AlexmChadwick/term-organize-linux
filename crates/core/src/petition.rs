@@ -1,7 +1,7 @@
 //! Questions a petition still has to answer, and courses that nearly fit a range.
 //! Port of `DegreePetitionQuestions.swift`.
 
-use crate::degree_audit::{AuditStatus, CourseUse, DegreeAudit};
+use crate::degree_audit::{rule_title_key, AuditStatus, CourseUse, DegreeAudit};
 use crate::model::*;
 use crate::CourseEquivalences;
 use uuid::Uuid;
@@ -90,16 +90,16 @@ impl ProgramRequirements {
                 return Some(rule);
             }
         }
-        let name = name?.to_lowercase();
+        let name = rule_title_key(name?);
         let matches: Vec<&RequirementRule> = self
             .all_rules()
             .into_iter()
             .filter(|rule| {
                 self.degree_short_name(&rule.id)
-                    .is_some_and(|text| text.to_lowercase() == name)
+                    .is_some_and(|text| rule_title_key(&text) == name)
                     || self
                         .title_of_rule(&rule.id)
-                        .is_some_and(|text| text.to_lowercase() == name)
+                        .is_some_and(|text| rule_title_key(&text) == name)
             })
             .collect();
         if matches.len() == 1 {

@@ -15,9 +15,7 @@ flate2 = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 sha2 = "0.10"
 ureq = { version = "2.10", default-features = false, features = ["tls"] }
+icu_normalizer = "2"
 
 [build-dependencies]
 cc = "1"
-
-[dev-dependencies]
-icu_normalizer = "2"

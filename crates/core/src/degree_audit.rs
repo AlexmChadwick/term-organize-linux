@@ -353,6 +353,13 @@ fn english_list(items: &[String]) -> String {
     }
 }
 
+/// Swift compares canonically equivalent strings as equal after lowercasing.
+pub(crate) fn rule_title_key(title: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&title.to_lowercase())
+        .into_owned()
+}
+
 #[derive(Clone, Debug)]
 enum Effective {
     Waived,
@@ -408,7 +415,7 @@ impl AuditEngine {
             .flatten()
             {
                 rules_by_name
-                    .entry(name.to_lowercase())
+                    .entry(rule_title_key(&name))
                     .or_default()
                     .insert(rule.id.clone());
             }
@@ -417,21 +424,17 @@ impl AuditEngine {
         let mut by_rule: HashMap<String, Vec<_>> = HashMap::new();
         let mut unplaced = vec![];
         for substitution in &plan.substitutions {
-            if ids.contains(&substitution.rule_id) {
+            let id = ids.get(&substitution.rule_id).or_else(|| {
+                rules_by_name
+                    .get(&rule_title_key(&substitution.rule_title))
+                    .filter(|ids| ids.len() == 1)
+                    .and_then(|ids| ids.iter().next())
+            });
+            if let Some(id) = id {
                 by_rule
-                    .entry(substitution.rule_id.clone())
+                    .entry(id.clone())
                     .or_default()
                     .push(substitution.clone());
-            } else if rules_by_name
-                .get(&substitution.rule_title.to_lowercase())
-                .is_some_and(|n| n.len() == 1)
-            {
-                let id = rules_by_name[&substitution.rule_title.to_lowercase()]
-                    .iter()
-                    .next()
-                    .unwrap()
-                    .clone();
-                by_rule.entry(id).or_default().push(substitution.clone());
             } else {
                 unplaced.push(substitution.clone());
             }
@@ -727,10 +730,10 @@ impl AuditEngine {
             .collect();
         let mut ranges = vec![];
         let mut any_course = false;
-        let named = replacement
-            .like_rule_title
+        let like_title = replacement.like_rule_title.as_deref().map(rule_title_key);
+        let named = like_title
             .as_ref()
-            .and_then(|t| self.rules_by_name.get(&t.to_lowercase()))
+            .and_then(|t| self.rules_by_name.get(t))
             .filter(|s| s.len() == 1)
             .and_then(|s| s.iter().next().cloned());
         let like_by_id = replacement
@@ -739,10 +742,9 @@ impl AuditEngine {
             .and_then(|id| self.requirements.rule(id).cloned());
         if like_by_id.is_none()
             && named.is_none()
-            && replacement
-                .like_rule_title
+            && like_title
                 .as_ref()
-                .is_some_and(|t| t.to_lowercase().starts_with("general electives"))
+                .is_some_and(|t| t.starts_with("general electives"))
         {
             any_course = true;
         }

@@ -4437,6 +4437,8 @@ fn repeated_options_in_one_rule_do_not_inflate_course_demand() {
 
 #[test]
 fn petition_and_waiver_follow_accented_titles_across_years() {
+    let saved_title = "SE\u{301}MINAIRE";
+    let saved_source = "ÉTUDES AVANCE\u{301}ES";
     let requirements = requirements_of(vec![
         simple_rule(
             "Séminaire",
@@ -4445,7 +4447,7 @@ fn petition_and_waiver_follow_accented_titles_across_years() {
             }),
         ),
         simple_rule(
-            "Études",
+            "E\u{301}tudes avancées",
             RuleKind::Choose {
                 count: Some(1),
                 hours: None,
@@ -4464,8 +4466,8 @@ fn petition_and_waiver_follow_accented_titles_across_years() {
         completed: vec![course("CS 2386", 4.0, "")],
         substitutions: vec![sub(
             "old-target",
-            "SÉMINAIRE",
-            replace(Some(1), Some("old-source"), "ÉTUDES", None),
+            saved_title,
+            replace(Some(1), Some("old-source"), saved_source, None),
             "",
         )],
         ..DegreePlan::default()
@@ -4477,7 +4479,7 @@ fn petition_and_waiver_follow_accented_titles_across_years() {
 
     plan.substitutions.insert(
         0,
-        sub("old-target", "SÉMINAIRE", SubstitutionChange::Waive, ""),
+        sub("old-target", saved_title, SubstitutionChange::Waive, ""),
     );
     let audit = run(&plan, &requirements);
     let waived = audit.result_for("Séminaire").unwrap();
@@ -4490,4 +4492,34 @@ fn petition_and_waiver_follow_accented_titles_across_years() {
         Some(&audit)
     )
     .is_empty());
+}
+
+#[test]
+fn canonically_equivalent_rule_titles_require_an_exact_id() {
+    let mut requirements = requirements_of(vec![
+        simple_rule("first", RuleKind::GeneralElectives { hours: 4.0 }),
+        simple_rule("second", RuleKind::GeneralElectives { hours: 4.0 }),
+    ]);
+    requirements.sections[0].groups[0].title = Some("Études".into());
+    requirements.sections[0].groups[1].title = Some("E\u{301}tudes".into());
+    let mut plan = DegreePlan {
+        substitutions: vec![sub("old", "ÉTUDES", SubstitutionChange::Waive, "")],
+        ..DegreePlan::default()
+    };
+
+    let by_title = requirements.degree_rule(Some("old"), Some("ÉTUDES"));
+    assert!(by_title.is_none());
+    let audit = run(&plan, &requirements);
+    assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+    assert!(audit.placements.is_empty());
+    assert_eq!(audit.satisfied_count(), 0);
+
+    plan.substitutions[0].rule_id = "second".into();
+    assert_eq!(
+        requirements.degree_rule(Some("second"), Some("ÉTUDES")),
+        requirements.rule("second")
+    );
+    let audit = run(&plan, &requirements);
+    assert_eq!(status_of(&audit, "first"), Some(AuditStatus::Missing));
+    assert_eq!(status_of(&audit, "second"), Some(AuditStatus::Waived));
 }
