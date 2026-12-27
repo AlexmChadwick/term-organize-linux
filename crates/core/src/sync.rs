@@ -128,6 +128,15 @@ pub fn strip_device_fields(plan: &mut DegreePlan) {
     plan.imported_from = None;
 }
 
+pub(crate) fn restore_device_fields(plan: &mut DegreePlan, local: Option<&DegreePlan>) {
+    strip_device_fields(plan);
+    if let Some(mine) = local.filter(|mine| mine.id == plan.id) {
+        plan.student_name.clone_from(&mine.student_name);
+        plan.student_id.clone_from(&mine.student_id);
+        plan.imported_from.clone_from(&mine.imported_from);
+    }
+}
+
 pub fn strip_watch_checks(item: &mut WatchItem) {
     item.last_checked_at = None;
     item.last_notified_at = None;
@@ -1185,11 +1194,11 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
         RemoteValue::SchedulePlan(plan) => Entity::SchedulePlan(plan.clone()),
         RemoteValue::DegreePlan(plan) => {
             let mut plan = plan.clone();
-            if let Some(Entity::DegreePlan(local)) = current {
-                plan.student_name = local.student_name.clone();
-                plan.student_id = local.student_id.clone();
-                plan.imported_from = local.imported_from.clone();
-            }
+            let local = match current {
+                Some(Entity::DegreePlan(local)) => Some(local),
+                _ => None,
+            };
+            restore_device_fields(&mut plan, local);
             Entity::DegreePlan(plan)
         }
         RemoteValue::WatchItem(item) => {

@@ -527,17 +527,14 @@ pub fn import_json(text: &str) -> UserData {
     data
 }
 
-/// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores local PDF metadata and the local export preference.
+/// Older folder copies may still contain another device's PDF metadata.
+/// Only local values from the same plan ID may survive a pull.
 pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
     let mut data = import_json(text);
     data.preferences.include_student_in_export = local.preferences.include_student_in_export;
     for plan in &mut data.degree_plans {
-        if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
-            plan.student_name = mine.student_name.clone().or(plan.student_name.take());
-            plan.student_id = mine.student_id.clone().or(plan.student_id.take());
-            plan.imported_from = mine.imported_from.clone();
-        }
+        let mine = local.degree_plans.iter().find(|p| p.id == plan.id);
+        crate::sync::restore_device_fields(plan, mine);
     }
     data
 }
@@ -662,7 +659,12 @@ mod tests {
         }
 
         // Also cover a legacy plan that has not yet gone through the store.
-        for data in [checked, stamped, restored, UserData::from_json_lossy(fixture)] {
+        for data in [
+            checked,
+            stamped,
+            restored,
+            UserData::from_json_lossy(fixture),
+        ] {
             let plan = &data.degree_plans[0];
             let entity = sync::Entity::DegreePlan(plan.clone());
             let payload = sync::payload_for(&entity, &BTreeMap::new()).unwrap();
@@ -703,8 +705,6 @@ mod tests {
         assert!(!import_json(&legacy).preferences.include_student_in_export);
         let pulled = import_folder_json(&legacy, &local);
         assert!(!pulled.preferences.include_student_in_export);
-        assert_eq!(pulled.degree_plans[0].imported_from, plan.imported_from);
-        assert_eq!(pulled.degree_plans[0].student_id, plan.student_id);
 
         local.preferences.include_student_in_export = true;
         let pulled = import_folder_json(&export_json(&UserData::default(), false), &local);
@@ -740,27 +740,37 @@ mod tests {
     }
 
     #[test]
-    fn folder_import_keeps_folder_student_info_when_local_has_none() {
-        let mut plan = student_plan("Plan", Some(("Folder", "F-1")));
-        let folder = export_json(
-            &UserData {
-                degree_plans: vec![plan.clone()],
-                ..UserData::default()
-            },
-            true,
-        );
-        plan.student_name = None;
-        plan.student_id = None;
+    fn legacy_folder_metadata_never_fills_missing_local_fields() {
+        let mut mine = student_plan("Plan", Some(("LOCAL_NAME", "LOCAL_ID")));
+        mine.imported_from = Some("LOCAL_FILE.pdf".into());
+        let cleared = degree("Cleared");
         let local = UserData {
-            degree_plans: vec![plan],
+            degree_plans: vec![mine.clone(), cleared.clone()],
             ..UserData::default()
         };
-        let imported = import_folder_json(&folder, &local);
-        assert_eq!(
-            imported.degree_plans[0].student_name.as_deref(),
-            Some("Folder")
-        );
-        assert_eq!(imported.degree_plans[0].student_id.as_deref(), Some("F-1"));
+        let mut remote = UserData {
+            degree_plans: vec![degree("Plan"), cleared, mine.clone()],
+            ..UserData::default()
+        };
+        for plan in &mut remote.degree_plans {
+            plan.student_name = Some("REMOTE_NAME".into());
+            plan.student_id = Some("REMOTE_ID".into());
+            plan.imported_from = Some("REMOTE_FILE.pdf".into());
+        }
+        remote.degree_plans[2].name = "Renamed".into();
+        let legacy = serde_json::to_string(&remote).unwrap();
+        let imported = import_folder_json(&legacy, &local);
+        assert_eq!(imported.degree_plans.len(), 3);
+        for plan in &imported.degree_plans[..2] {
+            assert_eq!(plan.student_name, None);
+            assert_eq!(plan.student_id, None);
+            assert_eq!(plan.imported_from, None);
+        }
+        let matched = &imported.degree_plans[2];
+        assert_eq!(matched.name, "Renamed");
+        assert_eq!(matched.student_name, mine.student_name);
+        assert_eq!(matched.student_id, mine.student_id);
+        assert_eq!(matched.imported_from, mine.imported_from);
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {

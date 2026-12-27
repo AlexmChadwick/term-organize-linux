@@ -172,9 +172,8 @@ const STUDENT_LABEL: &str = r"student(?:\s*id)?\s*:";
 // Older imports stored the entire line after the public label. Never infer
 // consent or repopulate cleared student fields from a leftover suffix.
 fn public_value(value: &str) -> &str {
-    static PRIVATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(&format!("(?i){STUDENT_LABEL}")).unwrap()
-    });
+    static PRIVATE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(&format!("(?i){STUDENT_LABEL}")).unwrap());
     match PRIVATE.find(value) {
         Some(label) => value[..label.start()].trim_end(),
         None => value,
