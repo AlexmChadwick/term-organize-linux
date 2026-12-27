@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use termorganize_core::banner::{self, SubjectLookup};
+use termorganize_core::index::CatalogIndex;
 use termorganize_core::planlogic::{self, PrereqStatus};
 use termorganize_core::*;
 
@@ -157,4 +158,117 @@ fn banner_corequisites_require_all_courses_from_both_table_shapes() {
     );
     assert!(!req.is_satisfied(&HashSet::from([key("CS 1101")]), true));
     assert!(req.is_satisfied(&HashSet::from([key("CS 1101"), key("CS 1102")]), false));
+}
+
+fn catalog(courses: Value) -> TermCatalog {
+    serde_json::from_value(json!({
+        "version": 1,
+        "term": {"code": "202710", "bannerDescription": "Fall 2026"},
+        "subjects": [{"name": "Computer Science", "code": "CS"}],
+        "courses": courses, "sections": [], "campuses": [], "attributes": []
+    }))
+    .unwrap()
+}
+
+#[test]
+fn subject_lookup_matches_encoded_and_decomposed_names_before_campus_fallback() {
+    let subjects = SubjectLookup::new(&[
+        Subject {
+            code: "SPAN".into(),
+            name: "Estudios de España".into(),
+        },
+        Subject {
+            code: "CAMP".into(),
+            name: "Estudios de España - ABC".into(),
+        },
+    ]);
+    let html = table(&[
+        &["Estudios de Espa&amp;ntilde;a - MMC", "101M", "Lab"],
+        &["ESTUDIOS DE ESPAN\u{303}A - ABC", "102M", "Section"],
+        &["Unknown Subject - MMC", "103M", "Lab"],
+    ]);
+    assert_eq!(
+        banner::corequisites(&html, &subjects).unwrap().summary(),
+        "SPAN 101M and CAMP 102M and Unknown Subject - MMC 103M"
+    );
+    assert_eq!(
+        subjects.code("Estudios de España - abc"),
+        "Estudios de España - abc"
+    );
+    assert_eq!(subjects.code("Estudios de Espana"), "Estudios de Espana");
+}
+
+#[test]
+fn index_repairs_legacy_subjects_before_building_reverse_links_and_course_copies() {
+    let input = catalog(json!([
+        {"subject":"CS", "number":"201M", "title":"Intro",
+         "postreqs":[{"subject":"OLD", "number":"1000"}]},
+        {"subject":"CS", "number":"2011", "title":"Lab"},
+        {"subject":"CS", "number":"3000", "title":"Advanced",
+         "prereqs":{"or":[{"and":[{"s":"Computer Science - MMC","n":"201M"},
+                                   {"test":"Admission"}]},
+                          {"s":"Unlisted Subject","n":"2000"}]},
+         "coreqs":{"s":"Computer Science","n":"2011"}}
+    ]));
+    let index = CatalogIndex::build(input);
+    let target = index.course(&key("CS 3000")).unwrap();
+    assert_eq!(
+        target.prereqs.as_ref().unwrap().summary(),
+        "(CS 201M and Admission) or Unlisted Subject 2000"
+    );
+    assert_eq!(target.coreqs, Some(course("CS 2011")));
+    assert_eq!(&index.courses[2], target);
+    assert_eq!(&index.catalog.courses[2], target);
+    assert_eq!(
+        index.course(&key("CS 201M")).unwrap().postreqs,
+        [key("CS 3000")]
+    );
+    assert!(index.course(&key("CS 2011")).unwrap().postreqs.is_empty());
+    assert_eq!(
+        planlogic::status(
+            target.prereqs.as_ref(),
+            &HashSet::from([key("CS 201M")]),
+            &CourseEquivalences::none()
+        ),
+        PrereqStatus::Met
+    );
+
+    // A live refresh replaces the old prerequisite. Its former dependent must disappear.
+    let mut update = index.catalog.clone();
+    update.courses[2].prereqs = Some(course("CS 2011"));
+    update.sections.push(
+        serde_json::from_value(json!({
+            "subject":"CS","number":"3000","crn":"1"
+        }))
+        .unwrap(),
+    );
+    let refreshed = index.with_course_refresh(&target.key(), update).unwrap();
+    assert!(refreshed
+        .course(&key("CS 201M"))
+        .unwrap()
+        .postreqs
+        .is_empty());
+    assert_eq!(
+        refreshed.course(&key("CS 2011")).unwrap().postreqs,
+        [target.key()]
+    );
+}
+
+#[test]
+fn reverse_links_are_sorted_distinct_direct_prerequisites_for_every_copy() {
+    let mut input = catalog(json!([
+        {"subject":"CS","number":"1000","title":"First"},
+        {"subject":"CS","number":"1000","title":"Second"},
+        {"subject":"CS","number":"1001","title":"One",
+         "prereqs":{"or":[{"s":"CS","n":"1000"},{"s":"CS","n":"1000"}]}},
+        {"subject":"CS","number":"201M","title":"Two","prereqs":{"s":"CS","n":"1000"}},
+        {"subject":"CS","number":"4000","title":"Three","prereqs":{"s":"CS","n":"1001"},
+         "coreqs":{"s":"CS","n":"1000"}}
+    ]));
+    input.recompute_postreqs();
+    input.recompute_postreqs();
+    for row in &input.courses[..2] {
+        assert_eq!(row.postreqs, [key("CS 201M"), key("CS 1001")]);
+    }
+    assert_eq!(input.courses[2].postreqs, [key("CS 4000")]);
 }

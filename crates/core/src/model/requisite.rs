@@ -12,6 +12,14 @@ pub enum Requisite {
 }
 
 impl Requisite {
+    pub(crate) fn any_course(&self, matches: &impl Fn(&CourseKey) -> bool) -> bool {
+        match self {
+            Self::Course(key) => matches(key),
+            Self::Test { .. } => false,
+            Self::And(items) | Self::Or(items) => items.iter().any(|item| item.any_course(matches)),
+        }
+    }
+
     pub fn referenced_courses(&self) -> Vec<CourseKey> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();

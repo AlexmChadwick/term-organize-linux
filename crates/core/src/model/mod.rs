@@ -51,12 +51,24 @@ impl TermCatalog {
         }
         for course in &mut self.courses {
             course.postreqs = map
-                .remove(&course.key())
-                .unwrap_or_default()
+                .get(&course.key())
                 .into_iter()
+                .flatten()
+                .cloned()
                 .collect();
         }
     }
+}
+
+/// Swift compares lowercased strings using canonical Unicode equivalence.
+pub(crate) fn lowercase_nfc(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.is_ascii() {
+        return lower;
+    }
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&lower)
+        .into_owned()
 }
 
 /// Finder-like ordering: case-insensitive, digit runs compared as numbers.

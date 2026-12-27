@@ -1,5 +1,6 @@
 //! Lookup tables built from a term catalog.
 
+use crate::banner::SubjectLookup;
 use crate::model::*;
 use crate::search::{make_stats, SearchDocument};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,8 +142,33 @@ pub struct CatalogIndex {
     pub class_types: Vec<String>,
 }
 
+/// Older snapshots used full subject names such as "Computer Science - MMC".
+/// Repair those leaves before copying courses into the index and its lookup tables.
+fn normalize_requisites(catalog: &mut TermCatalog) {
+    let mut lookup = None;
+    for course in &mut catalog.courses {
+        for tree in course.prereqs.iter_mut().chain(&mut course.coreqs) {
+            if !tree.any_course(&|key| key.subject.contains(' ')) {
+                continue;
+            }
+            let subjects = lookup.get_or_insert_with(|| SubjectLookup::new(&catalog.subjects));
+            *tree = tree.map_courses(&|key| {
+                let mut key = key.clone();
+                if key.subject.contains(' ') {
+                    key.subject = subjects.code(&key.subject);
+                }
+                key
+            });
+        }
+    }
+    if lookup.is_some() {
+        catalog.recompute_postreqs();
+    }
+}
+
 impl CatalogIndex {
-    pub fn build(catalog: TermCatalog) -> Self {
+    pub fn build(mut catalog: TermCatalog) -> Self {
+        normalize_requisites(&mut catalog);
         let mut courses_by_key = HashMap::new();
         for course in &catalog.courses {
             courses_by_key.insert(course.key(), course.clone());
