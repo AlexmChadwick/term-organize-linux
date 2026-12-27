@@ -4921,7 +4921,11 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
 fn save_error(state: &State, message: &str) {
     let notice = adw::Toast::new(message);
     notice.set_priority(adw::ToastPriority::High);
-    if let Some(window) = state.preferences_window.upgrade().filter(|w| w.is_visible()) {
+    if let Some(window) = state
+        .preferences_window
+        .upgrade()
+        .filter(|w| w.is_visible())
+    {
         window.announce(message, gtk::AccessibleAnnouncementPriority::High);
         window.add_toast(notice);
     } else if let Some(overlay) = state.save_notices.upgrade() {

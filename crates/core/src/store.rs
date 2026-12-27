@@ -222,6 +222,9 @@ fn parse_user_value(path: &Path, value: serde_json::Value) -> Result<UserData, S
     if !object.contains_key("plans") && !object.contains_key("degreePlans") {
         return Err(format!("{} is not a user file", path.display()));
     }
+    if object.get("preferences").is_some_and(|v| !v.is_object()) {
+        return Err("Invalid preferences object".into());
+    }
     // The model supplies absent UUIDs and tolerates non-list equivalences.
     // Neither fallback is safe for a file that may replace existing data.
     let mut ids = HashSet::new();
@@ -445,6 +448,10 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Published> {
 fn commit_user(dir: &Path, data: &UserData) -> Result<(Vec<u8>, Published), String> {
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(data).map_err(|error| error.to_string())?;
+    // Two valid inputs can still produce an invalid merge, for example if a
+    // schedule and a degree plan on different devices share an ID. Check the
+    // result before rotating the backup or publishing an unreadable primary.
+    parse_snapshot(&text, true)?;
     let bytes = text.into_bytes();
     let path = dir.join("user.json");
     match fs::read(&path) {
@@ -804,7 +811,8 @@ impl FolderSync {
         let text = serde_json::to_string_pretty(&shared).map_err(|e| e.to_string())?;
         parse_snapshot(&text, false)?;
         let bytes = text.as_bytes();
-        let published = atomic_write(&folder.path, "user.json", bytes).map_err(|e| e.to_string())?;
+        let published =
+            atomic_write(&folder.path, "user.json", bytes).map_err(|e| e.to_string())?;
         folder.revision.hash = Some(sha256_hex(bytes));
         self.observed = Some(folder.revision);
         published.confirm()
@@ -1055,6 +1063,64 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_plan_kinds_cannot_publish_an_unreadable_merge() {
+        let dir = temp_dir("id-collision");
+        let folder = dir.join("shared");
+        let mut local = UserData::default();
+        save_user(&dir, &local).unwrap();
+        let id = local.create_plan("Local", "202710").id;
+        save_user(&dir, &local).unwrap();
+        let stamp = read_stamp(&dir);
+        let backup = fs::read(dir.join("user.json.bak")).unwrap();
+        let mut remote = UserData::default();
+        remote.add_degree_plan(DegreePlan {
+            id,
+            ..degree("Remote")
+        });
+        save_user(&folder, &remote).unwrap();
+        let original = fs::read(folder.join("user.json")).unwrap();
+        let path = Some(folder.display().to_string());
+        let (mut sync, combined) = FolderSync::configure(&dir, &local, true, path).unwrap();
+        assert!(save_merging(&dir, &combined, &stamp).is_err());
+        assert!(sync.push(&dir, &combined).is_err());
+        assert_eq!(read_stamp(&dir).hash, stamp.hash);
+        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), backup);
+        assert_eq!(fs::read(folder.join("user.json")).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_clients_can_publish_only_one_edit_of_a_revision() {
+        let dir = temp_dir("folder-race");
+        let folder = dir.join("shared");
+        let mut remote = UserData::default();
+        remote.add_degree_plan(degree("Initial"));
+        save_user(&folder, &remote).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let clients = ["First", "Second"].map(|name| {
+            let local = dir.join(name);
+            let path = Some(folder.display().to_string());
+            let (sync, mut data) =
+                FolderSync::configure(&local, &UserData::default(), true, path).unwrap();
+            data.degree_plans[0].name = name.into();
+            (local, sync, data)
+        });
+        let winners = std::thread::scope(|scope| {
+            let start = &start;
+            let writers = clients.map(|(local, mut sync, data)| {
+                scope.spawn(move || {
+                    start.wait();
+                    sync.push(&local, &data).ok().map(|_| names(&data))
+                })
+            });
+            writers.map(|writer| writer.join().unwrap())
+        });
+        let winners: Vec<_> = winners.into_iter().flatten().collect();
+        assert_eq!(winners, [names(&load_user_checked(&folder).unwrap())]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stale_folder_clients_cannot_overwrite_a_new_revision_or_deletion() {
         let dir = temp_dir("stale");
         let other = dir.join("other");
@@ -1178,9 +1244,22 @@ mod tests {
     fn every_replaced_collection_is_required_before_import() {
         let mut local = UserData::default();
         local.add_degree_plan(degree("Keep"));
+        local.create_plan("Keep schedule", "202710");
+        let key = crate::model::CourseKey::parse("CS 3000").unwrap();
+        local.saved.push(crate::model::SavedCourse {
+            term_code: "202710".into(),
+            key: key.clone(),
+            saved_at: 1.0,
+        });
+        local.watchlist.push(
+            serde_json::from_value(serde_json::json!({
+                "termCode": "202710", "crn": "12345", "courseKey": key
+            }))
+            .unwrap(),
+        );
         local.recents.push(crate::model::RecentCourse {
             term_code: "202710".into(),
-            key: crate::model::CourseKey::parse("CS 3000").unwrap(),
+            key,
             viewed_at: 1.0,
         });
         local.dismissed_equivalences.push("keep".into());
@@ -1227,6 +1306,9 @@ mod tests {
         let mut future = serde_json::to_value(&data).unwrap();
         future["version"] = 99.into();
         let mut bad_snapshots = vec![invalid.to_string(), future.to_string()];
+        let mut invalid_prefs = serde_json::to_value(&data).unwrap();
+        invalid_prefs["preferences"] = serde_json::json!([]);
+        bad_snapshots.push(invalid_prefs.to_string());
         for key in ["degreePlans", "plans"] {
             let valid = serde_json::to_value(&data).unwrap();
             for id in [
