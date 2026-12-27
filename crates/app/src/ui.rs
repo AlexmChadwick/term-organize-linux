@@ -2866,6 +2866,26 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
                     term.short_name()
                 ));
             }
+            let coreqs = |key: &CourseKey| {
+                state
+                    .course_notes
+                    .get(key)
+                    .map(|info| info.corequisites.clone())
+            };
+            if let PrereqStatus::Missing(text) = planlogic::corequisite_status(
+                key,
+                index,
+                plan,
+                Some(&state.index),
+                Some(&coreqs),
+                &equivalences,
+            ) {
+                checks.push(format!(
+                    "{} in {} needs {text} as a corequisite",
+                    key,
+                    term.short_name()
+                ));
+            }
         }
     }
     let mut audit_lines = Vec::new();

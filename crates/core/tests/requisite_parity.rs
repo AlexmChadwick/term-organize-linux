@@ -409,3 +409,122 @@ fn swift_cross_lists_chain_with_banner_exclusions_and_plan_declarations() {
     assert!(covering_equivalents(tree, &taken, &groups).is_empty());
     assert_eq!(groups.expand(&taken), groups.expand(&groups.expand(&taken)));
 }
+
+#[test]
+fn only_corequisites_accept_same_term_courses_including_equivalents() {
+    let index = CatalogIndex::build(catalog(json!([
+        {"subject":"CS","number":"3000","title":"Project",
+         "prereqs":{"s":"CS","n":"2000","concurrent":true,"minGrade":"A"},
+         "coreqs":{"and":[{"s":"CS","n":"2000"},{"test":"Admission"}]}}
+    ])));
+    let mut plan = DegreePlan {
+        terms: vec![
+            DegreePlanTerm::new(PlanSeason::Fall, 2026),
+            DegreePlanTerm::new(PlanSeason::Spring, 2027),
+            DegreePlanTerm::new(PlanSeason::Fall, 2027),
+        ],
+        ..DegreePlan::default()
+    };
+    let target = key("CS 3000");
+    plan.terms[1]
+        .courses
+        .push(DegreePlanCourse::catalog(target.clone(), "", 4.0));
+    plan.terms[0]
+        .courses
+        .push(DegreePlanCourse::other("CS 2000", "", 4.0));
+    declare_equivalence(&mut plan, key("CS 2500"), key("CS 2000"), "");
+    let eq = CourseEquivalences::none();
+    let check = |plan: &DegreePlan| {
+        let unexpected =
+            |_: &CourseKey| -> Option<Option<Requisite>> { panic!("loaded details must win") };
+        (
+            planlogic::prerequisite_status(&target, 1, plan, Some(&index), Some(&unexpected), &eq),
+            planlogic::corequisite_status(&target, 1, plan, Some(&index), Some(&unexpected), &eq),
+        )
+    };
+    let missing = PrereqStatus::Missing("CS 2000".into());
+    let met = PrereqStatus::Met;
+    plan.terms[2]
+        .courses
+        .push(DegreePlanCourse::catalog(key("CS 2500"), "", 4.0));
+    assert_eq!(check(&plan), (missing.clone(), missing.clone()));
+    let row = plan.terms[2].courses.pop().unwrap();
+    plan.terms[1].courses.push(row);
+    assert_eq!(check(&plan), (missing, met.clone()));
+    let row = plan.terms[1].courses.pop().unwrap();
+    plan.terms[0].courses.push(row);
+    assert_eq!(check(&plan), (met.clone(), met.clone()));
+    let row = plan.terms[0].courses.pop().unwrap();
+    plan.completed.push(row);
+    assert_eq!(check(&plan), (met.clone(), met));
+    assert_eq!(
+        termorganize_core::degree_audit::unchecked_reason("Minimum grade of B-"),
+        Some("Not checked: plans don’t include grades")
+    );
+}
+
+#[test]
+fn corequisite_lookup_distinguishes_a_stub_from_a_known_empty_table() {
+    let index = CatalogIndex::build(catalog(json!([
+        {"subject":"CS","number":"1000","title":"Stub","detailsLoaded":false},
+        {"subject":"CS","number":"2000","title":"Loaded","prereqs":{"s":"CS","n":"1000"}}
+    ])));
+    let plan = DegreePlan::default();
+    let check = |code, result: Option<Option<Requisite>>| {
+        planlogic::corequisite_status(
+            &key(code),
+            0,
+            &plan,
+            Some(&index),
+            Some(&|_| result.clone()),
+            &CourseEquivalences::none(),
+        )
+    };
+    assert_eq!(check("CS 1000", None), PrereqStatus::Unknown);
+    assert_eq!(check("CS 1000", Some(None)), PrereqStatus::Met);
+    assert_eq!(check("CS 9999", None), PrereqStatus::Unknown);
+    assert_eq!(
+        check("CS 1000", Some(Some(course("CS 1001")))),
+        PrereqStatus::Missing("CS 1001".into())
+    );
+    assert_eq!(
+        check("CS 2000", Some(Some(course("CS 1001")))),
+        PrereqStatus::Met
+    );
+}
+
+#[test]
+fn nested_choices_match_the_truth_table_and_cheapest_unmet_path() {
+    let req = decode(json!({"or":[
+        {"and":[{"s":"CS","n":"1000"},{"s":"CS","n":"1100"}]},
+        {"and":[{"s":"CS","n":"1200"},{"or":[{"s":"CS","n":"1300"},{"test":"Placement"}]}]}
+    ]}));
+    let keys = req.referenced_courses();
+    let eq = CourseEquivalences::none();
+    for mask in 0u8..16 {
+        let taken = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, k)| k.clone())
+            .collect();
+        for assume_tests in [false, true] {
+            let expected = mask & 3 == 3 || (mask & 4 != 0 && (assume_tests || mask & 8 != 0));
+            assert_eq!(req.is_satisfied(&taken, assume_tests), expected);
+        }
+        let met = mask & 3 == 3 || mask & 4 != 0;
+        assert_eq!(planlogic::missing_count(&req, &taken, &eq), i32::from(!met));
+        let expected = if met {
+            None
+        } else {
+            // The first path wins ties.
+            let needed = match mask & 3 {
+                1 => "CS 1100",
+                2 => "CS 1000",
+                _ => "CS 1200",
+            };
+            Some(format!("{needed} or another option"))
+        };
+        assert_eq!(planlogic::unmet_summary(&req, &taken, &eq), expected);
+    }
+}

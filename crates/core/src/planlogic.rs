@@ -24,6 +24,8 @@ pub fn courses_before(plan: &DegreePlan, term_index: usize) -> HashSet<CourseKey
     keys.into_iter().collect()
 }
 
+/// Prerequisites must be completed before this semester. Plans do not
+/// record grades, so Banner's grade column never creates a score check.
 pub fn prerequisite_status(
     key: &CourseKey,
     term_index: usize,
@@ -32,21 +34,80 @@ pub fn prerequisite_status(
     lookup: Option<&dyn Fn(&CourseKey) -> Option<Option<Requisite>>>,
     equivalences: &CourseEquivalences,
 ) -> PrereqStatus {
-    let taken = courses_before(plan, term_index);
+    planned_status(
+        key,
+        term_index,
+        plan,
+        catalog,
+        lookup,
+        equivalences,
+        RequisiteKind::Prerequisite,
+    )
+}
+
+/// Corequisites may be completed earlier or taken in this same semester.
+/// The optional lookup supplies corequisites for unlisted courses and stubs.
+pub fn corequisite_status(
+    key: &CourseKey,
+    term_index: usize,
+    plan: &DegreePlan,
+    catalog: Option<&CatalogIndex>,
+    lookup: Option<&dyn Fn(&CourseKey) -> Option<Option<Requisite>>>,
+    equivalences: &CourseEquivalences,
+) -> PrereqStatus {
+    planned_status(
+        key,
+        term_index,
+        plan,
+        catalog,
+        lookup,
+        equivalences,
+        RequisiteKind::Corequisite,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RequisiteKind {
+    Prerequisite,
+    Corequisite,
+}
+
+fn planned_status(
+    key: &CourseKey,
+    term_index: usize,
+    plan: &DegreePlan,
+    catalog: Option<&CatalogIndex>,
+    lookup: Option<&dyn Fn(&CourseKey) -> Option<Option<Requisite>>>,
+    equivalences: &CourseEquivalences,
+    kind: RequisiteKind,
+) -> PrereqStatus {
+    let through = match kind {
+        RequisiteKind::Prerequisite => term_index,
+        RequisiteKind::Corequisite => term_index.saturating_add(1),
+    };
+    let fallback;
+    let tree = if let Some(listed) = catalog
+        .and_then(|c| c.course(key))
+        .filter(|c| c.details_loaded)
+    {
+        match kind {
+            RequisiteKind::Prerequisite => &listed.prereqs,
+            RequisiteKind::Corequisite => &listed.coreqs,
+        }
+    } else if let Some(known) = lookup.and_then(|lookup| lookup(key)) {
+        fallback = known;
+        &fallback
+    } else {
+        return PrereqStatus::Unknown;
+    };
+    let Some(tree) = tree else {
+        return PrereqStatus::Met;
+    };
+    let taken = courses_before(plan, through);
     let counting = equivalences.merging(&CourseEquivalences::from_declarations(
         &plan.course_equivalences,
     ));
-    if let Some(listed) = catalog.and_then(|c| c.course(key)) {
-        if listed.details_loaded {
-            return status(listed.prereqs.as_ref(), &taken, &counting);
-        }
-    }
-    if let Some(lookup) = lookup {
-        if let Some(known) = lookup(key) {
-            return status(known.as_ref(), &taken, &counting);
-        }
-    }
-    PrereqStatus::Unknown
+    status(Some(tree), &taken, &counting)
 }
 
 pub fn status(
