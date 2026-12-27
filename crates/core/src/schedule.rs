@@ -623,6 +623,13 @@ impl BuildingTable {
 }
 
 fn intervals_for(section: &CourseSection, buildings: &mut BuildingTable) -> Vec<Interval> {
+    section_intervals(section, |meeting| buildings.id_for(meeting))
+}
+
+fn section_intervals(
+    section: &CourseSection,
+    mut building: impl FnMut(&Meeting) -> u16,
+) -> Vec<Interval> {
     let mut result = vec![];
     let mut seen = HashSet::new();
     for meeting in section.weekly_meetings() {
@@ -630,11 +637,7 @@ fn intervals_for(section: &CourseSection, buildings: &mut BuildingTable) -> Vec<
             continue;
         };
         let in_person = !(section.is_online() || meeting.is_online());
-        let place = if in_person {
-            buildings.id_for(meeting)
-        } else {
-            0
-        };
+        let place = if in_person { building(meeting) } else { 0 };
         for day in meeting.days.indices() {
             let interval = Interval {
                 day: day as u8,
@@ -702,7 +705,8 @@ pub fn measure_sections(sections: &[CourseSection]) -> Measure {
 
 pub(crate) fn measure(intervals: &[Interval], options: &MeasureOptions) -> Measure {
     let mut items = intervals.to_vec();
-    items.sort_by_key(|i| (i.day, i.start, i.end));
+    // Keep catalog order for equal starts. The last meeting supplies the building for the next walk.
+    items.sort_by_key(|i| (i.day, i.start));
     let mut result = Measure::default();
     let mut k = 0;
     while k < items.len() {
@@ -1056,7 +1060,8 @@ fn preference_rejections(section: &CourseSection, p: &SchedulePreferences) -> u3
     }
     if let Some(cap) = p.max_minutes_per_day {
         let mut per_day = [0i32; 7];
-        for interval in intervals_for(section, &mut BuildingTable::default()) {
+        // The section filter counts a time slot once even when it lists multiple rooms.
+        for interval in section_intervals(section, |_| 0) {
             per_day[interval.day as usize] += interval.end - interval.start;
         }
         if per_day.iter().any(|m| *m > cap) {
@@ -1186,18 +1191,18 @@ fn section_score(section: &CourseSection, intervals: &[Interval], p: &SchedulePr
         let names: HashSet<String> = section
             .instructors
             .as_ref()
-            .map(|list| list.iter().map(|i| i.name.to_ascii_lowercase()).collect())
+            .map(|list| list.iter().map(|i| i.name.to_lowercase()).collect())
             .unwrap_or_default();
         if !names.is_empty() {
             if p.preferred_instructors
                 .iter()
-                .any(|n| names.contains(&n.to_ascii_lowercase()))
+                .any(|n| names.contains(&n.to_lowercase()))
             {
                 score += PREFERRED_INSTRUCTOR;
             }
             if p.avoided_instructors
                 .iter()
-                .any(|n| names.contains(&n.to_ascii_lowercase()))
+                .any(|n| names.contains(&n.to_lowercase()))
             {
                 score += AVOIDED_INSTRUCTOR;
             }
@@ -1415,11 +1420,11 @@ pub fn preference_reasons(
     }
     if !p.preferred_instructors.is_empty() || !p.avoided_instructors.is_empty() {
         let names = |wanted: &[String]| {
-            let set: HashSet<String> = wanted.iter().map(|s| s.to_ascii_lowercase()).collect();
+            let set: HashSet<String> = wanted.iter().map(|s| s.to_lowercase()).collect();
             let mut result = vec![];
             for section in sections {
                 for instructor in section.instructors.as_ref().into_iter().flatten() {
-                    if set.contains(&instructor.name.to_ascii_lowercase())
+                    if set.contains(&instructor.name.to_lowercase())
                         && !result.contains(&instructor.display_name())
                     {
                         result.push(instructor.display_name());
@@ -5356,6 +5361,38 @@ pub fn reorder_load_offline(
     .iter()
     .map(|suggestion| ReorderOption::from_suggestion(suggestion, origin.id))
     .collect()
+}
+
+#[cfg(test)]
+mod scoring_tests {
+    use super::*;
+
+    #[test]
+    fn equal_starts_preserve_the_previous_building_for_travel_scoring() {
+        let interval = |start, end, building| Interval {
+            day: 1,
+            in_person: true,
+            start,
+            end,
+            building,
+        };
+        // Two parts of the term share a start time but end in different buildings.
+        let long = interval(540, 600, 1);
+        let short = interval(540, 590, 2);
+        let next = interval(605, 660, 2);
+        let preferences = SchedulePreferences {
+            breaks: BreakPreference::AtLeast,
+            minimum_break_minutes: 15,
+            minimum_break_strength: PreferenceStrength::Preferred,
+            ..Default::default()
+        };
+        let weights = Weights::from_preferences(&preferences);
+        let score = |items: &[Interval]| {
+            weights.score(&measure(items, &measure_options(&preferences)), 0, 10)
+        };
+        assert_eq!(score(&[long, short, next]), 92.0);
+        assert_eq!(score(&[short, long, next]), 82.0);
+    }
 }
 
 #[cfg(test)]

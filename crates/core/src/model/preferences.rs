@@ -525,7 +525,7 @@ impl SchedulePreferences {
                 }
                 let key = format!(
                     "{}|{}|{}|{}",
-                    block.label.to_ascii_lowercase(),
+                    block.label.to_lowercase(),
                     block.days.0,
                     block.start,
                     block.end
@@ -551,7 +551,7 @@ impl SchedulePreferences {
             names
                 .iter()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && seen.insert(s.to_ascii_lowercase()))
+                .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
                 .take(30)
                 .collect()
         }
@@ -559,11 +559,11 @@ impl SchedulePreferences {
         let preferred: std::collections::HashSet<String> = p
             .preferred_instructors
             .iter()
-            .map(|s| s.to_ascii_lowercase())
+            .map(|s| s.to_lowercase())
             .collect();
         p.avoided_instructors = cleaned(&p.avoided_instructors)
             .into_iter()
-            .filter(|s| !preferred.contains(&s.to_ascii_lowercase()))
+            .filter(|s| !preferred.contains(&s.to_lowercase()))
             .collect();
         if let Some(credits) = &mut p.credit_target {
             credits.lower = credits.lower.clamp(1, 30);
