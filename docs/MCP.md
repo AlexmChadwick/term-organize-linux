@@ -113,7 +113,7 @@ Newest term first.
 
 `term` (name or Banner code), optional `query`, `subject`, `number`, `attribute`, `limit` (default 25, at most 100), `no_prerequisites`, `no_corequisites`, and `level`.
 
-`no_prerequisites` and `no_corequisites` default to false. When one is true, a course is kept only when its details were loaded and that requisite was omitted. A course whose details were not loaded is unknown, so it stays out. An empty requisite group counts as none once the details are loaded.
+`no_prerequisites` and `no_corequisites` default to false. When one is true, a course is kept only when its details were loaded and that requisite was omitted. A course whose details were not loaded is unknown, so it stays out. A null field counts as omitted. An explicit group such as `{"and":[]}` is present, even when the course page has nothing to draw.
 
 `level` is `all` (the default), `undergrad`, or `grad`. Undergrad is a course number below 5000. Grad is 5000 and up. It combines with the other filters, including the requisite filters.
 
@@ -194,7 +194,9 @@ Each section includes the get_course fields plus `subject` and `number`.
 
 Either `{ "plan_id": "uuid" }` or `{ "plan": { "terms": [{ "term": "202710", "courses": [{ "subject": "CS", "number": "2510" }] }] } }`.
 
-The core library's existing reorder only moves blocking courses out of one semester, and it can add a semester. This tool is a separate whole-plan pass in `crates/core/src/reorganize.rs`. A course moves only into a term the plan already has. The target term's bundled catalog must offer the course (at least one section), and the pass never adds a semester. Prerequisite order is kept only between courses that are on the plan. A prerequisite that is not on the plan does not block a move: it may already be completed, transferred, or AP credit, and moving the course does not make that situation worse. A move is refused when it would place a course ahead of a prerequisite that is also on the plan, or leave another planned course ahead of this one. Corequisites are not part of the check. A refused course stays put and is listed in `unresolved`. Offering checks use the two bundled snapshots.
+This tool runs the whole-plan pass in `crates/core/src/reorganize.rs`. A course can move only to another term already on the plan that offers it. The pass uses the two bundled snapshots. The separate one-semester reorder can add a semester.
+
+A prerequisite on the plan must occur strictly before its dependent. When a course has several pinned sections, the earliest occurrence can satisfy a later course, regardless of the order of the input terms. Each moved row must meet its own prerequisites at the proposed destination. Courses outside the plan may already be completed, transferred, or covered by AP credit, so they do not constrain moves. The MCP pass ignores corequisites. A refused course stays put and appears in `unresolved`.
 
 ```json
 {
