@@ -567,6 +567,25 @@ mod tests {
     }
 
     #[test]
+    fn mixed_sections_count_open_seats_separately_from_waitlist_space() {
+        let mut sections = [
+            section(4, 10, 1),
+            section(2, 0, 0),
+            section(-1, 0, 0),
+            section(0, 5, 5),
+        ];
+        let stats = crate::search::make_stats(&sections);
+        assert_eq!((stats.open_section_count, stats.seats_remaining), (1, 2));
+        assert_eq!(stats.waitlist_open_count, 1);
+
+        // The last person leaves the queue without a change in raw seats.
+        sections[0] = section(4, 10, 0);
+        let stats = crate::search::make_stats(&sections);
+        assert_eq!((stats.open_section_count, stats.seats_remaining), (2, 6));
+        assert_eq!(stats.waitlist_open_count, 1);
+    }
+
+    #[test]
     fn row_text_names_waitlist_once_and_styles_only_queued_sections() {
         assert_eq!(
             seat_display(&section(0, 10, 7)),

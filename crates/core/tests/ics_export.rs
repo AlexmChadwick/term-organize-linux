@@ -1052,3 +1052,72 @@ fn dtstamp_is_the_current_utc_time_on_every_event() {
         );
     }
 }
+
+#[test]
+fn tba_classes_do_not_offer_an_empty_calendar_or_hide_a_dated_final() {
+    let tba = Meeting {
+        start: None,
+        end: None,
+        ..class_meeting(Some("2026-12-09"))
+    };
+    let no_days = Meeting {
+        days: DaySet(0),
+        ..class_meeting(Some("2026-12-09"))
+    };
+    let mut meetings = vec![tba, no_days, class_meeting(None)];
+    let empty = export_one(meetings.clone());
+    assert!(empty.is_empty());
+    assert!(events(&empty.text).is_empty());
+    assert_eq!(empty.skipped_meetings, 1);
+
+    meetings.push(Meeting {
+        kind: "FINAL".into(),
+        start_date: Some("2026-12-31".into()),
+        end: None,
+        ..class_meeting(None)
+    });
+    let export = export_one(meetings);
+    assert!(!export.is_empty());
+    assert_eq!((export.weekly_meetings, export.final_exams), (0, 1));
+    let exams = events(&export.text);
+    assert_eq!(exams.len(), 1);
+    let exam = exams[0];
+    assert_eq!(line_of(exam, "DTSTART"), "DTSTART;VALUE=DATE:20261231");
+    assert_eq!(line_of(exam, "DTEND"), "DTEND;VALUE=DATE:20270101");
+    assert!(!exam.contains("RRULE:"));
+    assert!(!exam.contains("LOCATION:"));
+}
+
+#[test]
+fn online_section_overrides_physical_locations_for_classes_and_finals() {
+    let mut section = titled_section();
+    section.instruction_method = Some("Online Live".into());
+    for meeting in &mut section.meetings {
+        meeting.building = Some("Hall".into());
+        meeting.room = Some("101".into());
+    }
+    let cal = schedule::ics("plan", "Schedule", &[section]);
+    let entries = events(&cal);
+    assert_eq!(entries.len(), 2);
+    for event in entries {
+        assert_eq!(line_of(event, "LOCATION:"), "LOCATION:Online");
+        assert!(event.contains("DTSTART;TZID=America/New_York:"));
+        assert!(event.contains("DTEND;TZID=America/New_York:"));
+    }
+}
+
+#[test]
+fn virtual_meeting_does_not_supply_a_location_for_a_tba_room() {
+    let export = export_one(vec![
+        Meeting {
+            campus_code: Some("VTL".into()),
+            ..class_meeting(Some("2026-12-09"))
+        },
+        weekly(&[5], Some("2026-09-09"), Some("2026-12-09"), 600, 660),
+    ]);
+    assert!(!export.is_empty());
+    let entries = events(&export.text);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(line_of(entries[0], "LOCATION:"), "LOCATION:Online");
+    assert!(!entries[1].contains("LOCATION:"));
+}

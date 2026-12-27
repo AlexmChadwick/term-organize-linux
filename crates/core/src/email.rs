@@ -609,7 +609,7 @@ mod tests {
     /// Email-shaped slices of `text`. Confusable at-signs and delimiters are
     /// recognized by their NFKC fold, and each slice is still the original
     /// pre-NFKC substring.
-    fn fold_aware_candidates(text: &str) -> Vec<String> {
+    fn fold_aware_candidates(text: &str) -> Vec<&str> {
         if text.is_ascii() && !text.contains('@') {
             return Vec::new();
         }
@@ -649,7 +649,7 @@ mod tests {
             } else {
                 text.len()
             };
-            out.push(text[byte_start..byte_end].to_string());
+            out.push(&text[byte_start..byte_end]);
             i = end;
         }
         out
@@ -705,7 +705,7 @@ mod tests {
                 // s or a fullwidth stop cannot become an allowed domain.
                 let decoded = decode_layers(text);
                 for part in fold_aware_candidates(&decoded) {
-                    let bare = part.strip_prefix("mailto:").unwrap_or(&part);
+                    let bare = part.strip_prefix("mailto:").unwrap_or(part);
                     let bare = bare.strip_suffix('.').unwrap_or(bare);
                     if !oracle_allowed(bare) {
                         out.push(format!("{key}: {part}"));
@@ -790,14 +790,34 @@ mod tests {
             "mail person@northeastern.edu.evil.com today",
             "mail x@neu.edu..",
             "mail x@neu.edu!",
-            // Long s (U+017F) and fullwidth full stop (U+FF0E) fold to an
-            // allowed domain under NFKC. The original domain is not that domain.
-            "jo@northea\u{017f}tern.edu",
-            "jo@neu\u{ff0e}edu",
         ] {
             assert!(!violations(&record("a@neu.edu", bad)).is_empty(), "{bad}");
         }
         assert!(violations(&record("a@neu.edu", "mail x@neu.edu.")).is_empty());
+    }
+
+    #[test]
+    fn raw_check_preserves_lookalike_domains_before_nfkc() {
+        for (original, encoded, folded) in [
+            (
+                "jo@northea\u{017f}tern.edu",
+                "jo%40northea&#383;tern.edu",
+                "jo@northeastern.edu",
+            ),
+            ("jo@neu\u{ff0e}edu", "jo&#64;neu%EF%BC%8Eedu", "jo@neu.edu"),
+        ] {
+            assert!(oracle_allowed(folded));
+            assert!(!violations(&record(original, "")).is_empty());
+            for input in [original, encoded] {
+                assert_eq!(canonical_text(input), folded);
+                let prose = format!("Contact {input}.");
+                assert_eq!(
+                    violations(&record("a@neu.edu", &prose)),
+                    [format!("description: {original}.")],
+                    "{input}"
+                );
+            }
+        }
     }
 
     #[test]
