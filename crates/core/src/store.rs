@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -456,7 +457,8 @@ fn commit_user(dir: &Path, data: &UserData) -> Result<(Vec<u8>, Published), Stri
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let mut published = atomic_write(dir, "user.json", &bytes).map_err(|error| error.to_string())?;
+    let mut published =
+        atomic_write(dir, "user.json", &bytes).map_err(|error| error.to_string())?;
     match fs::read(&path) {
         Ok(written) if written != bytes => {
             return Err("user.json changed while it was being saved".to_string());
@@ -664,47 +666,149 @@ fn sync_dir(data: &UserData) -> Option<&Path> {
         .map(Path::new)
 }
 
-/// Pull before any startup saves can advance the local modification time.
-pub fn pull_folder(local: &UserData, stamp: &FileStamp) -> Result<Option<UserData>, String> {
-    let Some(dir) = sync_dir(local) else {
-        return Ok(None);
-    };
-    if !should_pull_folder(user_file_mtime(dir), stamp.mtime) {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(dir.join("user.json")).map_err(|e| e.to_string())?;
-    folder_snapshot(&text, local).map(Some)
+/// The exact folder file this client has reconciled, including its absence.
+/// An unobserved folder never authorizes a write.
+#[derive(Clone, Debug, Default)]
+pub struct FolderSync {
+    observed: Option<FolderRevision>,
 }
 
-/// Only call after a successful local save. Never publish a local backup or
-/// replace an unreadable or newer-format folder file.
-pub fn push_folder(local_dir: &Path, data: &UserData) -> Result<(), String> {
-    let Some(dir) = sync_dir(data) else {
-        return Ok(());
-    };
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
-    if dir == local_dir.canonicalize().map_err(|e| e.to_string())? {
-        return Err("Choose a sync folder separate from the local data directory".into());
-    }
-    match fs::read_to_string(dir.join("user.json")) {
-        Ok(text) => {
-            parse_snapshot(&text, false)?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderRevision {
+    directory: (u64, u64),
+    hash: Option<String>,
+}
+
+struct LockedFolder {
+    _lock: fs::File,
+    path: PathBuf,
+    revision: FolderRevision,
+    text: Option<String>,
+}
+
+impl LockedFolder {
+    fn open(local_dir: &Path, dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let local = fs::metadata(local_dir).map_err(|e| e.to_string())?;
+        let lock = fs::File::open(dir).map_err(|e| e.to_string())?;
+        let folder = lock.metadata().map_err(|e| e.to_string())?;
+        let directory = (folder.dev(), folder.ino());
+        if directory == (local.dev(), local.ino()) {
+            return Err("Choose a sync folder separate from the local data directory".into());
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
+        // Lock the directory, since replacing user.json changes its inode.
+        // Keep all reads and renames relative to the checked directory even
+        // if the configured symlink or mount is redirected during a save.
+        lock.try_lock().map_err(|e| e.to_string())?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", lock.as_raw_fd()));
+        let file = path.join("user.json");
+        let text = match fs::symlink_metadata(&file) {
+            Ok(meta) if !meta.is_file() => return Err("Expected a regular user.json file".into()),
+            Ok(_) => Some(fs::read_to_string(file).map_err(|e| e.to_string())?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        let hash = text.as_ref().map(|s| sha256_hex(s.as_bytes()));
+        Ok(Self {
+            _lock: lock,
+            path,
+            revision: FolderRevision { directory, hash },
+            text,
+        })
     }
-    let mut shared = data.clone();
-    for plan in &mut shared.degree_plans {
-        strip_device_fields(plan);
+}
+
+impl FolderSync {
+    /// Stage the proposed settings without writing either file. On a new
+    /// connection there is no common baseline, so keep both sides' plans.
+    pub fn configure(
+        local_dir: &Path,
+        local: &UserData,
+        enabled: bool,
+        path: Option<String>,
+    ) -> Result<(Self, UserData), String> {
+        let mut next = local.clone();
+        next.preferences.folder_sync_enabled = enabled;
+        next.preferences.folder_sync_path = path;
+        let mut sync = Self::default();
+        if !enabled && next.preferences.folder_sync_path == local.preferences.folder_sync_path {
+            return Ok((sync, next));
+        }
+        if let Some(dir) = next.preferences.folder_sync_path.as_deref() {
+            let folder = LockedFolder::open(local_dir, Path::new(dir))?;
+            if enabled {
+                if let Some(text) = &folder.text {
+                    let incoming = folder_snapshot(text, &next)?;
+                    next = merge::merge(&UserData::default(), &next, &incoming);
+                    next.preferences = incoming.preferences;
+                    next.search_history = incoming.search_history;
+                    keep_one_primary(&mut next);
+                }
+                sync.observed = Some(folder.revision);
+            }
+        }
+        Ok((sync, next))
     }
-    shared.preferences =
-        SyncedPreferences::from_app(&data.preferences).applied(&Default::default());
-    shared.search_history.clear();
-    let bytes = serde_json::to_vec_pretty(&shared).map_err(|e| e.to_string())?;
-    atomic_write(&dir, "user.json", &bytes)
-        .map_err(|e| e.to_string())?
-        .confirm()
+
+    /// Read the initial revision before any startup save changes local time.
+    pub fn pull(
+        &mut self,
+        local_dir: &Path,
+        local: &UserData,
+        stamp: &FileStamp,
+    ) -> Result<Option<UserData>, String> {
+        self.observed = None;
+        let Some(dir) = sync_dir(local) else {
+            return Ok(None);
+        };
+        let folder = LockedFolder::open(local_dir, dir)?;
+        let mut pulled = None;
+        if let Some(text) = &folder.text {
+            let mut incoming = folder_snapshot(text, local)?;
+            if should_pull_folder(user_file_mtime(&folder.path), stamp.mtime) {
+                pulled = Some(incoming);
+            } else {
+                // A local save after a conflict can be newer than the
+                // unmerged remote file. Require an explicit reconnect.
+                incoming.plan_revisions.clone_from(&local.plan_revisions);
+                if incoming != *local {
+                    return Ok(None);
+                }
+            }
+        }
+        self.observed = Some(folder.revision);
+        Ok(pulled)
+    }
+
+    /// Compare and replace under one lock. Only advance this client's
+    /// revision once the rename has actually published the new bytes.
+    pub fn push(&mut self, local_dir: &Path, data: &UserData) -> Result<(), String> {
+        let Some(dir) = sync_dir(data) else {
+            return Ok(());
+        };
+        let mut folder = LockedFolder::open(local_dir, dir)?;
+        if let Some(text) = &folder.text {
+            parse_snapshot(text, false)?;
+        }
+        if self.observed.as_ref() != Some(&folder.revision) {
+            return Err("The sync folder changed. Reconnect to merge the files.".into());
+        }
+        let mut shared = data.clone();
+        for plan in &mut shared.degree_plans {
+            strip_device_fields(plan);
+        }
+        shared.preferences =
+            SyncedPreferences::from_app(&data.preferences).applied(&Default::default());
+        shared.search_history.clear();
+        let text = serde_json::to_string_pretty(&shared).map_err(|e| e.to_string())?;
+        parse_snapshot(&text, false)?;
+        let bytes = text.as_bytes();
+        let published = atomic_write(&folder.path, "user.json", bytes).map_err(|e| e.to_string())?;
+        folder.revision.hash = Some(sha256_hex(bytes));
+        self.observed = Some(folder.revision);
+        published.confirm()
+    }
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -854,6 +958,7 @@ mod tests {
     #[test]
     fn folder_writes_are_atomic_and_private_even_with_export_opt_in() {
         let dir = temp_dir("sync-out");
+        let mut sync = FolderSync::default();
         let folder = dir.join("shared");
         let path = folder.join("user.json");
         let mut data = UserData::default();
@@ -862,11 +967,12 @@ mod tests {
         data.search_history.push("PRIVATE_QUERY".into());
         data.preferences.include_student_in_export = true;
         data.preferences.folder_sync_path = Some(folder.display().to_string());
-        push_folder(&dir, &data).unwrap();
+        sync.push(&dir, &data).unwrap();
         assert!(!folder.exists());
         data.preferences.folder_sync_enabled = true;
         save_user(&dir, &data).unwrap();
-        push_folder(&dir, &data).unwrap();
+        assert!(sync.pull(&dir, &data, &read_stamp(&dir)).unwrap().is_none());
+        sync.push(&dir, &data).unwrap();
         let first = fs::read_to_string(&path).unwrap();
         let local = fs::read_to_string(dir.join("user.json")).unwrap();
         for key in [
@@ -897,7 +1003,7 @@ mod tests {
         let old = dir.join("old");
         fs::hard_link(&path, &old).unwrap();
         data.degree_plans[0].name = "Edited".into();
-        push_folder(&dir, &data).unwrap();
+        sync.push(&dir, &data).unwrap();
         assert_eq!(fs::read_to_string(old).unwrap(), first);
         assert_eq!(names(&load_user_checked(&folder).unwrap()), ["Edited"]);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
@@ -906,8 +1012,93 @@ mod tests {
     }
 
     #[test]
+    fn applying_or_enabling_a_folder_merges_before_either_file_is_saved() {
+        let dir = temp_dir("connect");
+        let folder = dir.join("shared");
+        let path = Some(folder.display().to_string());
+        let mut remote = UserData::default();
+        remote.add_degree_plan(degree("Remote"));
+        remote.create_plan("Remote schedule", "202710");
+        save_user(&folder, &remote).unwrap();
+        let original = fs::read(folder.join("user.json")).unwrap();
+        for already_enabled in [true, false] {
+            let mut local = UserData::default();
+            local.add_degree_plan(degree("Local"));
+            local.create_plan("Local schedule", "202710");
+            local.preferences.folder_sync_enabled = already_enabled;
+            if !already_enabled {
+                local.preferences.folder_sync_path = path.clone();
+            }
+            save_user(&dir, &local).unwrap();
+            let stamp = read_stamp(&dir);
+            set_mtime(&folder.join("user.json"), SystemTime::UNIX_EPOCH);
+            let proposed = FolderSync::configure(&dir, &local, true, path.clone());
+            let (mut sync, combined) = proposed.unwrap();
+            assert_eq!(names(&combined), ["Remote", "Local"]);
+            assert_eq!(combined.plans.len(), 2);
+            assert_eq!(read_stamp(&dir).hash, stamp.hash);
+            assert_eq!(fs::read(folder.join("user.json")).unwrap(), original);
+            let (saved, _) = save_merging(&dir, &combined, &stamp).unwrap();
+            sync.push(&dir, &saved).unwrap();
+            assert_eq!(names(&load_user(&folder)), ["Remote", "Local"]);
+            fs::write(folder.join("user.json"), &original).unwrap();
+        }
+        let empty = UserData::default();
+        let (_, combined) = FolderSync::configure(&dir, &empty, true, path.clone()).unwrap();
+        assert_eq!(names(&combined), ["Remote"]);
+        fs::write(folder.join("user.json"), "{}").unwrap();
+        let before = read_stamp(&dir);
+        assert!(FolderSync::configure(&dir, &empty, true, path).is_err());
+        assert_eq!(read_stamp(&dir).hash, before.hash);
+        assert_eq!(fs::read(folder.join("user.json")).unwrap(), b"{}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_folder_clients_cannot_overwrite_a_new_revision_or_deletion() {
+        let dir = temp_dir("stale");
+        let other = dir.join("other");
+        let folder = dir.join("shared");
+        let file = folder.join("user.json");
+        let path = Some(folder.display().to_string());
+        let local = UserData::default();
+        let connect = |dir: &Path| FolderSync::configure(dir, &local, true, path.clone()).unwrap();
+        let (mut first, mut data) = connect(&dir);
+        let (mut second, stale) = connect(&other);
+        data.add_degree_plan(degree("Initial"));
+        first.push(&dir, &data).unwrap();
+        assert!(second.push(&other, &stale).is_err());
+
+        let (mut second, mut stale) = connect(&other);
+        let time = file_mtime(&file).unwrap();
+        data.degree_plans[0].name = "First".into();
+        stale.degree_plans[0].name = "Other".into();
+        let guard = LockedFolder::open(&dir, &folder).unwrap();
+        assert!(first.push(&dir, &data).is_err());
+        drop(guard);
+        first.push(&dir, &data).unwrap();
+        set_mtime(&file, time);
+        let winner = fs::read(&file).unwrap();
+        assert!(second.push(&other, &stale).is_err());
+        assert!(second.push(&other, &stale).is_err());
+        assert_eq!(fs::read(&file).unwrap(), winner);
+        save_user(&other, &stale).unwrap();
+        set_mtime(&other.join("user.json"), time + Duration::from_secs(1));
+        let mut restarted = FolderSync::default();
+        let stamp = read_stamp(&other);
+        assert!(restarted.pull(&other, &stale, &stamp).unwrap().is_none());
+        assert!(restarted.push(&other, &stale).is_err());
+        assert_eq!(fs::read(&file).unwrap(), winner);
+        fs::remove_file(&file).unwrap();
+        assert!(first.push(&dir, &data).is_err());
+        assert!(!file.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn folder_cannot_replace_local_file_through_a_directory_alias() {
         let dir = temp_dir("sync-alias");
+        let mut sync = FolderSync::default();
         let alias = dir.join("alias");
         std::os::unix::fs::symlink(&dir, &alias).unwrap();
         let mut data = UserData::default();
@@ -917,7 +1108,17 @@ mod tests {
         let before = fs::read(dir.join("user.json")).unwrap();
         for path in [&dir, &alias] {
             data.preferences.folder_sync_path = Some(path.display().to_string());
-            assert!(push_folder(&dir, &data).is_err());
+            for enabled in [false, true] {
+                let result = FolderSync::configure(
+                    &dir,
+                    &UserData::default(),
+                    enabled,
+                    data.preferences.folder_sync_path.clone(),
+                );
+                assert!(result.is_err());
+            }
+            assert!(sync.pull(&dir, &data, &FileStamp::empty()).is_err());
+            assert!(sync.push(&dir, &data).unwrap_err().contains("separate"));
             assert_eq!(fs::read(dir.join("user.json")).unwrap(), before);
         }
         fs::remove_dir_all(dir).unwrap();
@@ -926,6 +1127,7 @@ mod tests {
     #[test]
     fn newer_folder_restores_only_matching_local_fields_and_preferences() {
         let dir = temp_dir("sync-in");
+        let mut sync = FolderSync::default();
         let folder = dir.join("shared");
         fs::create_dir(&folder).unwrap();
         let mut local = UserData::default();
@@ -951,9 +1153,9 @@ mod tests {
         fs::write(&path, export_json(&remote, true)).unwrap();
         let time = stamp.mtime.unwrap();
         set_mtime(&path, time);
-        assert!(pull_folder(&local, &stamp).unwrap().is_none());
+        assert!(sync.pull(&dir, &local, &stamp).unwrap().is_none());
         set_mtime(&path, time + Duration::from_secs(10));
-        let incoming = pull_folder(&local, &stamp).unwrap().unwrap();
+        let incoming = sync.pull(&dir, &local, &stamp).unwrap().unwrap();
         let (saved, _) = save_merging(&dir, &incoming, &stamp).unwrap();
         assert_eq!(saved, load_user_checked(&dir).unwrap());
         assert_eq!(names(&saved), ["New", "Changed"]);
@@ -1009,6 +1211,7 @@ mod tests {
     #[test]
     fn invalid_folder_files_cannot_clear_local_data_or_be_overwritten() {
         let dir = temp_dir("sync-invalid");
+        let mut sync = FolderSync::default();
         let folder = dir.join("shared");
         fs::create_dir(&folder).unwrap();
         let mut data = UserData::default();
@@ -1059,9 +1262,9 @@ mod tests {
             assert!(import_snapshot(bad).is_err());
             fs::write(&path, bad).unwrap();
             set_mtime(&path, stamp.mtime.unwrap() + Duration::from_secs(10));
-            assert!(pull_folder(&data, &stamp).is_err());
+            assert!(sync.pull(&dir, &data, &stamp).is_err());
             assert_eq!(import_folder_json(bad, &data), data);
-            assert!(push_folder(&dir, &data).is_err());
+            assert!(sync.push(&dir, &data).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), bad);
             assert_eq!(load_user_checked(&dir).unwrap(), stamp.baseline);
         }

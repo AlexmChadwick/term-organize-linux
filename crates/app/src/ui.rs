@@ -75,6 +75,8 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    folder_sync: store::FolderSync,
+    preferences_window: glib::WeakRef<adw::PreferencesWindow>,
     save_notices: glib::WeakRef<adw::ToastOverlay>,
 }
 
@@ -229,8 +231,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let (mut stamp, mut warning) = store::load_with_warning(&dir);
     let mut data = stamp.baseline.clone();
     let mut pulled = false;
+    let mut folder_sync = store::FolderSync::default();
     if warning.is_none() {
-        match store::pull_folder(&data, &stamp) {
+        match folder_sync.pull(&dir, &data, &stamp) {
             Ok(Some(imported)) => {
                 data = imported;
                 pulled = true;
@@ -253,6 +256,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
             Err(_) => {
                 data = stamp.baseline.clone();
+                folder_sync = store::FolderSync::default();
                 warning = Some("Cannot save startup changes. Using the previous local data.");
             }
         }
@@ -261,6 +265,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let term_name = index.catalog.term.name();
     let toast = adw::ToastOverlay::new();
     let state = Rc::new(RefCell::new(State {
+        folder_sync,
+        preferences_window: glib::WeakRef::new(),
         save_notices: toast.downgrade(),
         index,
         data,
@@ -4409,8 +4415,35 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
     select_area(shell, area);
 }
 
+fn configure_folder(state: &mut State, enabled: bool, path: Option<String>) -> bool {
+    let dir = store::data_dir();
+    let proposed = store::FolderSync::configure(&dir, &state.data, enabled, path);
+    let Ok((sync, next)) = proposed else {
+        save_error(
+            state,
+            "Cannot connect. Choose a separate folder with a valid user.json or an empty folder.",
+        );
+        return false;
+    };
+    let old_sync = std::mem::replace(&mut state.folder_sync, sync);
+    let previous = std::mem::replace(&mut state.data, next);
+    if !persist(state) {
+        state.data = previous;
+        state.folder_sync = old_sync;
+        return false;
+    }
+    state.generated.clear();
+    true
+}
+
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
+    shell
+        .borrow()
+        .state
+        .borrow()
+        .preferences_window
+        .set(Some(&window));
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
     let page = adw::PreferencesPage::new();
@@ -4524,7 +4557,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
+    data_group.set_description(Some("Connecting a folder merges its plans with yours. If the folder changes while you work, reconnect to merge again."));
     let include = adw::SwitchRow::new();
     include.set_title("Include student name and ID in exports");
     include.set_subtitle("They still stay off the sync folder");
@@ -4561,10 +4594,21 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     sync_on.connect_active_notify({
         let shell = shell.clone();
         move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_enabled = row.is_active();
-            persist(&mut state);
+            let state = shell.borrow().state.clone();
+            let prefs = state.borrow().data.preferences.clone();
+            if prefs.folder_sync_enabled == row.is_active() {
+                return;
+            }
+            let saved = configure_folder(
+                &mut state.borrow_mut(),
+                row.is_active(),
+                prefs.folder_sync_path,
+            );
+            if saved {
+                refresh(&shell);
+            } else {
+                row.set_active(prefs.folder_sync_enabled);
+            }
         }
     });
     data_group.add(&sync_on);
@@ -4586,11 +4630,16 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
         let shell = shell.clone();
         move |row| {
             let text = row.text().trim().to_string();
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_path =
-                if text.is_empty() { None } else { Some(text) };
-            persist(&mut state);
+            let state = shell.borrow().state.clone();
+            let prefs = state.borrow().data.preferences.clone();
+            let path = (!text.is_empty()).then_some(text);
+            let enabled = prefs.folder_sync_enabled;
+            let saved = configure_folder(&mut state.borrow_mut(), enabled, path);
+            if saved {
+                refresh(&shell);
+            } else {
+                row.set_text(prefs.folder_sync_path.as_deref().unwrap_or_default());
+            }
         }
     });
     data_group.add(&path_row);
@@ -4869,6 +4918,18 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
     });
 }
 
+fn save_error(state: &State, message: &str) {
+    let notice = adw::Toast::new(message);
+    notice.set_priority(adw::ToastPriority::High);
+    if let Some(window) = state.preferences_window.upgrade().filter(|w| w.is_visible()) {
+        window.announce(message, gtk::AccessibleAnnouncementPriority::High);
+        window.add_toast(notice);
+    } else if let Some(overlay) = state.save_notices.upgrade() {
+        overlay.announce(message, gtk::AccessibleAnnouncementPriority::High);
+        overlay.add_toast(notice);
+    }
+}
+
 /// Return whether the local save succeeded. A failed sync leaves that save intact.
 fn persist(state: &mut State) -> bool {
     let dir = store::data_dir();
@@ -4877,26 +4938,20 @@ fn persist(state: &mut State) -> bool {
             state.data = data;
             state.stamp = stamp;
             if let Some(message) = state.stamp.durability_warning {
-                if let Some(overlay) = state.save_notices.upgrade() {
-                    overlay.add_toast(adw::Toast::new(message));
-                }
-                return true;
-            }
-            if store::push_folder(&dir, &state.data).is_err() {
-                if let Some(overlay) = state.save_notices.upgrade() {
-                    overlay.add_toast(adw::Toast::new(
-                        "Saved locally. Check the sync folder and its user.json file.",
-                    ));
-                }
+                save_error(state, message);
+            } else if state.folder_sync.push(&dir, &state.data).is_err() {
+                save_error(
+                    state,
+                    "Saved locally. Check the sync folder and reconnect to merge.",
+                );
             }
             true
         }
         Err(_) => {
-            if let Some(overlay) = state.save_notices.upgrade() {
-                overlay.add_toast(adw::Toast::new(
-                    "Cannot save changes. Check the local user.json file and directory.",
-                ));
-            }
+            save_error(
+                state,
+                "Cannot save changes. Check the local user.json file and directory.",
+            );
             false
         }
     }
