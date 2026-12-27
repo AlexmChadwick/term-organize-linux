@@ -1699,6 +1699,35 @@ fn withoutACoopAnExperienceCourseCounts() {
 }
 
 #[test]
+fn withdrawn_experience_course_cannot_satisfy_the_coop_note_or_nupath() {
+    let requirements = nupath_requirements(None);
+    let attributes = attributes_of(&[("CS 4535", vec![NuPath::Ex])], &[]);
+    let check = |plan: &DegreePlan, expected, courses: &[&str]| {
+        let audit = run_attr(plan, &requirements, &attributes);
+        let coop = audit
+            .note_checks
+            .iter()
+            .find(|check| matches!(check.kind, NoteKind::Coop))
+            .unwrap();
+        let ex = nupath_item(nupath_of(&audit), NuPath::Ex).unwrap();
+        assert_eq!(ex.status, Some(expected));
+        assert_eq!(ex.courses, courses);
+        assert_eq!(coop.status, expected);
+    };
+
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 4535", 0.0, "")],
+        ..DegreePlan::default()
+    };
+    check(&plan, AuditStatus::Missing, &[]);
+
+    let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+    term.courses.push(course("CS 4535", 4.0, ""));
+    plan.terms.push(term);
+    check(&plan, AuditStatus::Planned, &["CS 4535 (2)"]);
+}
+
+#[test]
 fn matchingIsOptimal() {
     let mut generator = SplitMix64 { state: 2016 };
     let areas: Vec<NuPath> = NuRequirement::ALL

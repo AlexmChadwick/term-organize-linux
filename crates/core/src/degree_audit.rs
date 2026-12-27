@@ -1605,6 +1605,7 @@ impl AuditEngine {
                 let mut courses: Vec<CourseUse> = self
                     .pool
                     .values()
+                    .filter(|u| u.credits > 0.0)
                     .filter(|u| self.nupaths_of(u).is_some_and(|p| p.contains(&path)))
                     .cloned()
                     .collect();
