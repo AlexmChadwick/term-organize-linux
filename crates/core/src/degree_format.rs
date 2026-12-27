@@ -41,13 +41,14 @@ pub fn parse(text: &str, file_name: Option<&str>) -> Result<ParseResult, ImportE
     }
     let mut section = Section::Header;
     for raw in text.lines() {
-        let line = normalize_line(raw);
+        let line = clean_line(raw);
         if line.is_empty() || line == "-" || line == "•" {
             continue;
         }
         if parse_header(&line, &mut plan, &mut saw) {
             continue;
         }
+        let line = collapse_spaces(&line);
         if line.to_ascii_lowercase().starts_with("completed courses") {
             section = Section::Completed;
             saw = true;
@@ -131,27 +132,29 @@ pub fn parse_course_code(code: &str) -> Option<CourseKey> {
 }
 
 pub fn normalize_line(line: &str) -> String {
-    let mut text = String::new();
-    let mut last_space = false;
-    for ch in line.chars() {
-        if ch.is_control() || ch.is_whitespace() {
-            if !last_space {
-                text.push(' ');
-                last_space = true;
-            }
-        } else if unicode_format(ch) {
-            continue;
-        } else {
-            text.push(ch);
-            last_space = false;
-        }
-    }
-    let text = text.trim().to_string();
+    collapse_spaces(&clean_line(line))
+}
+
+fn collapse_spaces(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_line(line: &str) -> String {
+    let text: String = line
+        .chars()
+        .filter(|&ch| !unicode_format(ch))
+        .map(|ch| match ch {
+            '\t' => '\t',
+            ch if ch.is_control() || ch.is_whitespace() => ' ',
+            ch => ch,
+        })
+        .collect();
+    let text = text.trim();
     let bullets = ['-', '•', '\u{2013}', '\u{2014}'];
-    if text.chars().next().is_some_and(|c| bullets.contains(&c)) && !is_separator(&text) {
+    if text.chars().next().is_some_and(|c| bullets.contains(&c)) && !is_separator(text) {
         return text.trim_start_matches(bullets).trim().to_string();
     }
-    text
+    text.to_string()
 }
 
 fn unicode_format(ch: char) -> bool {
@@ -162,14 +165,15 @@ fn is_separator(line: &str) -> bool {
     line.chars().count() >= 10 && line.chars().all(|c| c == '-' || c == '_' || c == '=')
 }
 
-// Poppler can put adjacent header columns on one line. Split them before
-// storing public fields so a student label never becomes part of the plan name.
+const PUBLIC_LABEL: &str =
+    r"(?:^|\t| {2,})(?:printed|(?:degree\s+audit\s+)?plan\s+name|program)\s*:";
+const STUDENT_LABEL: &str = r"student(?:\s*id)?\s*:";
+
+// Poppler can join columns. Require a tab or a run of spaces before a second
+// public label, but recognize private labels even if the gap disappeared.
 fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
     static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?i-u)(?:^| )(?:printed|student ?id|student|degree audit plan name|plan name|program):",
-        )
-        .unwrap()
+        regex::Regex::new(&format!("(?i-u){PUBLIC_LABEL}|{STUDENT_LABEL}")).unwrap()
     });
     let mut labels = LABEL.find_iter(line).peekable();
     if labels.peek().is_none_or(|c| c.start() != 0) {
@@ -178,22 +182,17 @@ fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
     while let Some(label) = labels.next() {
         let start = label.end();
         let end = labels.peek().map_or(line.len(), |c| c.start());
-        let value = line[start..end].trim();
-        match label
-            .as_str()
-            .trim()
-            .trim_end_matches(':')
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "printed" => plan.printed_at = parse_printed_date(value).map(|t| t.to_string()),
-            "studentid" | "student id" => plan.student_id = blank_none(value),
-            "student" => plan.student_name = blank_none(value),
+        let value = collapse_spaces(&line[start..end]);
+        let key = collapse_spaces(label.as_str().trim_end_matches(':'));
+        match key.to_ascii_lowercase().as_str() {
+            "printed" => plan.printed_at = parse_printed_date(&value).map(|t| t.to_string()),
+            "studentid" | "student id" => plan.student_id = blank_none(&value),
+            "student" => plan.student_name = blank_none(&value),
             "degree audit plan name" | "plan name" => {
-                plan.name = value.to_string();
+                plan.name = value;
                 *saw = true;
             }
-            "program" => plan.program = blank_none(value),
+            "program" => plan.program = blank_none(&value),
             _ => unreachable!(),
         }
     }
@@ -629,6 +628,51 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joined_and_spaced_student_labels_stay_out_of_public_fields() {
+        let input = "Plan Name: FallStudent: Ada\nProgram: CS Student ID : 123";
+        let plan = parse(input, None).unwrap().plan;
+        assert_eq!(plan.name, "Fall");
+        assert_eq!(plan.program.as_deref(), Some("CS"));
+        assert_eq!(plan.student_name.as_deref(), Some("Ada"));
+        assert_eq!(plan.student_id.as_deref(), Some("123"));
+
+        for output in [text(&plan, 0, false), pdf_text(&pdf(&plan, 0, false))] {
+            assert!(!output.contains("Ada"));
+            assert!(!output.contains("123"));
+            assert!(!output.contains("Student"));
+        }
+        let data = UserData {
+            degree_plans: vec![plan],
+            ..UserData::default()
+        };
+        let json = crate::store::export_json(&data, false);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let redacted = &value["degreePlans"][0];
+        assert_eq!(redacted["name"], "Fall");
+        assert_eq!(redacted["program"], "CS");
+        assert!(redacted.get("studentName").is_none());
+        assert!(redacted.get("studentId").is_none());
+    }
+
+    #[test]
+    fn public_labels_only_split_at_column_boundaries() {
+        for input in [
+            "Program: CS\nPlan Name: Honors Program: Robotics",
+            "Plan Name: Honors Program: Robotics\tProgram: CS",
+            "Plan Name: Honors Program: Robotics   Program: CS",
+        ] {
+            let plan = parse(input, None).unwrap().plan;
+            assert_eq!(plan.name, "Honors Program: Robotics");
+            assert_eq!(plan.program.as_deref(), Some("CS"));
+            for output in [text(&plan, 0, false), pdf_text(&pdf(&plan, 0, false))] {
+                let copy = parse(&output, None).unwrap().plan;
+                assert_eq!(copy.name, plan.name);
+                assert_eq!(copy.program, plan.program);
+            }
+        }
+    }
 
     #[test]
     fn adjacent_student_fields_are_private_by_default() {
