@@ -4222,15 +4222,17 @@ fn import_degree(shell: &Rc<RefCell<Shell>>) {
     dialog.set_filters(Some(&filters));
     let shell = shell.clone();
     let window = dialog_parent(&shell.borrow());
-    dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        match selected_file(result) {
+    dialog.open(
+        Some(&window),
+        None::<&gio::Cancellable>,
+        move |result| match selected_file(result) {
             Ok(Some(file)) => {
                 import_degree_file(&shell, file.path());
             }
             Ok(None) => {}
             Err(message) => save_error(&shell.borrow().state.borrow(), message),
-        }
-    });
+        },
+    );
 }
 
 fn import_degree_file(shell: &Rc<RefCell<Shell>>, path: Option<PathBuf>) -> bool {
