@@ -185,6 +185,22 @@ mod tests {
     }
 
     #[test]
+    fn section_json_includes_seats_for_a_full_section_without_a_waitlist() {
+        let full: CourseSection = serde_json::from_value(json!({
+            "crn": "1", "subject": "CS", "number": "1",
+            "seatCapacity": 30, "seatsRemaining": 0,
+        }))
+        .unwrap();
+        assert_eq!(
+            section_json(&full)["seats"],
+            json!({
+                "capacity": 30, "remaining": 0, "open": false,
+                "waitlist_count": 0, "waitlist_capacity": 0,
+            })
+        );
+    }
+
+    #[test]
     fn instructor_output_scrubs_names_and_omits_disallowed_email_fields() {
         let mut instructor = Instructor {
             name: "Example, Faculty private@example.org".into(),
