@@ -3,7 +3,7 @@
 //! the core Northeastern filter before they leave the process.
 
 use serde_json::{json, Value};
-use termorganize_core::email::{redact_prose_emails, retain_northeastern_addresses};
+use termorganize_core::email::{redact_instructor_name, retain_northeastern_addresses};
 use termorganize_core::model::{
     course_cps_only, credit_number, display_name, label_minutes, Course, CourseSection, Instructor,
 };
@@ -46,7 +46,7 @@ pub fn kept_email(field: &str) -> Option<String> {
 pub fn instructor_json(instructor: &Instructor) -> Value {
     // Redact before reordering "Last, First" so a comma inside an address stays intact.
     let name = if instructor.name.contains('@') {
-        display_name(&redact_prose_emails(&instructor.name))
+        display_name(&redact_instructor_name(&instructor.name))
     } else {
         instructor.display_name()
     };
@@ -239,6 +239,21 @@ mod tests {
         let wire = out.to_string();
         assert!(!wire.contains("private"));
         assert!(!wire.contains("example.org"));
+    }
+
+    #[test]
+    fn instructor_output_suppresses_names_with_unverified_addresses() {
+        let mut instructor = Instructor {
+            name: r#"Ada work@neu.edu "private box"@[192.0.2.1]"#.into(),
+            primary: true,
+            email: Some("work@neu.edu".into()),
+        };
+        assert_eq!(
+            instructor_json(&instructor),
+            json!({"name": "", "email": "work@neu.edu"})
+        );
+        instructor.name = "Ada work@neu.edu".into();
+        assert_eq!(instructor_json(&instructor)["name"], "Ada work@neu.edu");
     }
 
     #[test]

@@ -109,9 +109,16 @@ fn redact_email_node(value: &mut Value, scan: &mut AddressRedaction) {
     }
 }
 
-/// Remove disallowed addresses from free text before formatting it for display.
-pub fn redact_prose_emails(text: &str) -> String {
-    redact_text(text, &mut AddressRedaction::default())
+/// Remove personal addresses before formatting an instructor's name.
+pub fn redact_instructor_name(name: &str) -> String {
+    let mut scan = AddressRedaction::default();
+    let redacted = redact_text(name, &mut scan);
+    // Each verified address accounts for one at sign. Suppress the name if
+    // any others remain, for example with a bracketed IP address as the domain.
+    if redacted.matches('@').count() != scan.kept {
+        return String::new();
+    }
+    redacted
 }
 
 fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
@@ -206,28 +213,31 @@ fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
     let mut index = 0;
     while index < bytes.len() {
         let mut start = index;
-        if bytes[index] == b'@' {
-            while start > 0
-                && is_local_byte(bytes[start - 1])
-                && !bytes[..start].ends_with(fullwidth_comma)
-            {
-                start -= 1;
+        let at = match bytes[index] {
+            b'@' => {
+                while start > 0
+                    && is_local_byte(bytes[start - 1])
+                    && !bytes[..start].ends_with(fullwidth_comma)
+                {
+                    start -= 1;
+                }
+                Some(index)
             }
-        } else if bytes[index] == b'"' {
-            index = at_after_quoted_local(bytes, start).unwrap_or(index);
-        }
-        if bytes[index] == b'@' {
-            let mut end = index + 1;
+            b'"' => at_after_quoted_local(bytes, start),
+            _ => None,
+        };
+        if let Some(at) = at {
+            let mut end = at + 1;
             while end < bytes.len()
                 && !is_domain_delimiter(bytes[end])
                 && !bytes[end..].starts_with(fullwidth_comma)
             {
                 end += 1;
             }
-            if prose && end > index + 1 && bytes[end - 1] == b'.' {
+            if prose && end > at + 1 && bytes[end - 1] == b'.' {
                 end -= 1;
             }
-            if start < index && end > index + 1 && text[index + 1..end].contains('.') {
+            if start < at && end > at + 1 && text[at + 1..end].contains('.') {
                 spans.push((start, end));
                 index = end;
                 continue;
