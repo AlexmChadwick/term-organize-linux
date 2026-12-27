@@ -971,12 +971,13 @@ pub fn requisite_block(
         let completed: HashSet<CourseKey> = plan
             .map(|plan| plan.completed_keys().into_iter().collect())
             .unwrap_or_default();
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-            &CourseEquivalences::from_declarations(
-                plan.map(|plan| plan.course_equivalences.as_slice())
-                    .unwrap_or(&[]),
-            ),
-        );
+        let equivalences =
+            state
+                .catalog_equivalences()
+                .merging(&CourseEquivalences::from_declarations(
+                    plan.map(|plan| plan.course_equivalences.as_slice())
+                        .unwrap_or(&[]),
+                ));
         (offered, completed, equivalences)
     };
     let Some(layout) = RequisiteLayout::build(
@@ -1205,9 +1206,7 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
         return vec![];
     };
     let history = &state.offering;
-    let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-        &CourseEquivalences::from_declarations(&plan.course_equivalences),
-    );
+    let equivalences = state.catalog_equivalences();
     let mut views = Vec::new();
     for term in &plan.terms {
         let mut courses = Vec::new();
@@ -1691,9 +1690,7 @@ pub fn petition_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let Some(requirements) = state.requirements.get(&plan.id) else {
             return root.upcast();
         };
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-            &CourseEquivalences::from_declarations(&plan.course_equivalences),
-        );
+        let equivalences = state.catalog_equivalences();
         let questions = petition::questions(plan, requirements, &equivalences, None);
         let audit = DegreeAudit::run(
             plan,
@@ -2696,9 +2693,11 @@ fn equivalence_prompts(shell: &Rc<RefCell<Shell>>) -> Vec<(CourseKey, CourseKey,
     else {
         return vec![];
     };
-    let known = CourseEquivalences::from_cross_listed(&state.index).merging(
-        &CourseEquivalences::from_declarations(&plan.course_equivalences),
-    );
+    let known = state
+        .catalog_equivalences()
+        .merging(&CourseEquivalences::from_declarations(
+            &plan.course_equivalences,
+        ));
     let dismissed: HashSet<String> = state.dismissed_pairs.iter().cloned().collect();
     let mut plan_titles = HashMap::new();
     let mut retired = Vec::new();
@@ -2796,14 +2795,12 @@ fn declare_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
         else {
             return;
         };
-        let known = CourseEquivalences::from_declarations(&plan.course_equivalences);
-        if taken != counts_as && !known.are_equivalent(taken, counts_as) {
-            plan.course_equivalences.push(CourseEquivalence {
-                id: Uuid::new_v4(),
-                course: taken.clone(),
-                counts_as: counts_as.clone(),
-                note: String::new(),
-            });
+        if termorganize_core::equivalences::declare_equivalence(
+            plan,
+            taken.clone(),
+            counts_as.clone(),
+            "",
+        ) {
             plan.updated_at = Some(now_secs().to_string());
             persist(&mut state);
         }

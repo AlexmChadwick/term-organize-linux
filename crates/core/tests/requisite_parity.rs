@@ -3,6 +3,10 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use termorganize_core::banner::{self, SubjectLookup};
+use termorganize_core::course_info::CourseInfo;
+use termorganize_core::equivalences::{
+    covering_equivalents, declare_equivalence, requisite_satisfied,
+};
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::planlogic::{self, PrereqStatus};
 use termorganize_core::*;
@@ -322,4 +326,85 @@ fn leads_to_checks_all_paths_and_counts_placement_as_an_alternative() {
         ]
     );
     assert!(roles("CS 8000").is_empty());
+}
+
+#[test]
+fn swift_cross_lists_chain_with_banner_exclusions_and_plan_declarations() {
+    let mut input = catalog(json!([
+        {"subject":"ART","number":"1200","title":"Études et Culture"},
+        {"subject":"HIST","number":"1200","title":"E\u{301}TUDES   ET CULTURE"},
+        {"subject":"MUS","number":"1200","title":"Etudes et Culture"},
+        {"subject":"CS","number":"3000","title":"Project",
+         "prereqs":{"and":[{"s":"ART","n":"1200"},{"test":"Placement"}]}}
+    ]));
+    input.sections = serde_json::from_value(json!([
+        {"crn":"1","subject":"ART","number":"1200","crossListCRNs":["2","3","404"]},
+        {"crn":"2","subject":"HIST","number":"1200"},
+        {"crn":"3","subject":"MUS","number":"1200","crossListCrns":["1"]}
+    ]))
+    .unwrap();
+    let encoded = serde_json::to_value(&input.sections).unwrap();
+    assert_eq!(encoded[0]["crossListCRNs"], json!(["2", "3", "404"]));
+    assert_eq!(encoded[2]["crossListCRNs"], json!(["1"]));
+    assert!(encoded[2].get("crossListCrns").is_none());
+    input.recompute_postreqs();
+    let index = CatalogIndex::build(input);
+    let exclusions =
+        banner::mutual_exclusions("Credit excluded for HIST 1200", &SubjectLookup::new(&[]));
+    let info =
+        CourseInfo::new(key("HIST 1100"), "Old course", "202610", 0.0).with_equivalents(exclusions);
+    let catalog_groups = CourseEquivalences::from_catalogs(
+        std::slice::from_ref(&index),
+        &[(info.key.clone(), info)].into(),
+    );
+    assert_eq!(
+        catalog_groups.groups,
+        [vec![key("ART 1200"), key("HIST 1100"), key("HIST 1200")]]
+    );
+    // Equivalence changes what counts as completed, never the literal reverse links.
+    assert!(index.dependents(&key("HIST 1200")).is_empty());
+    assert_eq!(index.dependents(&key("ART 1200"))[0].key, key("CS 3000"));
+
+    let mut plan = DegreePlan::default();
+    plan.completed
+        .push(DegreePlanCourse::catalog(key("ART 1010"), "", 4.0));
+    let status = |plan: &DegreePlan| {
+        planlogic::prerequisite_status(
+            &key("CS 3000"),
+            0,
+            plan,
+            Some(&index),
+            None,
+            &catalog_groups,
+        )
+    };
+    assert_eq!(status(&plan), PrereqStatus::Missing("ART 1200".into()));
+    assert!(declare_equivalence(
+        &mut plan,
+        key("HIST 1100"),
+        key("ART 1010"),
+        ""
+    ));
+    assert_eq!(status(&plan), PrereqStatus::Met);
+    assert!(!catalog_groups.are_equivalent(&key("ART 1010"), &key("ART 1200")));
+
+    let tree = index
+        .course(&key("CS 3000"))
+        .unwrap()
+        .prereqs
+        .as_ref()
+        .unwrap();
+    let groups = catalog_groups.merging(&CourseEquivalences::from_declarations(
+        &plan.course_equivalences,
+    ));
+    let mut taken = HashSet::from([key("ART 1010"), key("HIST 1200")]);
+    assert!(!requisite_satisfied(tree, &taken, &groups, false));
+    assert!(requisite_satisfied(tree, &taken, &groups, true));
+    assert_eq!(
+        covering_equivalents(tree, &taken, &groups)[&key("ART 1200")],
+        key("ART 1010")
+    );
+    taken.insert(key("ART 1200"));
+    assert!(covering_equivalents(tree, &taken, &groups).is_empty());
+    assert_eq!(groups.expand(&taken), groups.expand(&groups.expand(&taken)));
 }

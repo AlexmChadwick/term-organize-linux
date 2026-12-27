@@ -77,6 +77,12 @@ struct State {
     stamp: store::FileStamp,
 }
 
+impl State {
+    fn catalog_equivalences(&self) -> CourseEquivalences {
+        CourseEquivalences::from_catalogs(std::slice::from_ref(&self.index), &self.course_notes)
+    }
+}
+
 /// Which text field should keep the caret after a rebuild.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeepFocus {
@@ -2831,9 +2837,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
         };
     };
     let mut checks = Vec::new();
-    let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-        &CourseEquivalences::from_declarations(&plan.course_equivalences),
-    );
+    let equivalences = state.catalog_equivalences();
     let dupes = planlogic::duplicate_keys(plan);
     if !dupes.is_empty() {
         checks.push(planlogic::duplicate_plan_notice(dupes.len()));
@@ -4018,6 +4022,7 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
         };
         state.degree = Some(id);
         let requirements = state.requirements.get(&id).cloned();
+        let equivalences = state.catalog_equivalences();
         let index_courses: HashSet<CourseKey> =
             state.index.courses.iter().map(|c| c.key()).collect();
         let credit_for: HashMap<CourseKey, f64> = state
@@ -4036,10 +4041,15 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
         }
         let mut missing = Vec::new();
         if let Some(requirements) = requirements {
+            let have = equivalences
+                .merging(&CourseEquivalences::from_declarations(
+                    &plan.course_equivalences,
+                ))
+                .expand(&have);
             let audit = DegreeAudit::run(
                 plan,
                 &requirements,
-                &CourseEquivalences::none(),
+                &equivalences,
                 &DegreeCourseAttributes::none(),
             );
             for rule in audit.rule_results() {
