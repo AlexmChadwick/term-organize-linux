@@ -183,9 +183,7 @@ fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
             ));
         }
     }
-    let mut data = UserData::from_json_lossy(text);
-    keep_one_primary(&mut data);
-    Ok(data)
+    Ok(decode_user(text))
 }
 
 pub fn save(data: &UserData) -> Result<(), String> {
@@ -358,9 +356,16 @@ fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
         }
     }
     let text = String::from_utf8_lossy(bytes);
-    let mut data = UserData::from_json_lossy(&text);
+    Ok(decode_user(&text))
+}
+
+fn decode_user(text: &str) -> UserData {
+    let mut data = UserData::from_json_lossy(text);
+    for plan in &mut data.degree_plans {
+        crate::degree_format::repair_legacy_headers(plan);
+    }
     keep_one_primary(&mut data);
-    Ok(data)
+    data
 }
 
 fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
@@ -516,10 +521,9 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
 }
 
 pub fn import_json(text: &str) -> UserData {
-    let mut data = UserData::from_json_lossy(text);
+    let mut data = decode_user(text);
     // A backup cannot opt this device into disclosing student info.
     data.preferences.include_student_in_export = false;
-    keep_one_primary(&mut data);
     data
 }
 
@@ -631,6 +635,53 @@ mod tests {
         plan.student_name = student.map(|(name, _)| name.to_string());
         plan.student_id = student.map(|(_, id)| id.to_string());
         plan
+    }
+
+    #[test]
+    fn legacy_student_suffixes_are_repaired_on_load_and_restore() {
+        use crate::{degree_format, sync};
+
+        let fixture = r#"{"degreePlans":[{
+            "name":"Fall StudentID: PRIVATE_ID",
+            "program":"Honors Program: RoboticsStudent : PRIVATE_NAME",
+            "importedFrom":"PRIVATE_FILE.pdf"
+        }]}"#;
+        let dir = temp_dir("legacy-headers");
+        fs::write(dir.join("user.json"), fixture).unwrap();
+        let checked = load_user_checked(&dir).unwrap();
+        let (stamped, _) = load_stamped(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        let restored = import_json(fixture);
+        for data in [&checked, &stamped, &restored] {
+            let plan = &data.degree_plans[0];
+            assert_eq!(plan.name, "Fall");
+            assert_eq!(plan.program.as_deref(), Some("Honors Program: Robotics"));
+            assert_eq!(plan.student_name, None);
+            assert_eq!(plan.student_id, None);
+            assert_eq!(plan.imported_from.as_deref(), Some("PRIVATE_FILE.pdf"));
+        }
+
+        // Also cover a legacy plan that has not yet gone through the store.
+        for data in [checked, stamped, restored, UserData::from_json_lossy(fixture)] {
+            let plan = &data.degree_plans[0];
+            let entity = sync::Entity::DegreePlan(plan.clone());
+            let payload = sync::payload_for(&entity, &BTreeMap::new()).unwrap();
+            let record = sync::export_snapshot(&data)
+                .into_iter()
+                .find(|record| record.kind == "degree")
+                .unwrap();
+            for output in [
+                export_json(&data, false),
+                degree_format::text(plan, 0, false),
+                degree_format::pdf_text(&degree_format::pdf(plan, 0, false)),
+                String::from_utf8(payload).unwrap(),
+                record.payload.to_string(),
+            ] {
+                assert!(output.contains("Fall"));
+                assert!(output.contains("Honors Program: Robotics"));
+                assert!(!output.contains("PRIVATE_"));
+            }
+        }
     }
 
     #[test]

@@ -121,6 +121,7 @@ pub fn merge_preferences(
 }
 
 pub fn strip_device_fields(plan: &mut DegreePlan) {
+    crate::degree_format::repair_legacy_headers(plan);
     plan.student_name = None;
     plan.student_id = None;
     // The original PDF filename can contain the same identifiers.

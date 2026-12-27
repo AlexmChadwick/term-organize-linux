@@ -169,6 +169,25 @@ const PUBLIC_LABEL: &str =
     r"(?:^|\t| {2,})(?:printed|(?:degree\s+audit\s+)?plan\s+name|program)\s*:";
 const STUDENT_LABEL: &str = r"student(?:\s*id)?\s*:";
 
+// Older imports stored the entire line after the public label. Never infer
+// consent or repopulate cleared student fields from a leftover suffix.
+fn public_value(value: &str) -> &str {
+    static PRIVATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("(?i){STUDENT_LABEL}")).unwrap()
+    });
+    match PRIVATE.find(value) {
+        Some(label) => value[..label.start()].trim_end(),
+        None => value,
+    }
+}
+
+pub(crate) fn repair_legacy_headers(plan: &mut DegreePlan) {
+    plan.name.truncate(public_value(&plan.name).len());
+    if let Some(program) = &mut plan.program {
+        program.truncate(public_value(program).len());
+    }
+}
+
 // Poppler can join columns. Require a tab or a run of spaces before a second
 // public label, but recognize private labels even if the gap disappeared.
 fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
@@ -269,11 +288,14 @@ pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<
             plan.student_id.as_deref().unwrap_or("")
         ));
     }
-    lines.push(format!("Degree Audit Plan Name:\t{}", plan.name));
-    lines.push(format!(
-        "Program:\t\t{}",
-        plan.program.as_deref().unwrap_or("")
-    ));
+    let mut name = plan.name.as_str();
+    let mut program = plan.program.as_deref().unwrap_or("");
+    if !include_student {
+        name = public_value(name);
+        program = public_value(program);
+    }
+    lines.push(format!("Degree Audit Plan Name:\t{name}"));
+    lines.push(format!("Program:\t\t{program}"));
     lines
 }
 
