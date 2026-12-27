@@ -3789,6 +3789,29 @@ fn optionalCoursesFillInWhenTheyFit() {
 }
 
 #[test]
+fn optional_courses_are_maximal_for_each_required_section() {
+    let courses = [
+        req(
+            "CS",
+            "3000",
+            vec![
+                sec("AM", "CS", "3000", &[1], 9.0, 10.0),
+                sec("PM", "CS", "3000", &[1], 13.0, 14.0),
+            ],
+        ),
+        opt("DS", "3000", vec![sec("A", "DS", "3000", &[1], 9.0, 10.0)]),
+        opt(
+            "MATH",
+            "2331",
+            vec![sec("B", "MATH", "2331", &[1], 10.0, 11.0)],
+        ),
+    ];
+    let result = generate(&courses, &SchedulePreferences::default());
+    assert_eq!(result.total_found, 2);
+    expect_sets(&result, &[&["AM", "B"], &["PM", "A", "B"]]);
+}
+
+#[test]
 fn realCatalogPlanGenerates() {
     let index = catalog();
     let courses = catalog_inputs(index, &["CS 3000", "CS 3001", "MATH 2331"]);
@@ -4571,6 +4594,27 @@ fn queued_with_seats(crn: &str, days: &[i32]) -> CourseSection {
 }
 
 #[test]
+fn open_only_skips_a_queued_optional_until_the_queue_clears() {
+    let mut courses = [
+        req("DS", "3000", vec![sec("R", "DS", "3000", &[2], 9.0, 10.0)]),
+        opt("CS", "3000", vec![queued_with_seats("Q", &[1])]),
+    ];
+    let preferences = SchedulePreferences {
+        seats: SeatPolicy::OpenOnly,
+        ..Default::default()
+    };
+    expect_sets(&generate(&courses, &preferences), &[&["R"]]);
+
+    let section = &mut courses[1].sections[0];
+    section.waitlist_count = 0;
+    section.waitlist_remaining = section.waitlist_capacity;
+    let result = generate(&courses, &preferences);
+    expect_sets(&result, &[&["R", "Q"]]);
+    let schedule = &result.schedules[0];
+    assert_eq!((schedule.min_seats, schedule.total_seats), (5, 15));
+}
+
+#[test]
 fn rankingTreatsQueuedSeatsAsNoneEvenWhenRawSeatsAreHigher() {
     let queued = queued_with_seats("QUEUE", &[1]);
     let open = section(
@@ -4648,4 +4692,133 @@ fn openSeatsFilterRejectsAQueuedSection() {
     let mut open = queued_with_seats("O1", &[1]);
     open.waitlist_count = 0;
     assert!(filters.matches_section(&open));
+}
+
+#[test]
+fn unicode_instructor_preferences_affect_scores_and_reasons_once() {
+    let class = section(
+        "A1",
+        "A",
+        "1",
+        &[1],
+        9.0,
+        10.0,
+        Extra {
+            instructors: &["Écho, Test", "Öther, Test"],
+            ..Extra::default()
+        },
+    );
+    let mut preferences = SchedulePreferences::default();
+    preferences.preferred_instructors = vec!["écho, test".into(), "ÉCHO, TEST".into()];
+    preferences.avoided_instructors = vec!["Écho, Test".into(), "öther, test".into()];
+    let normalized = preferences.normalized();
+    assert_eq!(normalized.preferred_instructors, ["écho, test"]);
+    assert_eq!(normalized.avoided_instructors, ["öther, test"]);
+    let result = generate(&[req("A", "1", vec![class])], &preferences);
+    let best = &result.schedules[0];
+    assert_eq!(best.score, 92.0 + 5.0 - 15.0);
+    assert!(best.reasons.iter().any(|r| r.text == "With Test Écho"));
+    assert!(best.reasons.iter().any(|r| r.text == "With Test Öther"));
+}
+
+#[test]
+fn unicode_block_labels_do_not_double_penalize_or_hide_a_relaxation() {
+    let courses = [req("A", "1", vec![sec("A1", "A", "1", &[1], 9.0, 10.0)])];
+    let mut preferences = SchedulePreferences::default();
+    for label in ["CAFÉ", "café"] {
+        preferences
+            .blocked_times
+            .push(block(label, DaySet::from_indices([1]), 540, 600));
+    }
+    let suggestions =
+        schedule::suggest_relaxations(&courses, &ScheduleFilters::default(), &preferences, false);
+    assert_eq!(suggestions.len(), 1);
+    suggestions[0]
+        .relaxation
+        .apply_preferences(&mut preferences);
+    assert_eq!(
+        generate(&courses, &preferences).schedules[0].score,
+        92.0 - 15.0
+    );
+}
+
+#[test]
+fn compact_days_and_long_weekends_share_the_fewer_days_preference() {
+    use SchedulePreset::{CompactDays, LongWeekends};
+    let mut preferences = SchedulePreferences::default();
+    preferences.days_off = DaySet::MONDAY;
+    let both = CompactDays.toggled(&LongWeekends.toggled(&preferences));
+    let courses = [
+        req("A", "1", vec![sec("A1", "A", "1", &[5], 9.0, 10.0)]),
+        req("B", "1", vec![sec("B1", "B", "1", &[5], 10.5, 11.5)]),
+    ];
+    let score = |p: &SchedulePreferences| generate(&courses, p).schedules[0].score;
+    assert_eq!(score(&both), 100.0 - 14.0 - 12.0 - 9.0);
+    let compact = LongWeekends.toggled(&both);
+    let weekends = CompactDays.toggled(&both);
+    assert_eq!(score(&compact), 100.0 - 14.0 - 9.0);
+    assert_eq!(score(&weekends), 100.0 - 14.0 - 12.0 - 3.0);
+    assert_eq!(CompactDays.toggled(&compact), preferences);
+    assert_eq!(LongWeekends.toggled(&weekends), preferences);
+}
+
+#[test]
+fn mixed_overlap_and_travel_conflicts_suggest_only_working_changes() {
+    let mut nearby = sec("B2", "B", "1", &[1], 10.1, 11.0);
+    nearby.meetings[0].building_code = Some("SL".into());
+    let courses = [
+        req("A", "1", vec![sec("A1", "A", "1", &[1], 9.0, 10.0)]),
+        req("B", "1", vec![sec("B1", "B", "1", &[1], 9.5, 10.5), nearby]),
+    ];
+    let mut preferences = SchedulePreferences::default();
+    preferences.breaks = BreakPreference::AtLeast;
+    preferences.minimum_break_minutes = 15;
+    preferences.minimum_break_strength = PreferenceStrength::Required;
+    let result = generate(&courses, &preferences);
+    assert_eq!(result.total_found, 0);
+    assert_eq!(
+        result.diagnostics.conflicting_pairs[0].reason,
+        ConflictReason::TravelTime
+    );
+    let analysis = schedule::analyze_empty_result(
+        &courses,
+        &ScheduleFilters::default(),
+        &preferences,
+        &result.diagnostics,
+        true,
+    );
+    assert_eq!(analysis.blockers.options.len(), 2);
+    assert_eq!(analysis.blockers.blocking_courses(), [key("A", "1")]);
+    assert_eq!(analysis.blockers.options[0].schedule_count, 2);
+    assert_eq!(analysis.suggestions.len(), 1);
+    let suggestion = &analysis.suggestions[0];
+    assert_eq!(
+        suggestion.relaxation,
+        Relaxation::Preference(PreferenceRelaxation::SoftenMinimumBreak)
+    );
+    assert_eq!(suggestion.schedule_count, 1);
+    suggestion.relaxation.apply_preferences(&mut preferences);
+    expect_sets(&generate(&courses, &preferences), &[&["A1", "B2"]]);
+}
+
+#[test]
+fn workload_filter_does_not_report_duplicate_rooms_as_a_blocked_course() {
+    let mut section = sec("A1", "A", "1", &[1], 9.0, 10.0);
+    let mut other_room = section.meetings[0].clone();
+    other_room.building_code = Some("SL".into());
+    section.meetings.push(other_room);
+    let mut preferences = SchedulePreferences::default();
+    preferences.max_minutes_per_day = Some(60);
+    let reasons = |section: &CourseSection| {
+        schedule::rejection_reasons(
+            section,
+            &ScheduleFilters::default(),
+            &preferences,
+            &HashSet::new(),
+        )
+    };
+    assert_eq!(reasons(&section), 0);
+    section.meetings[1].start = Some(600);
+    section.meetings[1].end = Some(660);
+    assert_eq!(reasons(&section), FilterReason::PrefWorkload.bit());
 }

@@ -3902,6 +3902,10 @@ fn export_ics(shell: &Rc<RefCell<Shell>>) {
         toast(shell, "Generate a schedule from a saved plan first");
         return;
     };
+    if export.is_empty() {
+        toast(shell, "No scheduled classes or final exams to export");
+        return;
+    }
     let message = match export.skipped_meetings + export.skipped_finals {
         0 => "Calendar saved".to_string(),
         n => format!("Calendar saved. {n} without usable dates left out"),
