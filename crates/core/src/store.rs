@@ -10,7 +10,7 @@ use crate::merge;
 use crate::model::{DegreePlan, UserData};
 use crate::sync::{strip_device_fields, SyncedPreferences};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -204,6 +204,41 @@ fn parse_user_value(path: &Path, value: serde_json::Value) -> Result<UserData, S
                 "{} has unknown newer version {version}",
                 path.display()
             ));
+        }
+        if version < 1 {
+            return Err(format!(
+                "{} has unsupported version {version}",
+                path.display()
+            ));
+        }
+    }
+    // Legacy local files can predate version and planRevisions. A generic
+    // object (even one with a version) must never displace the backup.
+    if !object.contains_key("plans") && !object.contains_key("degreePlans") {
+        return Err(format!("{} is not a user file", path.display()));
+    }
+    // The model supplies absent UUIDs and tolerates non-list equivalences.
+    // Neither fallback is safe for a file that may replace existing data.
+    let mut ids = HashSet::new();
+    for key in ["plans", "degreePlans"] {
+        let Some(list) = object.get(key) else {
+            continue;
+        };
+        let plans = list.as_array().ok_or_else(|| format!("Invalid {key}"))?;
+        for plan in plans {
+            let id = plan["id"]
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .ok_or_else(|| format!("Invalid plan ID in {key}"))?;
+            if id.is_nil() || !ids.insert(id) {
+                return Err(format!("Empty or duplicate plan ID in {key}"));
+            }
+            if plan
+                .get("courseEquivalences")
+                .is_some_and(|v| !v.is_array())
+            {
+                return Err("Invalid courseEquivalences list".into());
+            }
         }
     }
     let mut data: UserData = serde_json::from_value(value)
@@ -544,18 +579,27 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
 /// Replacing all user data requires a complete export. A partial object
 /// would otherwise silently clear any collections omitted from the input.
 pub fn import_snapshot(text: &str) -> Result<UserData, String> {
+    parse_snapshot(text, true)
+}
+
+fn parse_snapshot(text: &str, replace_history: bool) -> Result<UserData, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     for field in [
         "version",
         "preferences",
         "plans",
         "saved",
+        "recents",
+        "dismissedEquivalences",
         "degreePlans",
         "watchlist",
     ] {
         if value.get(field).is_none() {
             return Err(format!("Missing {field} in user data"));
         }
+    }
+    if replace_history && value.get("searchHistory").is_none() {
+        return Err("Missing searchHistory in user data".into());
     }
     parse_user_value(Path::new("user.json"), value)
 }
@@ -568,12 +612,13 @@ pub fn import_json(text: &str) -> UserData {
 
 /// Never accept identity fields from a folder, even for a newly added plan.
 fn folder_snapshot(text: &str, local: &UserData) -> Result<UserData, String> {
-    let mut data = import_snapshot(text)?;
+    let mut data = parse_snapshot(text, false)?;
     for plan in &mut data.degree_plans {
         strip_device_fields(plan);
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
             plan.student_name.clone_from(&mine.student_name);
             plan.student_id.clone_from(&mine.student_id);
+            plan.imported_from.clone_from(&mine.imported_from);
         }
     }
     data.preferences = SyncedPreferences::from_app(&data.preferences).applied(&local.preferences);
@@ -619,7 +664,7 @@ pub fn push_folder(local_dir: &Path, data: &UserData) -> Result<(), String> {
     }
     match fs::read_to_string(dir.join("user.json")) {
         Ok(text) => {
-            import_snapshot(&text)?;
+            parse_snapshot(&text, false)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
@@ -786,6 +831,7 @@ mod tests {
         let path = folder.join("user.json");
         let mut data = UserData::default();
         data.add_degree_plan(student_plan("Plan", Some(("NAME_MARKER", "ID_MARKER"))));
+        data.degree_plans[0].imported_from = Some("PDF_NAME_MARKER_ID_MARKER.pdf".into());
         data.search_history.push("PRIVATE_QUERY".into());
         data.preferences.include_student_in_export = true;
         data.preferences.folder_sync_path = Some(folder.display().to_string());
@@ -799,6 +845,8 @@ mod tests {
         for key in [
             "studentName",
             "studentId",
+            "importedFrom",
+            "PDF_NAME_MARKER_ID_MARKER.pdf",
             "NAME_MARKER",
             "ID_MARKER",
             "PRIVATE_QUERY",
@@ -815,6 +863,10 @@ mod tests {
         );
         assert!(export_json(&data, true).contains("ID_MARKER"));
         assert!(!export_json(&data, false).contains("ID_MARKER"));
+        assert!(!export_json(&data, false).contains("importedFrom"));
+        assert!(crate::sync::synced_form(&data.degree_plans[0])
+            .imported_from
+            .is_none());
         let old = dir.join("old");
         fs::hard_link(&path, &old).unwrap();
         data.degree_plans[0].name = "Edited".into();
@@ -856,6 +908,7 @@ mod tests {
         local.search_history.push("local query".into());
         local.add_degree_plan(student_plan("Original", Some(("LOCAL", "unused"))));
         local.degree_plans[0].student_id = None;
+        local.degree_plans[0].imported_from = Some("LOCAL.pdf".into());
         save_user(&dir, &local).unwrap();
         let stamp = read_stamp(&dir);
         let mut remote = UserData::default();
@@ -864,6 +917,9 @@ mod tests {
         let mut plan = student_plan("Changed", Some(("REMOTE", "REMOTE_ID")));
         plan.id = local.degree_plans[0].id;
         remote.degree_plans = vec![student_plan("New", Some(("OTHER", "OTHER_ID"))), plan];
+        for plan in &mut remote.degree_plans {
+            plan.imported_from = Some("REMOTE_ID.pdf".into());
+        }
         let path = folder.join("user.json");
         fs::write(&path, export_json(&remote, true)).unwrap();
         let time = stamp.mtime.unwrap();
@@ -876,12 +932,51 @@ mod tests {
         assert_eq!(names(&saved), ["New", "Changed"]);
         assert_eq!(saved.degree_plans[0].student_name, None);
         assert_eq!(saved.degree_plans[0].student_id, None);
+        assert_eq!(saved.degree_plans[0].imported_from, None);
+        assert_eq!(
+            saved.degree_plans[1].imported_from.as_deref(),
+            Some("LOCAL.pdf")
+        );
         assert_eq!(saved.degree_plans[1].student_name.as_deref(), Some("LOCAL"));
         assert_eq!(saved.degree_plans[1].student_id, None);
         assert_eq!(saved.search_history, local.search_history);
         local.preferences.show_weekends = true;
         assert_eq!(saved.preferences, local.preferences);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_replaced_collection_is_required_before_import() {
+        let mut local = UserData::default();
+        local.add_degree_plan(degree("Keep"));
+        local.recents.push(crate::model::RecentCourse {
+            term_code: "202710".into(),
+            key: crate::model::CourseKey::parse("CS 3000").unwrap(),
+            viewed_at: 1.0,
+        });
+        local.dismissed_equivalences.push("keep".into());
+        local.search_history.push("local".into());
+        for key in [
+            "plans",
+            "saved",
+            "watchlist",
+            "degreePlans",
+            "recents",
+            "dismissedEquivalences",
+            "searchHistory",
+        ] {
+            let mut snapshot = serde_json::to_value(UserData::default()).unwrap();
+            snapshot.as_object_mut().unwrap().remove(key);
+            let text = snapshot.to_string();
+            assert!(import_snapshot(&text).is_err(), "{key}");
+            if key == "searchHistory" {
+                let pulled = folder_snapshot(&text, &local).unwrap();
+                assert_eq!(pulled.search_history, local.search_history);
+            } else {
+                assert!(folder_snapshot(&text, &local).is_err(), "{key}");
+                assert_eq!(import_folder_json(&text, &local), local);
+            }
+        }
     }
 
     #[test]
@@ -893,6 +988,7 @@ mod tests {
         data.preferences.folder_sync_enabled = true;
         data.preferences.folder_sync_path = Some(folder.display().to_string());
         data.add_degree_plan(degree("Keep"));
+        data.create_plan("Keep schedule", "202710");
         save_user(&dir, &data).unwrap();
         let stamp = read_stamp(&dir);
         let path = folder.join("user.json");
@@ -900,16 +996,40 @@ mod tests {
         invalid["plans"] = serde_json::json!([false]);
         let mut future = serde_json::to_value(&data).unwrap();
         future["version"] = 99.into();
-        for bad in [
-            "",
-            "{",
-            "null",
-            "[]",
-            "{}",
-            r#"{"unrelated":true}"#,
-            &invalid.to_string(),
-            &future.to_string(),
-        ] {
+        let mut bad_snapshots = vec![invalid.to_string(), future.to_string()];
+        for key in ["degreePlans", "plans"] {
+            let valid = serde_json::to_value(&data).unwrap();
+            for id in [
+                serde_json::Value::Null,
+                "bad".into(),
+                uuid::Uuid::nil().to_string().into(),
+            ] {
+                let mut snapshot = valid.clone();
+                snapshot[key][0]["id"] = id;
+                bad_snapshots.push(snapshot.to_string());
+            }
+            let mut missing = valid.clone();
+            missing[key][0].as_object_mut().unwrap().remove("id");
+            bad_snapshots.push(missing.to_string());
+            let mut duplicate = valid.clone();
+            duplicate[key]
+                .as_array_mut()
+                .unwrap()
+                .push(valid[key][0].clone());
+            bad_snapshots.push(duplicate.to_string());
+        }
+        let mut empty_plan = serde_json::to_value(&data).unwrap();
+        empty_plan["degreePlans"] = serde_json::json!([{}]);
+        bad_snapshots.push(empty_plan.to_string());
+        let mut invalid_list = serde_json::to_value(&data).unwrap();
+        invalid_list["degreePlans"][0]["courseEquivalences"] = true.into();
+        bad_snapshots.push(invalid_list.to_string());
+        let invalid_json = ["", "{", "null", "[]", "{}", r#"{"unrelated":true}"#];
+        for bad in invalid_json
+            .into_iter()
+            .chain(bad_snapshots.iter().map(String::as_str))
+        {
+            assert!(import_snapshot(bad).is_err());
             fs::write(&path, bad).unwrap();
             set_mtime(&path, stamp.mtime.unwrap() + Duration::from_secs(10));
             assert!(pull_folder(&data, &stamp).is_err());
@@ -1342,10 +1462,12 @@ mod tests {
     #[test]
     fn failed_backup_rename_leaves_primary_intact_and_cleans_up() {
         let dir = temp_dir("blocked-backup");
-        fs::write(dir.join("user.json"), "{}").unwrap();
+        let legacy = br#"{"degreePlans":[]}"#;
+        fs::write(dir.join("user.json"), legacy).unwrap();
+        assert_eq!(load_user_checked(&dir).unwrap(), UserData::default());
         fs::create_dir(dir.join("user.json.bak")).unwrap();
         assert!(save_user(&dir, &UserData::default()).is_err());
-        assert_eq!(fs::read(dir.join("user.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(dir.join("user.json")).unwrap(), legacy);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1364,6 +1486,9 @@ mod tests {
             b"\xff",
             b"null",
             b"[]",
+            b"{}",
+            br#"{"unrelated":true}"#,
+            br#"{"version":1,"other":[]}"#,
             br#"{"version":"1"}"#,
             br#"{"version":99}"#,
             br#"{"degreePlans":[false]}"#,
@@ -1385,9 +1510,15 @@ mod tests {
         assert_eq!(load_user(&dir), UserData::default());
         assert!(load_with_warning(&dir).1.is_none());
         fs::write(&path, "{").unwrap();
-        fs::write(dir.join("user.json.bak"), "[]").unwrap();
-        assert_eq!(load_user(&dir), UserData::default());
-        assert!(load_with_warning(&dir).1.is_some());
+        for bad in ["[]", "{}", r#"{"unrelated":true}"#] {
+            fs::write(dir.join("user.json.bak"), bad).unwrap();
+            let (stamp, warning) = load_with_warning(&dir);
+            assert_eq!(stamp.baseline, UserData::default());
+            assert!(warning.unwrap().contains("or its backup"));
+            assert!(save_merging(&dir, &data, &stamp).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+            assert_eq!(fs::read_to_string(dir.join("user.json.bak")).unwrap(), bad);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

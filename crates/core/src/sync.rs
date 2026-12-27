@@ -123,6 +123,7 @@ pub fn merge_preferences(
 pub fn strip_device_fields(plan: &mut DegreePlan) {
     plan.student_name = None;
     plan.student_id = None;
+    plan.imported_from = None;
 }
 
 pub fn strip_watch_checks(item: &mut WatchItem) {
@@ -1187,6 +1188,7 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
                 if local.id == plan.id {
                     plan.student_name.clone_from(&local.student_name);
                     plan.student_id.clone_from(&local.student_id);
+                    plan.imported_from.clone_from(&local.imported_from);
                 }
             }
             Entity::DegreePlan(plan)
