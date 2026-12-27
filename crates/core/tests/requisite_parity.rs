@@ -195,9 +195,10 @@ fn subject_lookup_matches_encoded_and_decomposed_names_before_campus_fallback() 
         banner::corequisites(&html, &subjects).unwrap().summary(),
         "SPAN 101M and CAMP 102M and Unknown Subject - MMC 103M"
     );
+    assert_eq!(subjects.code("Estudios de España - abc"), "CAMP");
     assert_eq!(
-        subjects.code("Estudios de España - abc"),
-        "Estudios de España - abc"
+        subjects.code("Estudios de España - mmc"),
+        "Estudios de España - mmc"
     );
     assert_eq!(subjects.code("Estudios de Espana"), "Estudios de Espana");
 }
