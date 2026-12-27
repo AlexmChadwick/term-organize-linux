@@ -85,6 +85,8 @@ pub struct FileStamp {
     pub baseline: UserData,
     pub hash: String,
     pub mtime: Option<SystemTime>,
+    /// The rename succeeded, but the directory could not be flushed.
+    pub durability_warning: Option<&'static str>,
 }
 
 impl FileStamp {
@@ -93,6 +95,7 @@ impl FileStamp {
             baseline: UserData::default(),
             hash: String::new(),
             mtime: None,
+            durability_warning: None,
         }
     }
 }
@@ -119,6 +122,7 @@ pub fn load_with_warning(dir: &Path) -> (FileStamp, Option<&'static str>) {
         baseline: disk.data.unwrap_or_default(),
         hash: disk.hash,
         mtime: disk.mtime,
+        durability_warning: None,
     };
     if !disk.unreadable {
         return (stamp, None);
@@ -263,7 +267,7 @@ pub(crate) fn save_user_locked(dir: &Path, data: &UserData) -> Result<(), String
     let mut data = data.clone();
     keep_one_primary(&mut data);
     bump_plan_revisions(&mut data, &previous);
-    commit_user(dir, &data).map(|_| ())
+    commit_user(dir, &data)?.1.confirm()
 }
 
 /// Save `local` into `dir`. When the file changed since `stamp`, plans edited on
@@ -310,6 +314,7 @@ pub fn fold_external(
                 baseline: disk_data,
                 hash: disk.hash,
                 mtime: disk.mtime,
+                durability_warning: None,
             },
         )));
     }
@@ -321,50 +326,30 @@ fn save_merging_locked(
     local: &UserData,
     stamp: &FileStamp,
 ) -> Result<(UserData, FileStamp), String> {
-    let mut last_error = String::from("could not read user.json");
-    for _ in 0..3 {
-        let disk = match inspect(dir) {
-            Ok(disk) => disk,
-            Err(error) => {
-                last_error = error;
-                continue;
-            }
-        };
-        if disk.unreadable {
-            return Err(
-                "user.json on disk is not valid JSON, so it was left unchanged".to_string(),
-            );
-        }
-        let changed = match &disk.data {
-            None => !stamp.hash.is_empty(),
-            Some(data) => file_changed(stamp, &disk.hash, disk.mtime, &data.plan_revisions),
-        };
-        let mut data = local.clone();
-        if changed {
-            if let Some(disk_data) = &disk.data {
-                data = merge::merge(&stamp.baseline, local, disk_data);
-            }
-        }
-        keep_one_primary(&mut data);
-        let previous = disk.data.clone().unwrap_or_default();
-        bump_plan_revisions(&mut data, &previous);
-        let bytes = match commit_user(dir, &data) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                last_error = error;
-                continue;
-            }
-        };
-        return Ok((
-            data.clone(),
-            FileStamp {
-                baseline: data,
-                hash: sha256_hex(&bytes),
-                mtime: file_mtime(&dir.join("user.json")),
-            },
-        ));
+    let disk = inspect(dir)?;
+    if disk.unreadable {
+        return Err("user.json on disk is not valid JSON, so it was left unchanged".into());
     }
-    Err(last_error)
+    let mut data = match &disk.data {
+        Some(previous) if file_changed(stamp, &disk.hash, disk.mtime, &previous.plan_revisions) => {
+            merge::merge(&stamp.baseline, local, previous)
+        }
+        _ => local.clone(),
+    };
+    keep_one_primary(&mut data);
+    bump_plan_revisions(&mut data, &disk.data.unwrap_or_default());
+    // Never retry the whole transaction after publication. The previous
+    // primary is already the backup, even when directory sync failed.
+    let (bytes, published) = commit_user(dir, &data)?;
+    Ok((
+        data.clone(),
+        FileStamp {
+            baseline: data,
+            hash: sha256_hex(&bytes),
+            mtime: file_mtime(&dir.join("user.json")),
+            durability_warning: published.warning,
+        },
+    ))
 }
 
 struct DiskFile {
@@ -401,9 +386,43 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_PRIMARY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Debug)]
+struct Published {
+    warning: Option<&'static str>,
+}
+
+impl Published {
+    fn flush(dir: &Path, _name: &str) -> Self {
+        let sync = || {
+            #[cfg(test)]
+            if _name == "user.json" && FAIL_PRIMARY_SYNC.replace(false) {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            fs::File::open(dir)?.sync_all()
+        };
+        Self {
+            warning: sync().err().map(|_| {
+                "File replaced, but the directory could not be synced. Changes may be lost after a crash."
+            }),
+        }
+    }
+
+    fn confirm(self) -> Result<(), String> {
+        match self.warning {
+            Some(message) => Err(message.into()),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Publish a complete file by renaming within its destination directory.
 /// Each writer owns its temporary file, even when syncing across processes.
-fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Published> {
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -419,27 +438,33 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(tmp);
     }
     result?;
-    fs::File::open(dir)?.sync_all()
+    Ok(Published::flush(dir, name))
 }
 
-fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
+fn commit_user(dir: &Path, data: &UserData) -> Result<(Vec<u8>, Published), String> {
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(data).map_err(|error| error.to_string())?;
     let bytes = text.into_bytes();
     let path = dir.join("user.json");
     match fs::read(&path) {
-        Ok(previous) => {
-            atomic_write(dir, "user.json.bak", &previous).map_err(|error| error.to_string())?
+        Ok(previous) if previous == bytes => {
+            return Ok((bytes, Published::flush(dir, "user.json")));
         }
+        Ok(previous) => atomic_write(dir, "user.json.bak", &previous)
+            .map_err(|error| error.to_string())?
+            .confirm()?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    atomic_write(dir, "user.json", &bytes).map_err(|error| error.to_string())?;
-    let written = std::fs::read(&path).map_err(|error| error.to_string())?;
-    if written != bytes {
-        return Err("user.json changed while it was being saved".to_string());
+    let mut published = atomic_write(dir, "user.json", &bytes).map_err(|error| error.to_string())?;
+    match fs::read(&path) {
+        Ok(written) if written != bytes => {
+            return Err("user.json changed while it was being saved".to_string());
+        }
+        Err(_) => published.warning = Some("File replaced, but user.json could not be verified."),
+        Ok(_) => {}
     }
-    Ok(bytes)
+    Ok((bytes, published))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -677,7 +702,9 @@ pub fn push_folder(local_dir: &Path, data: &UserData) -> Result<(), String> {
         SyncedPreferences::from_app(&data.preferences).applied(&Default::default());
     shared.search_history.clear();
     let bytes = serde_json::to_vec_pretty(&shared).map_err(|e| e.to_string())?;
-    atomic_write(&dir, "user.json", &bytes).map_err(|e| e.to_string())
+    atomic_write(&dir, "user.json", &bytes)
+        .map_err(|e| e.to_string())?
+        .confirm()
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -1456,6 +1483,31 @@ mod tests {
             }
         });
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_directory_sync_adopts_published_import_without_rotating_twice() {
+        let dir = temp_dir("post-rename");
+        let mut before = UserData::default();
+        before.add_degree_plan(degree("Previous"));
+        save_user(&dir, &before).unwrap();
+        let old = fs::read(dir.join("user.json")).unwrap();
+        let mut imported = UserData::default();
+        imported.add_degree_plan(degree("Imported"));
+        let stamp = read_stamp(&dir);
+
+        FAIL_PRIMARY_SYNC.set(true);
+        let (saved, next) = save_merging(&dir, &imported, &stamp).unwrap();
+        assert!(next.durability_warning.is_some());
+        assert_eq!(names(&saved), ["Imported"]);
+        assert_eq!(saved, load_user_checked(&dir).unwrap());
+        assert_eq!(next.baseline, saved);
+        assert_eq!(next.hash, read_stamp(&dir).hash);
+        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), old);
+        let (_, retried) = save_merging(&dir, &saved, &next).unwrap();
+        assert!(retried.durability_warning.is_none());
+        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), old);
         fs::remove_dir_all(dir).unwrap();
     }
 

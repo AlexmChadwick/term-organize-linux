@@ -248,6 +248,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         match store::save_merging(&dir, &data, &stamp) {
             Ok((saved, next)) => {
                 data = saved;
+                warning = next.durability_warning.or(warning);
                 stamp = next;
             }
             Err(_) => {
@@ -4875,6 +4876,12 @@ fn persist(state: &mut State) -> bool {
         Ok((data, stamp)) => {
             state.data = data;
             state.stamp = stamp;
+            if let Some(message) = state.stamp.durability_warning {
+                if let Some(overlay) = state.save_notices.upgrade() {
+                    overlay.add_toast(adw::Toast::new(message));
+                }
+                return true;
+            }
             if store::push_folder(&dir, &state.data).is_err() {
                 if let Some(overlay) = state.save_notices.upgrade() {
                     overlay.add_toast(adw::Toast::new(
