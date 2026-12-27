@@ -388,8 +388,20 @@ fn old_files_take_the_default_and_a_refresh_clamps_a_saved_choice() {
 }
 
 #[test]
+fn view_plan_hour_labels_use_exact_credit_values() {
+    use termorganize_core::degree_format::{hours_label, parse_course_line};
+
+    assert_eq!(hours_label(1.0), "(1.0 Hour)");
+    assert_eq!(hours_label(1.0000000001), "(1.0 Hours)");
+    assert_eq!(hours_label(-0.0), "(-0.0 Hours)");
+    let row = parse_course_line("CS 8982 (-0.0 Hours) Readings").unwrap();
+    assert!(row.credits.is_sign_negative());
+    assert!(parse_course_line("CS 8982 (-1.0 Hours) Readings").is_none());
+}
+
+#[test]
 fn view_plan_preserves_repeated_rows_and_their_chosen_hours() {
-    use termorganize_core::degree_format::{hours_label, parse, pdf, pdf_text, text};
+    use termorganize_core::degree_format::{normalize_line, parse, pdf, pdf_text, text};
 
     let input = "Plan Name: Readings\nStudent: TEST_NAME\nStudentID: TEST_ID\n\
                  Completed Courses:\nCS 8982 (0.5 Hours) Readings\n\
@@ -403,10 +415,15 @@ fn view_plan_preserves_repeated_rows_and_their_chosen_hours() {
     let second = data.degree_plans[0].terms[0].courses[1].id;
     planlogic::set_chosen_credits(&mut data, CreditEdit::DegreeRow(second), 3.0);
     let plan = &data.degree_plans[0];
-    assert_eq!(hours_label(1.01), "(1.0 Hours)");
     assert!(text(plan, 0, false).contains("Fall  2027 (12.0 Hours)"));
 
     let check = |output: &str| {
+        // Parsing recomputes this total from the rows and ignores the printed number.
+        let header = output
+            .lines()
+            .map(normalize_line)
+            .find(|line| line.starts_with("Fall "));
+        assert_eq!(header.as_deref(), Some("Fall 2027 (12.0 Hours)"));
         let result = parse(output, None).unwrap();
         assert!(
             result.skipped_lines.is_empty(),

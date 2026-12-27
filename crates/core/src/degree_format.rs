@@ -99,9 +99,14 @@ pub fn parse_term_header(line: &str) -> Option<DegreePlanTerm> {
 }
 
 pub fn parse_course_line(line: &str) -> Option<DegreePlanCourse> {
-    let re = regex::Regex::new(r"(?i)^(.+?)\s*\(\s*(\d+(?:\.\d+)?)\s*Hours?\s*\)\s*(.*)$").unwrap();
+    let re =
+        regex::Regex::new(r"(?i)^(.+?)\s*\(\s*(-?\d+(?:\.\d+)?)\s*Hours?\s*\)\s*(.*)$").unwrap();
     let cap = re.captures(line)?;
     let credits: f64 = cap[2].parse().ok()?;
+    // Signed zero can appear in an exported row. Negative credits are invalid.
+    if credits < 0.0 {
+        return None;
+    }
     let code = cap[1].trim();
     let title = cap[3].trim().to_string();
     if let Some(key) = parse_course_code(code) {
@@ -227,7 +232,6 @@ fn blank_none(s: &str) -> Option<String> {
 }
 
 pub fn hours_label(credits: f64) -> String {
-    let credits = if credits == 0.0 { 0.0 } else { credits };
     let word = if credits == 1.0 { "Hour" } else { "Hours" };
     format!("({credits:.1} {word})")
 }
