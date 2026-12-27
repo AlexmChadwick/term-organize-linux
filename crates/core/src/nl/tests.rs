@@ -302,11 +302,13 @@ fn class_and_hour_caps_count_as_one_setting() {
 
 #[test]
 fn avoided_times_win_without_overwriting_other_preferences() {
+    let base = existing_survey();
     let draft = interpret("I like mornings but avoid early mornings and prefer evenings").unwrap();
-    let p = draft.applied(&SchedulePreferences::default());
-    assert_eq!(p.band(TimeBand::EarlyMorning), TimePreference::Avoid);
-    assert_eq!(p.band(TimeBand::Morning), TimePreference::Prefer);
-    assert_eq!(p.band(TimeBand::Evening), TimePreference::Prefer);
+    let mut expected = base.clone();
+    expected.set_band(TimeBand::EarlyMorning, TimePreference::Avoid);
+    expected.set_band(TimeBand::Morning, TimePreference::Prefer);
+    expected.set_band(TimeBand::Evening, TimePreference::Prefer);
+    assert_eq!(draft.applied(&base), expected);
     assert_eq!(draft.filled_count(), 2);
     let draft = interpret("No mornings, prefer afternoons, avoid nights").unwrap();
     assert_eq!(draft.preferred_times, Some(vec![DraftTime::Afternoon]));
@@ -325,6 +327,34 @@ fn avoided_times_win_without_overwriting_other_preferences() {
 }
 
 #[test]
+fn coordinated_bands_inherit_avoidance_and_ignore_work_hours() {
+    let mut base = existing_survey();
+    base.set_band(TimeBand::Evening, TimePreference::Prefer);
+    let mut expected = base.clone();
+    for band in [TimeBand::EarlyMorning, TimeBand::Morning, TimeBand::Evening] {
+        expected.set_band(band, TimePreference::Avoid);
+    }
+    for text in [
+        "Avoid mornings and evenings",
+        "Avoid mornings, evenings, and nights",
+        "Avoid mornings or evenings but prefer midday",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
+    }
+    assert!(matches!(
+        interpret("I work nights"),
+        Err(InterpretError::NothingFound)
+    ));
+    for text in [
+        "I work nights, hybrid classes",
+        "I work nights and evenings and prefer midday",
+        "Practice on Monday mornings, hybrid classes",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&base), base, "{text}");
+    }
+}
+
+#[test]
 fn survey_options_and_seat_polarity() {
     let draft =
         interpret("I want fewer days, time to walk, hybrid classes and no waitlists").unwrap();
@@ -340,4 +370,35 @@ fn survey_options_and_seat_polarity() {
     assert_eq!(draft.breaks, Some(DraftBreaks::AvoidBackToBack));
     assert_eq!(draft.format, Some(DraftFormat::InPerson));
     assert_eq!(draft.seats, Some(DraftSeats::WaitlistOk));
+}
+
+#[test]
+fn waitlists_require_a_clear_choice() {
+    let open_only = existing_survey();
+    let mut waitlists = open_only.clone();
+    waitlists.seats = SeatPolicy::WaitlistOk;
+    for text in [
+        "Avoid wait lists",
+        "Don't include wait-lists",
+        "I'm not okay with waitlists",
+        "Waitlists are not fine",
+        "Only sections with open seats",
+        "Open seats only",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&waitlists), open_only, "{text}");
+    }
+    for text in [
+        "Waitlists are fine if no open seats",
+        "If no open seats, wait lists are OK",
+        "I'm okay with a wait-list",
+        "I don't mind waitlists",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&open_only), waitlists, "{text}");
+    }
+    for text in ["Waitlists", "Check the wait list", "No open seats"] {
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.seats, None, "{text}");
+        assert_eq!(draft.applied(&waitlists), waitlists);
+        assert_eq!(draft.applied(&open_only), open_only);
+    }
 }

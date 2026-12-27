@@ -643,10 +643,40 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
 fn time_bands(text: &str, draft: &mut PreferencesDraft) {
     use DraftTime::*;
     static BAND: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:(avoid|no|not a|dislike|don't want|don’t want) |(?:prefer|like|love) )?(early mornings?|morning person|mornings?|midday|afternoons?|evenings?|night owl|nights?)\b").unwrap()
+        Regex::new(concat!(
+            r"\b(?:(?:(avoid|no|not a|dislike|(?:don['’]t|do not) (?:want|like))",
+            r"|(prefer|like|love|want))\s+)?",
+            r"(early mornings?|morning person|mornings?|midday|afternoons?|evenings?|night owl|nights?)\b",
+        ))
+        .unwrap()
     });
+    let mut previous_end = 0;
+    let mut intent = TimePreference::Okay;
     for m in BAND.captures_iter(text) {
-        let bands: &[DraftTime] = match &m[2] {
+        let phrase = m.get(0).unwrap();
+        let between = text[previous_end..phrase.start()].trim();
+        previous_end = phrase.end();
+        let band = &m[3];
+        // Carry the intent across a list, but don't turn incidental mentions
+        // like "I work nights" or "before 10 in the morning" into preferences.
+        intent = if m.get(1).is_some() {
+            TimePreference::Avoid
+        } else if m.get(2).is_some() || matches!(band, "morning person" | "night owl") {
+            TimePreference::Prefer
+        } else if matches!(between, "and" | "or" | "&" | "," | ", and" | ", or") {
+            intent
+        } else if band.ends_with('s') && (between.is_empty() || between.ends_with([',', ';', '.']))
+        {
+            TimePreference::Prefer
+        } else {
+            TimePreference::Okay
+        };
+        let target = match intent {
+            TimePreference::Avoid => &mut draft.avoided_times,
+            TimePreference::Prefer => &mut draft.preferred_times,
+            TimePreference::Okay => continue,
+        };
+        let bands: &[DraftTime] = match band {
             "early morning" | "early mornings" => &[EarlyMorning],
             "morning person" | "mornings" => &[EarlyMorning, Morning],
             "morning" => &[Morning],
@@ -655,16 +685,6 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
             "evening" | "evenings" => &[Evening],
             "night owl" => &[Afternoon, Evening, Night],
             _ => &[Night],
-        };
-        // A time qualifier like "before 10 in the morning" is not a preference.
-        if m[0] == m[2] && !m[2].ends_with('s') && !matches!(&m[2], "morning person" | "night owl")
-        {
-            continue;
-        }
-        let target = if m.get(1).is_some() {
-            &mut draft.avoided_times
-        } else {
-            &mut draft.preferred_times
         };
         let times = target.get_or_insert_with(Vec::new);
         for band in bands {
@@ -675,10 +695,51 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
     }
 }
 
+fn seat_policy(text: &str) -> Option<DraftSeats> {
+    const WAIT: &str = r"wait[-\s]?lists?";
+    const OK: &str = r"(?:ok(?:ay)?|fine|acceptable|allowed)";
+    static REJECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?x)\b(?:
+                (?:no|avoid|skip|exclude|without
+                  |(?:don['’]t|do\s+not)\s+(?:want|allow|accept|include)
+                  |not\s+{OK}\s+with)\s+(?:(?:any|a|the)\s+)?{WAIT}
+              | {WAIT}\s+(?:(?:are|is)\s+)?not\s+{OK}
+            )\b"
+        ))
+        .unwrap()
+    });
+    static ACCEPT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?x)\b(?:
+                {WAIT}\s+(?:(?:are|is)\s+)?{OK}
+              | (?:{OK}\s+with|allow|accept|include|(?:don['’]t|do\s+not)\s+mind)
+                \s+(?:(?:a|the)\s+)?{WAIT}
+            )\b"
+        ))
+        .unwrap()
+    });
+    static OPEN_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:(?:only|need|require|want) (?:(?:classes|sections) with )?open seats?|open seats? (?:only|required))\b|^open seats?\.?$").unwrap()
+    });
+    // "If no open seats" can qualify an acceptance. A mere mention of
+    // waitlists or seat availability should leave the survey alone.
+    if REJECT.is_match(text) {
+        Some(DraftSeats::OpenSeatsOnly)
+    } else if ACCEPT.is_match(text) {
+        Some(DraftSeats::WaitlistOk)
+    } else if OPEN_ONLY.is_match(text) {
+        Some(DraftSeats::OpenSeatsOnly)
+    } else {
+        None
+    }
+}
+
 fn extract(text: &str) -> PreferencesDraft {
     let lower = text.to_ascii_lowercase();
     let mut draft = PreferencesDraft {
         days_off: days_off(&lower),
+        seats: seat_policy(&lower),
         ..Default::default()
     };
     time_limits(&lower, &mut draft);
@@ -705,17 +766,6 @@ fn extract(text: &str) -> PreferencesDraft {
         draft.format = Some(DraftFormat::Hybrid);
     } else if lower.contains("in person") || lower.contains("in-person") {
         draft.format = Some(DraftFormat::InPerson);
-    }
-    if ["no waitlist", "no wait list", "no wait-list", "open seat"]
-        .iter()
-        .any(|cue| lower.contains(cue))
-    {
-        draft.seats = Some(DraftSeats::OpenSeatsOnly);
-    } else if lower.contains("waitlist")
-        || lower.contains("wait list")
-        || lower.contains("wait-list")
-    {
-        draft.seats = Some(DraftSeats::WaitlistOk);
     }
     let blocks = find_blocks(text, &lower);
     draft.blocked_times = (!blocks.is_empty()).then_some(blocks);
