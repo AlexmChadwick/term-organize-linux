@@ -12,7 +12,7 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account or collect analytics. Schedules, degree plans, and the watchlist stay on this computer unless you export them or enable folder sync. A degree-audit PDF can contain a student name and ID, and its filename can identify the student. Folder sync always excludes these three fields. Exports omit them by default. Turning on "Include student name and ID in exports" also includes the source PDF filename in JSON exports. The local MCP server does not return these fields.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
@@ -77,7 +77,9 @@ Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog
 
 Each local save keeps the previous file in `user.json.bak`. If the app cannot decode `user.json`, it warns you and shows the backup when available. Changes cannot be saved while the file is invalid. Close the app and MCP server, preserve both files, then restore a known good copy as `user.json`. For a newer file version, use a compatible app version.
 
-Choose a separate sync folder and apply the folder path. On launch, a newer complete folder snapshot replaces local collections. Student names and IDs are restored only from local degree plans with matching IDs. Search history, folder settings and the export opt-in stay local. If the folder file is invalid or from a newer version, sync leaves it alone until you repair or move it.
+In Settings, choose a separate folder, apply the path, and enable sync. Connecting to an existing folder combines its plans with yours before saving. If the same plan has different edits, the app keeps the folder version and a separate local edit marked "(edited in app)". On later launches a newer, complete folder snapshot replaces local collections. Only matching local degree plans supply student fields and PDF filenames. Search history, folder settings and the export opt-in stay local.
+
+If the folder changes while you work, the app keeps your local save and leaves the other writer's file alone. Turn sync off and back on to combine the files again. An invalid or newer-format snapshot must be repaired or moved before the app will sync with it. If the app warns that it replaced a file but could not sync the directory, the change is visible but might be lost after a crash. Keep the backup until you have verified the change.
 
 ## Commands
 
