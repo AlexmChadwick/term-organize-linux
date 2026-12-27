@@ -609,8 +609,8 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     if description.graphemes(true).nth(MAX_DESCRIPTION).is_some() {
         return Err(InterpretError::TooLong);
     }
-    let mut draft = extract(description);
-    draft = draft.grounded(description);
+    let wishes = without_weekday_limits(description);
+    let draft = extract(&wishes).grounded(&wishes);
     if draft.is_empty() {
         return Err(InterpretError::NothingFound);
     }
@@ -730,9 +730,28 @@ const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\
 // A word boundary alone can end a match inside a malformed clock such as 5:30:10.
 const CLOCK_END: &str = r"(?:$|[^\w:.]|\.(?:$|[^\w:]))";
 const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
+const END_CUE: &str =
+    "done by|out by|end by|finish by|before the end|no classes after|nothing after|no later than";
+const START_CUE: &str = "before|no earlier than|start after";
 
 fn day_list() -> String {
     format!(r"{DAY}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*){DAY})*")
+}
+
+// The survey's start and finish limits apply to every day. Skip a weekday-specific
+// limit as a unit so it cannot also turn into a whole day off or affect firmness.
+fn without_weekday_limits(text: &str) -> std::borrow::Cow<'_, str> {
+    static SCOPED: LazyLock<Regex> = LazyLock::new(|| {
+        let days = day_list();
+        let limit = format!(
+            r"(?:no class(?:es)?\s+|nothing\s+)?(?:{START_CUE}|{END_CUE}|after)\s+{CLOCK}\.?"
+        );
+        Regex::new(&format!(
+            r"(?i)\b(?:(?:(?:no class(?:es)?(?: on)?|nothing on|no|free|skip|on)\s+)?{days},?\s+{limit}|{limit}\s+(?:on\s+)?{days})"
+        ))
+        .unwrap()
+    });
+    SCOPED.replace_all(text, " ")
 }
 
 fn weekdays(text: &str) -> Vec<DraftWeekday> {
@@ -752,7 +771,8 @@ fn days_off(text: &str) -> Option<Vec<DraftWeekday>> {
         let days = day_list();
         Regex::new(&format!(
             r"\b(?:no class(?:es)?(?: on)?|nothing on|skip|no|free)\s+({days})|({days})\s+(?:off|free|without classes|(?:so )?i (?:need|want) (?:them )?off)\b"
-        )).unwrap()
+        ))
+        .unwrap()
     });
     let mut days = Vec::new();
     for m in OFF.captures_iter(text) {
@@ -768,8 +788,9 @@ fn days_off(text: &str) -> Option<Vec<DraftWeekday>> {
 fn time_limits(text: &str, draft: &mut PreferencesDraft) {
     static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"\b(?:(done by|out by|end by|finish by|before the end|no classes after|nothing after|no later than)|before|no earlier than|start after)\s+({CLOCK}){CLOCK_END}"
-        )).unwrap()
+            r"\b(?:({END_CUE})|{START_CUE})\s+({CLOCK}){CLOCK_END}"
+        ))
+        .unwrap()
     });
     for m in LIMIT.captures_iter(text) {
         let Some(mut minutes) = minutes_from_clock(&m[2]) else {

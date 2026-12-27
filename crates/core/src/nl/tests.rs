@@ -183,13 +183,38 @@ fn only_explicit_days_off_are_selected() {
 }
 
 #[test]
+fn weekday_limits_do_not_change_global_limits_or_days_off() {
+    let base = existing_survey();
+    for text in [
+        "No classes on Mondays before 10",
+        "No classes on Mondays and Wednesdays after 5pm",
+        "On Tuesdays, nothing before 9",
+        "No classes before 10 on Thursdays",
+        "out by 5 a.m. on Monday",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+    let draft = interpret("No classes on Mondays before 10, Fridays off and done by 5").unwrap();
+    let p = draft.applied(&base);
+    assert_eq!(p.earliest_start, base.earliest_start);
+    assert_eq!(p.days_off, DaySet::FRIDAY);
+    assert_eq!(p.days_off_strength, PreferenceStrength::Preferred);
+    assert_eq!(p.latest_end.unwrap().minutes, 1020);
+}
+
+#[test]
 fn end_times_keep_explicit_clocks_and_infer_afternoon() {
     for (text, end) in [
         ("done by 5", "17:00"),
         ("Done by 5:3", "17:03"),
         ("Done by 5:3 a.m.", "05:03"),
         ("finish by 5:30 and lunch", "17:30"),
-        ("out by 5 a.m. on Monday", "05:00"),
+        ("out by 5 a.m.", "05:00"),
         ("end by 05:00", "05:00"),
         ("no classes after 6 p.m. please", "18:00"),
         ("nothing after noon", "12:00"),
