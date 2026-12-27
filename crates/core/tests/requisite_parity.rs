@@ -272,3 +272,54 @@ fn reverse_links_are_sorted_distinct_direct_prerequisites_for_every_copy() {
     }
     assert_eq!(input.courses[2].postreqs, [key("CS 4000")]);
 }
+
+#[test]
+fn leads_to_checks_all_paths_and_counts_placement_as_an_alternative() {
+    use termorganize_core::index::PrerequisiteRole::{Option, Required, Unknown};
+    let input = catalog(json!([
+        {"subject":"CS","number":"1000","title":"Intro",
+         "postreqs":[{"subject":"CS","number":"9999"},{"subject":"CS","number":"2000"},
+                     {"subject":"CS","number":"4000"},{"subject":"CS","number":"3000"},
+                     {"subject":"CS","number":"5000"},{"subject":"CS","number":"6000"}]},
+        {"subject":"CS","number":"2000","title":"Placement route",
+         "prereqs":{"or":[{"s":"CS","n":"1000"},{"test":"Placement","score":90}]}},
+        {"subject":"CS","number":"3000","title":"Either route needs Intro",
+         "prereqs":{"or":[{"and":[{"s":"CS","n":"1000"},{"s":"CS","n":"1200"}]},
+                          {"and":[{"s":"CS","n":"1300"},{"s":"CS","n":"1000"}]}]}},
+        {"subject":"CS","number":"4000","title":"Empty path drops out",
+         "prereqs":{"or":[{"s":"CS","n":"1000"},{"and":[]}]}},
+        {"subject":"CS","number":"5000","title":"Alternative path",
+         "prereqs":{"or":[{"and":[{"s":"CS","n":"1000"},{"s":"CS","n":"1200"}]},
+                          {"s":"CS","n":"1300"}]}},
+        {"subject":"CS","number":"6000","title":"Stale link",
+         "prereqs":{"s":"CS","n":"2000"}}
+    ]));
+    let index = CatalogIndex::build(input);
+    let roles = |code| {
+        index
+            .dependents(&key(code))
+            .into_iter()
+            .map(|d| (d.key.number, d.role, d.is_offered))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        roles("CS 1000"),
+        [
+            ("4000".to_string(), Required, true),
+            ("3000".to_string(), Required, true),
+            ("2000".to_string(), Option, true),
+            ("5000".to_string(), Option, true),
+            ("6000".to_string(), Unknown, true),
+            ("9999".to_string(), Unknown, false),
+        ]
+    );
+    // No catalog row exists for this prerequisite, so scan the term's courses.
+    assert_eq!(
+        roles("CS 1200"),
+        [
+            ("3000".to_string(), Option, true),
+            ("5000".to_string(), Option, true),
+        ]
+    );
+    assert!(roles("CS 8000").is_empty());
+}

@@ -1340,17 +1340,7 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
         root.append(&heading_label("Corequisites"));
         root.append(&gap::requisite_block(shell, coreq, "Corequisites"));
     }
-    if !course.postreqs.is_empty() {
-        root.append(&heading_label("Leads to"));
-        root.append(&selectable(
-            &course
-                .postreqs
-                .iter()
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
+    gap::append_dependents(shell, &root, key);
     root.append(&heading_label(&format!("{} sections", sections.len())));
     let header = gtk::ScrolledWindow::builder()
         .child(&root)

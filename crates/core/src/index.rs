@@ -125,6 +125,37 @@ pub struct BuildingSummary {
     pub rooms: Vec<RoomSchedule>,
 }
 
+/// The role of the course being viewed in a dependent's prerequisites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrerequisiteRole {
+    Required,
+    Option,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CourseDependent {
+    pub key: CourseKey,
+    pub role: PrerequisiteRole,
+    pub is_offered: bool,
+}
+
+fn prerequisite_role(requisite: &Requisite, key: &CourseKey) -> PrerequisiteRole {
+    let Some(tree) = crate::outline::normalized(requisite) else {
+        return PrerequisiteRole::Unknown;
+    };
+    // A course is required exactly when taking every other course and
+    // passing every placement test still leaves the expression unmet.
+    let mut others: std::collections::HashSet<_> = tree.referenced_courses().into_iter().collect();
+    if !others.remove(key) {
+        PrerequisiteRole::Unknown
+    } else if tree.is_satisfied(&others, true) {
+        PrerequisiteRole::Option
+    } else {
+        PrerequisiteRole::Required
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CatalogIndex {
     pub catalog: TermCatalog,
@@ -279,6 +310,46 @@ impl CatalogIndex {
     pub fn course(&self, key: &CourseKey) -> Option<&Course> {
         self.courses_by_key.get(key)
     }
+    /// "Leads to" on both listed and unlisted course pages. Keep the catalog
+    /// order within each role, with available courses first.
+    pub fn dependents(&self, key: &CourseKey) -> Vec<CourseDependent> {
+        let keys = match self.course(key) {
+            Some(course) => course.postreqs.clone(),
+            None => {
+                let mut keys: Vec<_> = self
+                    .courses
+                    .iter()
+                    .filter(|course| {
+                        course
+                            .prereqs
+                            .as_ref()
+                            .is_some_and(|req| req.any_course(&|k| k == key))
+                    })
+                    .map(Course::key)
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                keys
+            }
+        };
+        let mut dependents: Vec<_> = keys
+            .into_iter()
+            .map(|other| {
+                let course = self.course(&other);
+                let role = course
+                    .and_then(|course| course.prereqs.as_ref())
+                    .map_or(PrerequisiteRole::Unknown, |req| prerequisite_role(req, key));
+                CourseDependent {
+                    key: other,
+                    role,
+                    is_offered: course.is_some(),
+                }
+            })
+            .collect();
+        dependents.sort_by_key(|d| (d.role, !d.is_offered));
+        dependents
+    }
+
     /// Merge one course's refreshed snapshot into the active term index.
     pub fn with_course_refresh(&self, key: &CourseKey, update: TermCatalog) -> Option<Self> {
         if self.catalog.term.code != update.term.code {

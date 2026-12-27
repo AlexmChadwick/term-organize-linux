@@ -6,6 +6,7 @@ use termorganize_core::archive;
 use termorganize_core::catalog;
 use termorganize_core::course_info::{self, CourseInfoRepository};
 use termorganize_core::editing;
+use termorganize_core::index::{CourseDependent, PrerequisiteRole};
 use termorganize_core::offering::{OfferingHistory, OfferingRepository, OfferingSource};
 use termorganize_core::outline::{
     GroupKind, ItemKind, PathContent, RequisiteItem, RequisiteLayout, RequisitePart,
@@ -856,31 +857,7 @@ fn render_missing_course(
         }
     }
 
-    let dependents: Vec<CourseKey> = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state
-            .index
-            .courses
-            .iter()
-            .filter(|c| {
-                c.prereqs
-                    .as_ref()
-                    .is_some_and(|r| r.referenced_courses().contains(key))
-            })
-            .map(|c| c.key())
-            .collect()
-    };
-    if !dependents.is_empty() {
-        root.append(&heading_label("Leads to"));
-        root.append(&selectable(
-            &dependents
-                .iter()
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
+    append_dependents(shell, &root, key);
 
     root.append(&heading_label("0 sections"));
     root.append(&dim_label("No sections in this term."));
@@ -926,6 +903,54 @@ pub fn attach_named_course_drag(widget: &impl IsA<gtk::Widget>) {
         Some(gtk::gdk::ContentProvider::for_value(&payload.to_value()))
     });
     widget.add_controller(source);
+}
+
+pub(super) fn append_dependents(shell: &Rc<RefCell<Shell>>, root: &gtk::Box, key: &CourseKey) {
+    const LIMIT: usize = 12;
+    let dependents = shell.borrow().state.borrow().index.dependents(key);
+    if dependents.is_empty() {
+        return;
+    }
+    root.append(&heading_label("Leads to"));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    draw_dependents(shell, &content, &dependents[..dependents.len().min(LIMIT)]);
+    root.append(&content);
+    if dependents.len() > LIMIT {
+        let show_all = gtk::Button::with_label(&format!("Show All {}", dependents.len()));
+        show_all.set_halign(gtk::Align::Start);
+        show_all.connect_clicked({
+            let shell = shell.clone();
+            move |button| {
+                while let Some(child) = content.first_child() {
+                    content.remove(&child);
+                }
+                draw_dependents(&shell, &content, &dependents);
+                button.set_visible(false);
+            }
+        });
+        root.append(&show_all);
+    }
+}
+
+fn draw_dependents(shell: &Rc<RefCell<Shell>>, content: &gtk::Box, dependents: &[CourseDependent]) {
+    for group in dependents.chunk_by(|a, b| a.role == b.role) {
+        match group[0].role {
+            PrerequisiteRole::Required => content.append(&dim_label("Required")),
+            PrerequisiteRole::Option => content.append(&dim_label("One option")),
+            PrerequisiteRole::Unknown => {}
+        }
+        let row = wrapping_box();
+        for dependent in group {
+            let item = RequisiteItem {
+                kind: ItemKind::Course(dependent.key.clone()),
+                is_complete: false,
+                via: None,
+                is_offered: dependent.is_offered,
+            };
+            row.append(&chip(shell, &item));
+        }
+        content.append(&row);
+    }
 }
 
 pub fn requisite_block(
