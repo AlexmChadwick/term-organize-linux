@@ -1,0 +1,160 @@
+//! Compact catalog, Banner and plan behavior from Requisite.swift and DegreePlanLogic.swift.
+
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use termorganize_core::banner::{self, SubjectLookup};
+use termorganize_core::planlogic::{self, PrereqStatus};
+use termorganize_core::*;
+
+fn key(code: &str) -> CourseKey {
+    CourseKey::parse(code).unwrap()
+}
+
+fn course(code: &str) -> Requisite {
+    Requisite::Course(key(code))
+}
+
+fn decode(value: Value) -> Requisite {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn compact_nodes_skip_nulls_and_only_read_the_selected_variant() {
+    let input = json!({
+        "and": [
+            {"and": null, "or": null, "test": null, "s": "CS", "n": "201M",
+             "score": "unused", "minimumGrade": "B", "concurrent": true},
+            {"or": [{"test": "Placement", "score": null, "n": false},
+                    {"test": "Admission", "score": 12.5}], "test": 42}
+        ],
+        "or": [{"s": "unused"}], "test": false, "score": [], "n": {}
+    });
+    let parsed: Requisite = serde_json::from_str(&input.to_string()).unwrap();
+    assert_eq!(
+        parsed.summary(),
+        "CS 201M and (Placement or Admission (12.5))"
+    );
+    let encoded = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(
+        encoded,
+        json!({"and": [
+            {"s": "CS", "n": "201M"},
+            {"or": [{"test": "Placement"}, {"test": "Admission", "score": 12.5}]}
+        ]})
+    );
+    assert_eq!(decode(encoded), parsed);
+    assert_eq!(
+        decode(json!({"and": [], "or": [{}]})),
+        Requisite::And(vec![])
+    );
+}
+
+#[test]
+fn malformed_selected_fields_are_errors_even_with_a_valid_fallback() {
+    for bad in [
+        json!({"and": false, "or": []}),
+        json!({"and": null, "or": [null], "test": "Other"}),
+        json!({"test": 1, "s": "CS", "n": "1000"}),
+        json!({"test": "Placement", "score": "90"}),
+        json!({"s": null, "n": "1000"}),
+        json!({"s": "CS", "n": 1000}),
+        json!({"and": [{"s": "CS"}]}),
+        json!([]),
+    ] {
+        assert!(
+            serde_json::from_value::<Requisite>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn raw_conditions_keep_their_boolean_identities_until_simplified() {
+    let empty_and = Requisite::And(vec![]);
+    let empty_or = Requisite::Or(vec![]);
+    assert!(empty_and.is_satisfied(&HashSet::new(), false));
+    assert!(!empty_or.is_satisfied(&HashSet::new(), true));
+    assert_eq!(empty_and.simplified(), None);
+    assert_eq!(empty_or.simplified(), None);
+    let a = course("CS 1000");
+    let b = course("CS 2000");
+    let tree = Requisite::And(vec![
+        empty_or,
+        Requisite::And(vec![a.clone(), Requisite::Or(vec![b.clone()])]),
+        a.clone(),
+    ]);
+    assert_eq!(tree.referenced_courses(), [key("CS 1000"), key("CS 2000")]);
+    assert_eq!(
+        tree.simplified(),
+        Some(Requisite::And(vec![a.clone(), b, a]))
+    );
+}
+
+fn table(rows: &[&[&str]]) -> String {
+    let mut html = String::from("<table><tbody>");
+    for row in rows {
+        html.push_str("<tr>");
+        for cell in *row {
+            html.push_str(&format!("<td>{cell}</td>"));
+        }
+        html.push_str("</tr>");
+    }
+    html + "</tbody></table>"
+}
+
+#[test]
+fn banner_groups_use_parent_connectors_and_do_not_turn_grades_into_scores() {
+    let subjects = SubjectLookup::new(&[Subject {
+        code: "CS".into(),
+        name: "Computer Science".into(),
+    }]);
+    let html = table(&[
+        &["Or", "(", "short row"],
+        &[
+            "",
+            "",
+            "",
+            "",
+            "Computer Science - MMC",
+            "201M",
+            "UG",
+            "B-",
+            ")",
+        ],
+        &[" AND ", "(", "Placement", "87.5", "", "", "", "", ""],
+        &["Or", "", "", "", "cs", "2510", "UG", "C", ")"],
+        &["and", "(", "Admission", "N/A", "", ""],
+    ]);
+    let req = banner::prerequisites(&html, &subjects).unwrap();
+    assert_eq!(
+        req.summary(),
+        "CS 201M and (Placement (87.5) or CS 2510) and Admission"
+    );
+    assert_eq!(req.referenced_courses(), [key("CS 201M"), key("CS 2510")]);
+    let taken = HashSet::from([key("CS 201M")]);
+    assert!(!req.is_satisfied(&taken, false));
+    assert!(req.is_satisfied(&taken, true));
+    assert!(!req.is_satisfied(&HashSet::from([key("CS 2510")]), true));
+    assert_eq!(
+        planlogic::status(Some(&req), &taken, &CourseEquivalences::none()),
+        PrereqStatus::Met
+    );
+}
+
+#[test]
+fn banner_corequisites_require_all_courses_from_both_table_shapes() {
+    let subjects = SubjectLookup::new(&[]);
+    let html = table(&[
+        &["CS", "1101", "Lab"],
+        &["And", "CS", "1102", "Seminar"],
+        &["", "", "Missing"],
+        &["CS", "1234"],
+    ]);
+    let req = banner::corequisites(&html, &subjects).unwrap();
+    assert_eq!(
+        req,
+        Requisite::And(vec![course("CS 1101"), course("CS 1102")])
+    );
+    assert!(!req.is_satisfied(&HashSet::from([key("CS 1101")]), true));
+    assert!(req.is_satisfied(&HashSet::from([key("CS 1101"), key("CS 1102")]), false));
+}

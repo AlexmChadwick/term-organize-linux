@@ -39,7 +39,13 @@ fn none_is_a_loaded_course_with_the_requisite_omitted() {
         None,
     );
     let unknown = course("CS", "9999", false, None, None);
-    let empty_group = course("CS", "1000", true, Some(Requisite::And(vec![])), None);
+    let empty_group = course(
+        "CS",
+        "1000",
+        true,
+        Some(Requisite::And(vec![])),
+        Some(Requisite::Or(vec![])),
+    );
     let unknown_group = course("CS", "1001", false, Some(Requisite::And(vec![])), None);
 
     assert!(open.has_no_prerequisites());
@@ -51,8 +57,9 @@ fn none_is_a_loaded_course_with_the_requisite_omitted() {
     assert!(!test_only.has_no_prerequisites());
     assert!(!unknown.has_no_prerequisites());
     assert!(!unknown.has_no_corequisites());
-    // An empty group simplifies away, so a loaded course still counts as none.
-    assert!(empty_group.has_no_prerequisites());
+    // Course.swift tests field presence before any display simplification.
+    assert!(!empty_group.has_no_prerequisites());
+    assert!(!empty_group.has_no_corequisites());
     // The same empty group on a stub is still unknown.
     assert!(!unknown_group.has_no_prerequisites());
     assert!(!unknown_group.has_no_corequisites());
