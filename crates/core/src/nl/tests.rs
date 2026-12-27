@@ -286,10 +286,19 @@ fn class_and_hour_caps_count_as_one_setting() {
     let p = draft.applied(&SchedulePreferences::default());
     assert_eq!(p.max_classes_per_day, Some(3));
     assert_eq!(p.max_minutes_per_day, Some(300));
+    let base = existing_survey();
     for text in [
         "9 classes per day",
         "13 hours a day",
         "at least 3 classes a day",
+        "More than 3 classes a day",
+        "More than three classes per day",
+        "Minimum of two hours a day",
+        "Over 4 hours a day",
+        "At most 2.5 hours a day",
+        "At most 1/2 hours a day",
+        "2-3 classes a day",
+        "Twenty one hours a day",
         "2 classes per week",
         "0 hours daily",
     ] {
@@ -297,6 +306,26 @@ fn class_and_hour_caps_count_as_one_setting() {
             matches!(interpret(text), Err(InterpretError::NothingFound)),
             "{text}"
         );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+    let draft = interpret("More than 3 classes a day but at most five hours daily").unwrap();
+    let p = draft.applied(&base);
+    assert_eq!(p.max_classes_per_day, base.max_classes_per_day);
+    assert_eq!(p.max_minutes_per_day, Some(300));
+}
+
+#[test]
+fn daily_hour_caps_use_swift_quantity_cues() {
+    assert!(matches!(
+        interpret("eleven hours a day"),
+        Err(InterpretError::NothingFound)
+    ));
+    for text in ["11 hours a day", "at most eleven hours a day"] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.max_hours_per_day, Some(11));
+        let p = draft.applied(&existing_survey());
+        assert_eq!(p.max_minutes_per_day, Some(660));
     }
 }
 
@@ -385,7 +414,11 @@ fn waitlists_require_a_clear_choice() {
         "Only sections with open seats",
         "Open seats only",
     ] {
-        assert_eq!(interpret(text).unwrap().applied(&waitlists), open_only, "{text}");
+        assert_eq!(
+            interpret(text).unwrap().applied(&waitlists),
+            open_only,
+            "{text}"
+        );
     }
     for text in [
         "Waitlists are fine if no open seats",
@@ -393,7 +426,11 @@ fn waitlists_require_a_clear_choice() {
         "I'm okay with a wait-list",
         "I don't mind waitlists",
     ] {
-        assert_eq!(interpret(text).unwrap().applied(&open_only), waitlists, "{text}");
+        assert_eq!(
+            interpret(text).unwrap().applied(&open_only),
+            waitlists,
+            "{text}"
+        );
     }
     for text in ["Waitlists", "Check the wait list", "No open seats"] {
         let draft = interpret(&format!("{text}, hybrid classes")).unwrap();

@@ -1,5 +1,6 @@
-//! Deterministic reading of a schedule description. This replaces Apple Intelligence:
-//! the same draft, grounding, and clock-time rules, filled by a parser instead of a model.
+//! Deterministic English parsing for schedule preferences. The draft, grounding cues
+//! and clock conversion follow ScheduleAssistant.swift. Extraction and language
+//! detection use local heuristics and can differ from the on-device model.
 
 use crate::model::*;
 use icu_normalizer::ComposingNormalizerBorrowed;
@@ -487,9 +488,12 @@ const NUMBERS: [&str; 12] = [
 ];
 
 fn has_quantity(text: &str) -> bool {
+    // ScheduleAssistant's English grounding vocabulary omits "eleven".
+    // Extraction can still read it when a cue like "at most" grounds the cap.
     text.chars().any(char::is_numeric)
         || NUMBERS
             .into_iter()
+            .filter(|word| *word != "eleven")
             .chain(["couple", "no more than", "at most", "max"])
             .any(|word| text.contains(word))
 }
@@ -619,17 +623,33 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
 
 fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
     static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b([0-9]+|[a-z]+) (class(?:es)?|hours?)(?: of class(?:es)?)? (?:per day|a day|each day|every day|in a day|in one day|daily|on the same day)\b").unwrap()
+        // Take the entire token so a fraction or range cannot donate its last digit.
+        Regex::new(concat!(
+            r"(\S+)\s+(class(?:es)?|hours?)(?: of class(?:es)?)?\s+",
+            r"(?:per day|a day|each day|every day|in a day|in one day|daily|on the same day)\b",
+        ))
+        .unwrap()
+    });
+    // Only read a standalone count or an explicit request for a maximum.
+    // Unknown comparisons (including lower bounds) must not tighten the survey.
+    static CAP_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|[,;.!?\n]|\b(?:and|but|want|prefer|like|at most|up to|only|",
+            r"max(?:imum)?(?: of)?|limit(?: me)? to|",
+            r"(?:no|not|(?:don['’]t|do not) want) more than))\s*$",
+        ))
+        .unwrap()
     });
     for m in LIMIT.captures_iter(text) {
-        let prefix = text[..m.get(0).unwrap().start()].trim_end();
-        if prefix.ends_with("at least") || prefix.ends_with("minimum of") {
+        let prefix = &text[..m.get(0).unwrap().start()];
+        if !CAP_PREFIX.is_match(prefix) {
             continue;
         }
-        let number = m[1].parse::<i32>().ok().or_else(|| {
+        let quantity = &m[1];
+        let number = quantity.parse::<i32>().ok().or_else(|| {
             NUMBERS
                 .into_iter()
-                .position(|word| word == &m[1])
+                .position(|word| word == quantity)
                 .map(|i| i as i32 + 1)
         });
         match number {
