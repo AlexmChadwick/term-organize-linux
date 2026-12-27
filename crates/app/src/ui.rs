@@ -4939,23 +4939,16 @@ fn pull_folder(data: &mut UserData) {
     if !data.preferences.folder_sync_enabled {
         return;
     }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
+    let Some(dir) = &data.preferences.folder_sync_path else {
         return;
     };
-    let remote = PathBuf::from(&dir).join("user.json");
+    let remote = PathBuf::from(dir).join("user.json");
     let local = store::user_path();
     let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
     let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
     if store::should_pull_folder(remote_time, local_time) {
         if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
+            *data = store::import_folder_json(&text, data);
         }
     }
 }

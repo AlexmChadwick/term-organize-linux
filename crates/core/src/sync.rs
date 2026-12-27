@@ -159,7 +159,10 @@ pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
 
 pub fn export_snapshot(data: &UserData) -> Vec<Record> {
     let mut records = vec![];
-    let prefs = serde_json::to_value(&data.preferences).unwrap_or(serde_json::json!({}));
+    let mut prefs = serde_json::to_value(&data.preferences).unwrap_or(serde_json::json!({}));
+    if let Some(fields) = prefs.as_object_mut() {
+        fields.retain(|key, _| !DEVICE_PREF_FIELDS.contains(&key.as_str()));
+    }
     records.push(Record {
         key: "preferences".into(),
         kind: "preferences".into(),

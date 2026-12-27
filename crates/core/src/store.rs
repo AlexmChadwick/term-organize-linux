@@ -512,26 +512,37 @@ pub fn keep_one_primary(data: &mut UserData) {
 pub fn export_json(data: &UserData, include_student: bool) -> String {
     let mut copy = data.clone();
     if !include_student {
-        copy.preferences.include_student_in_export = false;
         for plan in &mut copy.degree_plans {
             crate::sync::strip_device_fields(plan);
         }
     }
-    serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
+    let Ok(mut value) = serde_json::to_value(copy) else {
+        return "{}".into();
+    };
+    if let Some(prefs) = value["preferences"].as_object_mut() {
+        prefs.remove("includeStudentInExport");
+        prefs.remove("folderSyncEnabled");
+        prefs.remove("folderSyncPath");
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
 }
 
 pub fn import_json(text: &str) -> UserData {
     let mut data = decode_user(text);
-    // A backup cannot opt this device into disclosing student info.
+    // The app immediately saves a restore. A backup cannot select a write
+    // destination or opt this device into disclosing student info.
     data.preferences.include_student_in_export = false;
+    data.preferences.folder_sync_enabled = false;
+    data.preferences.folder_sync_path = None;
     data
 }
 
 /// Older folder copies may still contain another device's PDF metadata.
 /// Only local values from the same plan ID may survive a pull.
 pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let mut data = import_json(text);
-    data.preferences.include_student_in_export = local.preferences.include_student_in_export;
+    let mut data = decode_user(text);
+    let shared = crate::sync::SyncedPreferences::from_app(&data.preferences);
+    data.preferences = shared.applied(&local.preferences);
     for plan in &mut data.degree_plans {
         let mine = local.degree_plans.iter().find(|p| p.id == plan.id);
         crate::sync::restore_device_fields(plan, mine);
@@ -701,7 +712,9 @@ mod tests {
         assert!(!shared.contains("TEST_ID"));
         assert_eq!(crate::sync::synced_form(&plan).imported_from, None);
         assert!(!import_json(&shared).preferences.include_student_in_export);
-        let legacy = export_json(&remote, true);
+        let full = export_json(&remote, true);
+        assert!(full.contains("TEST_NAME_TEST_ID.pdf"));
+        let legacy = serde_json::to_string(&remote).unwrap();
         assert!(!import_json(&legacy).preferences.include_student_in_export);
         let pulled = import_folder_json(&legacy, &local);
         assert!(!pulled.preferences.include_student_in_export);
@@ -709,6 +722,54 @@ mod tests {
         local.preferences.include_student_in_export = true;
         let pulled = import_folder_json(&export_json(&UserData::default(), false), &local);
         assert!(pulled.preferences.include_student_in_export);
+    }
+
+    #[test]
+    fn backups_cannot_configure_folder_sync() {
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some("/PRIVATE_FOLDER".into());
+        data.preferences.include_student_in_export = true;
+        data.preferences.show_weekends = true;
+        for include_student in [false, true] {
+            let shared = export_json(&data, include_student);
+            assert!(!shared.contains("PRIVATE_FOLDER"));
+            let value: serde_json::Value = serde_json::from_str(&shared).unwrap();
+            let prefs = value["preferences"].as_object().unwrap();
+            assert!(!prefs.contains_key("folderSyncEnabled"));
+            assert!(!prefs.contains_key("folderSyncPath"));
+            assert!(!prefs.contains_key("includeStudentInExport"));
+            assert_eq!(prefs["showWeekends"], true);
+        }
+
+        let legacy = serde_json::to_string(&data).unwrap();
+        let restored = import_json(&legacy);
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(restored.preferences.folder_sync_path, None);
+        assert!(!restored.preferences.include_student_in_export);
+        assert!(restored.preferences.show_weekends);
+
+        let dir = temp_dir("restore");
+        save_merging(&dir, &restored, &FileStamp::empty()).unwrap();
+        assert_eq!(load_user(&dir).preferences, restored.preferences);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_pull_keeps_device_preferences_and_applies_shared_ones() {
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some("/LOCAL_FOLDER".into());
+        local.preferences.color_scheme = Some("dark".into());
+        local.preferences.seat_check_minutes = 30;
+        let legacy = r#"{"preferences":{
+            "folderSyncEnabled":false, "folderSyncPath":"/REMOTE_FOLDER",
+            "includeStudentInExport":true, "showWeekends":true
+        }}"#;
+        let pulled = import_folder_json(legacy, &local);
+        let mut expected = local.preferences;
+        expected.show_weekends = true;
+        assert_eq!(pulled.preferences, expected);
     }
 
     #[test]
