@@ -121,7 +121,7 @@ pub fn merge_preferences(
 }
 
 pub fn strip_device_fields(plan: &mut DegreePlan) {
-    crate::degree_format::repair_legacy_headers(plan);
+    crate::degree_format::redact_headers(plan);
     plan.student_name = None;
     plan.student_id = None;
     // The original PDF filename can contain the same identifiers.
@@ -131,6 +131,18 @@ pub fn strip_device_fields(plan: &mut DegreePlan) {
 pub(crate) fn restore_device_fields(plan: &mut DegreePlan, local: Option<&DegreePlan>) {
     strip_device_fields(plan);
     if let Some(mine) = local.filter(|mine| mine.id == plan.id) {
+        // Keep local originals when we pull our own redacted copy.
+        if plan.name == crate::degree_format::public_value(&mine.name) {
+            plan.name.clone_from(&mine.name);
+        }
+        if plan.program.as_deref()
+            == mine
+                .program
+                .as_deref()
+                .map(crate::degree_format::public_value)
+        {
+            plan.program.clone_from(&mine.program);
+        }
         plan.student_name.clone_from(&mine.student_name);
         plan.student_id.clone_from(&mine.student_id);
         plan.imported_from.clone_from(&mine.imported_from);

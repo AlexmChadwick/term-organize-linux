@@ -161,6 +161,31 @@ fn bundled_instructor_emails_stay_on_northeastern_domains() {
 }
 
 #[test]
+fn ambiguous_pdf_headers_stay_local_when_reading_plans() {
+    let dir = temp_dir("private-header");
+    let name = "Fall Student Name : PRIVATE_NAME";
+    let plan = termorganize_core::model::DegreePlan {
+        name: name.into(),
+        imported_from: Some("PRIVATE_FILE.pdf".into()),
+        ..Default::default()
+    };
+    let mut data = UserData::default();
+    let id = data.add_degree_plan(plan);
+    store::save_user(&dir, &data).unwrap();
+    let listed = tools::list_plans(&dir).unwrap();
+    let fetched = tools::get_plan(&dir, &id.to_string()).unwrap();
+    for response in [&listed["plans"][0], &fetched] {
+        assert_eq!(response["name"], "Fall");
+        assert!(!response.to_string().contains("PRIVATE_"));
+    }
+    assert_eq!(
+        planfile::read_user(&dir).unwrap().degree_plans[0].name,
+        name
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn write_tools_round_trip_through_the_app_loader() {
     let dir = temp_dir("writes");
     let created = tools::create_plan(

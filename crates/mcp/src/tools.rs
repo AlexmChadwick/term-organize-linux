@@ -7,6 +7,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use termorganize_core::degree_format;
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::model::{
     Course, CourseKey, DaySet, DegreePlan, DegreePlanCourse, DegreePlanTerm, PreferenceStrength,
@@ -597,7 +598,7 @@ pub fn list_plans(dir: &Path) -> Result<Value, ToolError> {
         .map(|plan| {
             json!({
                 "id": plan.id.to_string(),
-                "name": plan.name,
+                "name": degree_format::export_name(plan, false),
                 "terms": plan.terms.iter().map(|term| json!({
                     "term": term_code(term).unwrap_or_else(|| term.name()),
                     "name": term.name(),
@@ -991,7 +992,7 @@ fn plan_value(dir: &Path, id: Uuid) -> Result<Value, ToolError> {
         .ok_or_else(|| ToolError::not_found("No degree plan has that id."))?;
     Ok(json!({
         "id": plan.id.to_string(),
-        "name": plan.name,
+        "name": degree_format::export_name(plan, false),
         "revision": plan_revision(&data, id),
         "updated_at": plan.updated_at,
         "terms": plan.terms.iter().map(term_json).collect::<Vec<_>>(),

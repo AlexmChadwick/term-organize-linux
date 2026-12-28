@@ -172,13 +172,13 @@ fn is_separator(line: &str) -> bool {
 
 const PUBLIC_LABEL: &str =
     r"(?:^|\t| {2,})(?:printed|(?:degree\s+audit\s+)?plan\s+name|program)\s*:";
-const STUDENT_LABEL: &str = r"student(?:\s*(?:name|id))?\s*:";
+const STUDENT_LABEL: &str = r"student(?:\s*(?:name|(?P<id>id)))?\s*:";
+static PRIVATE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("(?i){STUDENT_LABEL}")).unwrap());
 
 // Older imports stored the entire line after the public label. Never infer
 // consent or repopulate cleared student fields from a leftover suffix.
-fn public_value(value: &str) -> &str {
-    static PRIVATE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(&format!("(?i){STUDENT_LABEL}")).unwrap());
+pub(crate) fn public_value(value: &str) -> &str {
     match PRIVATE.find(value) {
         Some(label) => value[..label.start()].trim_end(),
         None => value,
@@ -186,6 +186,35 @@ fn public_value(value: &str) -> &str {
 }
 
 pub(crate) fn repair_legacy_headers(plan: &mut DegreePlan) {
+    // Even an imported plan can have a user-edited name. Only migrate a
+    // known import with both private columns embedded in the public fields.
+    if plan
+        .imported_from
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return;
+    }
+    let mut has_name = false;
+    let mut has_id = false;
+    for field in [
+        plan.name.as_str(),
+        plan.program.as_deref().unwrap_or_default(),
+    ] {
+        for label in PRIVATE.captures_iter(field) {
+            if label.name("id").is_some() {
+                has_id = true;
+            } else {
+                has_name = true;
+            }
+        }
+    }
+    if has_name && has_id {
+        redact_headers(plan);
+    }
+}
+
+pub(crate) fn redact_headers(plan: &mut DegreePlan) {
     plan.name.truncate(public_value(&plan.name).len());
     if let Some(program) = &mut plan.program {
         program.truncate(public_value(program).len());
@@ -279,6 +308,20 @@ pub fn printed_line(unix: i64) -> String {
     format!("Printed:  {}", format_ny(unix))
 }
 
+/// Use the same name for a PDF and its suggested filename.
+pub fn export_name(plan: &DegreePlan, include_student: bool) -> &str {
+    let name = if include_student {
+        &plan.name
+    } else {
+        public_value(&plan.name)
+    };
+    if name.is_empty() {
+        "Degree Plan"
+    } else {
+        name
+    }
+}
+
 pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<String> {
     let mut lines = vec![printed_line(unix)];
     if include_student {
@@ -291,10 +334,9 @@ pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<
             plan.student_id.as_deref().unwrap_or("")
         ));
     }
-    let mut name = plan.name.as_str();
+    let name = export_name(plan, include_student);
     let mut program = plan.program.as_deref().unwrap_or("");
     if !include_student {
-        name = public_value(name);
         program = public_value(program);
     }
     lines.push(format!("Degree Audit Plan Name:\t{name}"));

@@ -889,6 +889,44 @@ mod tests {
     }
 
     #[test]
+    fn local_plan_names_survive_create_reload_and_resave() {
+        let dir = temp_dir("local-headers");
+        let name = "Transfer Student: Spring 2027";
+        let (created, revision) = crate::planfile::create_plan(&dir, name, vec![]).unwrap();
+        assert_eq!(created.name, name);
+        let (mut data, stamp) = load_stamped(&dir);
+        assert_eq!(data.degree_plans[0], created);
+        data.preferences.show_weekends = true;
+        save_merging(&dir, &data, &stamp).unwrap();
+        let saved = load_user_checked(&dir).unwrap();
+        assert_eq!(saved.degree_plans[0], created);
+        assert_eq!(plan_revision(&saved, created.id), revision);
+
+        data.degree_plans[0].program = Some("Visiting Student: Spring 2027".into());
+        let shared = export_json(&data, false);
+        let pulled = import_folder_json(&shared, &data);
+        assert_eq!(pulled.degree_plans, data.degree_plans);
+        let other = import_folder_json(&shared, &UserData::default());
+        assert_eq!(other.degree_plans[0].name, "Transfer");
+        assert_eq!(other.degree_plans[0].program.as_deref(), Some("Visiting"));
+
+        // A user can also rename a PDF plan. A lone label is ambiguous.
+        for source in [None, Some("plan.pdf".to_string())] {
+            data.degree_plans[0].imported_from = source;
+            let restored = import_json(&export_json(&data, true));
+            let plan = &restored.degree_plans[0];
+            assert_eq!(crate::degree_format::export_name(plan, true), name);
+            assert_eq!(crate::degree_format::export_name(plan, false), "Transfer");
+            for output in redacted_outputs(&restored) {
+                assert!(output.contains("Transfer"));
+                assert!(!output.contains("Spring 2027"));
+            }
+            assert_eq!(restored.degree_plans[0].name, name);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn revision_or_hash_marks_an_outside_edit_and_mtime_alone_does_not() {
         let mut stamp = FileStamp::empty();
         stamp.hash = "abc".to_string();
