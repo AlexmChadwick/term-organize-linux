@@ -258,7 +258,7 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
             glib::ControlFlow::Break
         }
         Ok(Err(error)) => {
-            toast(&shell, &format!("Could not download that term ({error})."));
+            error_notice(&shell, &format!("Could not download that term ({error})."));
             let current = shell
                 .borrow()
                 .state
@@ -291,7 +291,7 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.course_notes.clear();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
-        persist(&mut state);
+        shell_ref.persist(&mut state);
     }
     let terms = known_terms(&shell.borrow().state.borrow().index);
     apply_term_model(shell, &terms, &code);
@@ -391,7 +391,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                     replace_course_window(&shell, &key);
                     refresh(&shell);
                     match saved {
-                        Err(error) => toast(
+                        Err(error) => error_notice(
                             &shell,
                             &format!("Updated Banner data for this session. Could not save the catalog ({error})."),
                         ),
@@ -401,7 +401,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                 }
             }
             Ok(None) => toast(&shell, "Banner returned no sections. Showing cached data."),
-            Err(error) => toast(
+            Err(error) => error_notice(
                 &shell,
                 &format!("Could not load Banner data ({error}). Showing cached data."),
             ),
@@ -1341,13 +1341,13 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
             .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
             .or_else(|| state.data.degree_plans.first())
         else {
-            toast(shell, "Open a degree plan first.");
+            error_notice(shell, "Open a degree plan first.");
             return;
         };
         (state.index.clone(), plan_keys(plan))
     };
     if keys.is_empty() {
-        toast(shell, "Add a course before checking older terms.");
+        error_notice(shell, "Add a course before checking older terms.");
         return;
     }
     toast(shell, "Asking Banner about older terms…");
@@ -1511,7 +1511,7 @@ fn course_drag_row(
                         planlogic::CreditEdit::DegreeRow(course_id),
                         chosen,
                     );
-                    persist(&mut state);
+                    shell_ref.persist(&mut state);
                 }
                 // Rebuild after the click is finished. Refreshing under a held
                 // pointer delivers the rest of the click to the new stepper.
@@ -1638,7 +1638,7 @@ fn apply_drop(shell: &Rc<RefCell<Shell>>, payload: &str, term_id: Uuid, position
             return false;
         }
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell_ref.persist(&mut state);
         true
     };
     if moved {
@@ -1667,7 +1667,7 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
         };
         reorder::apply(suggestion, plan);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell_ref.persist(&mut state);
     }
     toast(shell, &suggestion.title);
     refresh(shell);
@@ -1807,7 +1807,7 @@ fn petition_card(
 fn answer_petition(shell: &Rc<RefCell<Shell>>, id: Uuid, choice: CourseNumberChoice, minimum: i32) {
     let limit = choice.limit(minimum);
     if choice == CourseNumberChoice::AtLeast && limit.is_none() {
-        toast(shell, "Enter a course number from 1 to 9999.");
+        error_notice(shell, "Enter a course number from 1 to 9999.");
         return;
     }
     {
@@ -1829,7 +1829,7 @@ fn answer_petition(shell: &Rc<RefCell<Shell>>, id: Uuid, choice: CourseNumberCho
         };
         plan.set_course_numbers(limit, id);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell_ref.persist(&mut state);
     }
     refresh(shell);
 }
@@ -2200,11 +2200,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 }
             }
             let Some(start_m) = parse_clock(&start.text()) else {
-                toast(&shell, "Enter a start time, like 9:00.");
+                error_notice(&shell, "Enter a start time, like 9:00.");
                 return;
             };
             let Some(end_m) = parse_clock(&end.text()) else {
-                toast(&shell, "Enter an end time, like 12:00.");
+                error_notice(&shell, "Enter an end time, like 12:00.");
                 return;
             };
             let name = label.text().trim().to_string();
@@ -2226,7 +2226,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 is_enabled: true,
             };
             if !block.is_valid() {
-                toast(
+                error_notice(
                     &shell,
                     "Pick at least one day, and make the end later than the start.",
                 );
@@ -2823,7 +2823,7 @@ fn declare_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
                 note: String::new(),
             });
             plan.updated_at = Some(now_secs().to_string());
-            persist(&mut state);
+            shell_ref.persist(&mut state);
         }
     }
     refresh(shell);
