@@ -420,30 +420,30 @@ impl Default for UserData {
 impl UserData {
     /// Decode lists item by item so one unreadable entry does not drop the rest.
     pub fn from_json_lossy(text: &str) -> Self {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(text) else {
             return Self::default();
         };
-        let obj = value.as_object();
+        Self::from_object_lossy(&obj)
+    }
+
+    pub(crate) fn from_object_lossy(obj: &serde_json::Map<String, serde_json::Value>) -> Self {
         let mut data = Self::default();
-        if let Some(v) = obj.and_then(|o| o.get("version")).and_then(|v| v.as_i64()) {
+        if let Some(v) = obj.get("version").and_then(|v| v.as_i64()) {
             data.version = v as i32;
         }
-        if let Some(p) = obj.and_then(|o| o.get("preferences")) {
+        if let Some(p) = obj.get("preferences") {
             if let Ok(p) = serde_json::from_value(p.clone()) {
                 data.preferences = p;
             }
         }
-        data.saved = decode_each(obj.and_then(|o| o.get("saved")));
-        data.recents = decode_each(obj.and_then(|o| o.get("recents")));
-        data.plans = decode_each(obj.and_then(|o| o.get("plans")));
-        data.watchlist = decode_each(obj.and_then(|o| o.get("watchlist")));
-        data.search_history = decode_each(obj.and_then(|o| o.get("searchHistory")));
-        data.degree_plans = decode_each(obj.and_then(|o| o.get("degreePlans")));
-        data.dismissed_equivalences = decode_each(obj.and_then(|o| o.get("dismissedEquivalences")));
-        if let Some(map) = obj
-            .and_then(|o| o.get("planRevisions"))
-            .and_then(|v| v.as_object())
-        {
+        data.saved = decode_each(obj.get("saved"));
+        data.recents = decode_each(obj.get("recents"));
+        data.plans = decode_each(obj.get("plans"));
+        data.watchlist = decode_each(obj.get("watchlist"));
+        data.search_history = decode_each(obj.get("searchHistory"));
+        data.degree_plans = decode_each(obj.get("degreePlans"));
+        data.dismissed_equivalences = decode_each(obj.get("dismissedEquivalences"));
+        if let Some(map) = obj.get("planRevisions").and_then(|v| v.as_object()) {
             for (id, value) in map {
                 if let Some(revision) = value.as_u64() {
                     data.plan_revisions.insert(id.clone(), revision);

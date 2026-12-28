@@ -236,7 +236,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             stamp = next;
         }
     }
-    pull_folder(&mut data);
+    let folder_error = store::pull_folder(&store::data_dir(), &mut data).err();
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -447,6 +447,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.set_default_size(1440, 900);
     }
     window.present();
+    if let Some(error) = folder_error {
+        self::toast(&shell, &format!("Could not load the sync folder. {error}"));
+    }
     if smoke {
         let app = app.clone();
         let window = window.clone();
@@ -4588,7 +4591,12 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     import.set_activatable(true);
     import.connect_activated({
         let shell = shell.clone();
-        move |_| import_user(&shell)
+        let parent = window.downgrade();
+        move |_| {
+            if let Some(window) = parent.upgrade() {
+                import_user(&shell, &window);
+            }
+        }
     });
     data_group.add(&import);
     page.add(&data_group);
@@ -4650,25 +4658,49 @@ fn greet(shell: &Rc<RefCell<Shell>>) {
     dialog.present(Some(&window));
 }
 
-fn import_user(shell: &Rc<RefCell<Shell>>) {
+fn import_user(shell: &Rc<RefCell<Shell>>, parent: &adw::PreferencesWindow) {
     let dialog = gtk::FileDialog::builder()
         .title("Import Term Organize data")
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
-    dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        let Ok(text) = std::fs::read_to_string(path) else {
+    let window = parent.clone();
+    dialog.open(Some(parent), None::<&gio::Cancellable>, move |result| {
+        let file = match result {
+            Ok(file) => file,
+            Err(error)
+                if error.matches(gtk::DialogError::Dismissed)
+                    || error.matches(gtk::DialogError::Cancelled) =>
+            {
+                return
+            }
+            Err(_) => {
+                window.add_toast(adw::Toast::new("Could not open the backup chooser"));
+                return;
+            }
+        };
+        let Some(path) = file.path() else {
+            window.add_toast(adw::Toast::new("Could not open the selected backup"));
             return;
         };
-        let imported = store::import_json(&text);
+        let restored = store::restore_backup(
+            &store::data_dir(),
+            &path,
+            &shell.borrow().state.borrow().stamp,
+        );
+        let (data, stamp) = match restored {
+            Ok(saved) => saved,
+            Err(error) => {
+                window.add_toast(adw::Toast::new(&format!("Import failed. {error}")));
+                return;
+            }
+        };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data = imported;
-            persist(&mut state);
+            state.data = data;
+            state.stamp = stamp;
         }
+        window.close();
         refresh(&shell);
         toast(&shell, "Data imported");
     });
@@ -4933,24 +4965,6 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         state.stamp = stamp;
     }
     refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = &data.preferences.folder_sync_path else {
-        return;
-    };
-    let remote = PathBuf::from(dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            *data = store::import_folder_json(&text, data);
-        }
-    }
 }
 
 fn apply_scheme(prefs: &AppPreferences) {

@@ -157,33 +157,32 @@ pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
             return Err(format!("{} could not be read ({error})", path.display()));
         }
     };
-    parse_user_text(&path, &text)
+    parse_user_text(path.display(), &text)
 }
 
-fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
+// Check the whole document before recovering individual entries from its lists.
+fn parse_user_text(source: impl std::fmt::Display, text: &str) -> Result<UserData, String> {
     let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
+        .map_err(|error| format!("{source} is malformed JSON ({error})"))?;
     let Some(object) = value.as_object() else {
-        return Err(format!(
-            "{} is malformed JSON (expected an object)",
-            path.display()
-        ));
+        return Err(format!("{source} is malformed JSON (expected an object)"));
     };
     if let Some(version) = object.get("version") {
         let Some(version) = version.as_i64() else {
             return Err(format!(
-                "{} is malformed JSON (version is not an integer)",
-                path.display()
+                "{source} is malformed JSON (version is not an integer)"
             ));
         };
         if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(format!(
-                "{} has unknown newer version {version}",
-                path.display()
-            ));
+            return Err(format!("{source} has unknown newer version {version}"));
         }
     }
-    Ok(decode_user(text))
+    let mut data = UserData::from_object_lossy(object);
+    for plan in &mut data.degree_plans {
+        crate::degree_format::repair_legacy_headers(plan);
+    }
+    keep_one_primary(&mut data);
+    Ok(data)
 }
 
 pub fn save(data: &UserData) -> Result<(), String> {
@@ -326,46 +325,15 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
     let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
     let hash = sha256_hex(&bytes);
     let mtime = file_mtime(&path);
-    match parsed_user(&bytes) {
-        Ok(data) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: Some(data),
-            unreadable: false,
-        }),
-        Err(()) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: None,
-            unreadable: true,
-        }),
-    }
-}
-
-fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if !value.is_object() {
-        return Err(());
-    }
-    if let Some(version) = value.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err(());
-        };
-        if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(());
-        }
-    }
-    let text = String::from_utf8_lossy(bytes);
-    Ok(decode_user(&text))
-}
-
-fn decode_user(text: &str) -> UserData {
-    let mut data = UserData::from_json_lossy(text);
-    for plan in &mut data.degree_plans {
-        crate::degree_format::repair_legacy_headers(plan);
-    }
-    keep_one_primary(&mut data);
-    data
+    let data = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| parse_user_text(path.display(), text).ok());
+    Ok(DiskFile {
+        hash,
+        mtime,
+        unreadable: data.is_none(),
+        data,
+    })
 }
 
 fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
@@ -527,27 +495,61 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn import_json(text: &str) -> UserData {
-    let mut data = decode_user(text);
+pub fn import_json(text: &str) -> Result<UserData, String> {
+    let mut data = parse_user_text("The backup", text)?;
     // The app immediately saves a restore. A backup cannot select a write
     // destination or opt this device into disclosing student info.
     data.preferences.include_student_in_export = false;
     data.preferences.folder_sync_enabled = false;
     data.preferences.folder_sync_path = None;
-    data
+    Ok(data)
+}
+
+/// The caller adopts the restored data and its stamp only after a successful save.
+pub fn restore_backup(
+    dir: &Path,
+    path: &Path,
+    stamp: &FileStamp,
+) -> Result<(UserData, FileStamp), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("Could not read the backup ({error})"))?;
+    let imported = import_json(&text)?;
+    save_merging(dir, &imported, stamp)
 }
 
 /// Older folder copies may still contain another device's PDF metadata.
 /// Only local values from the same plan ID may survive a pull.
-pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let mut data = decode_user(text);
+pub fn import_folder_json(text: &str, local: &UserData) -> Result<UserData, String> {
+    let mut data = parse_user_text("The folder copy", text)?;
     let shared = crate::sync::SyncedPreferences::from_app(&data.preferences);
     data.preferences = shared.applied(&local.preferences);
     for plan in &mut data.degree_plans {
         let mine = local.degree_plans.iter().find(|p| p.id == plan.id);
         crate::sync::restore_device_fields(plan, mine);
     }
-    data
+    Ok(data)
+}
+
+/// A newer folder copy replaces the in-memory data only after validation.
+pub fn pull_folder(dir: &Path, data: &mut UserData) -> Result<(), String> {
+    if !data.preferences.folder_sync_enabled {
+        return Ok(());
+    }
+    let Some(folder) = &data.preferences.folder_sync_path else {
+        return Ok(());
+    };
+    let remote = Path::new(folder).join("user.json");
+    let remote_time = match std::fs::metadata(&remote).and_then(|m| m.modified()) {
+        Ok(time) => time,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not check the folder copy ({error})")),
+    };
+    if should_pull_folder(Some(remote_time), user_file_mtime(dir)) {
+        let text = std::fs::read_to_string(remote)
+            .map_err(|error| format!("Could not read the folder copy ({error})"))?;
+        *data = import_folder_json(&text, data)?;
+    }
+    Ok(())
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -685,7 +687,7 @@ mod tests {
                 "name": "Fall", "program": program, "importedFrom": "PRIVATE_FILE.pdf"
             }]})
             .to_string();
-            let restored = import_json(&legacy);
+            let restored = import_json(&legacy).unwrap();
             assert_eq!(restored.degree_plans[0].student_name, None);
             assert_eq!(restored.degree_plans[0].student_id, None);
             for data in [&fresh, &restored] {
@@ -714,7 +716,7 @@ mod tests {
         let checked = load_user_checked(&dir).unwrap();
         let (stamped, _) = load_stamped(&dir);
         fs::remove_dir_all(dir).unwrap();
-        let restored = import_json(fixture);
+        let restored = import_json(fixture).unwrap();
         for data in [&checked, &stamped, &restored] {
             let plan = &data.degree_plans[0];
             assert_eq!(plan.name, "Fall");
@@ -753,16 +755,26 @@ mod tests {
         assert!(!shared.contains("TEST_NAME"));
         assert!(!shared.contains("TEST_ID"));
         assert_eq!(crate::sync::synced_form(&plan).imported_from, None);
-        assert!(!import_json(&shared).preferences.include_student_in_export);
+        assert!(
+            !import_json(&shared)
+                .unwrap()
+                .preferences
+                .include_student_in_export
+        );
         let full = export_json(&remote, true);
         assert!(full.contains("TEST_NAME_TEST_ID.pdf"));
         let legacy = serde_json::to_string(&remote).unwrap();
-        assert!(!import_json(&legacy).preferences.include_student_in_export);
-        let pulled = import_folder_json(&legacy, &local);
+        assert!(
+            !import_json(&legacy)
+                .unwrap()
+                .preferences
+                .include_student_in_export
+        );
+        let pulled = import_folder_json(&legacy, &local).unwrap();
         assert!(!pulled.preferences.include_student_in_export);
 
         local.preferences.include_student_in_export = true;
-        let pulled = import_folder_json(&export_json(&UserData::default(), false), &local);
+        let pulled = import_folder_json(&export_json(&UserData::default(), false), &local).unwrap();
         assert!(pulled.preferences.include_student_in_export);
     }
 
@@ -785,7 +797,7 @@ mod tests {
         }
 
         let legacy = serde_json::to_string(&data).unwrap();
-        let restored = import_json(&legacy);
+        let restored = import_json(&legacy).unwrap();
         assert!(!restored.preferences.folder_sync_enabled);
         assert_eq!(restored.preferences.folder_sync_path, None);
         assert!(!restored.preferences.include_student_in_export);
@@ -808,7 +820,7 @@ mod tests {
             "folderSyncEnabled":false, "folderSyncPath":"/REMOTE_FOLDER",
             "includeStudentInExport":true, "showWeekends":true
         }}"#;
-        let pulled = import_folder_json(legacy, &local);
+        let pulled = import_folder_json(legacy, &local).unwrap();
         let mut expected = local.preferences;
         expected.show_weekends = true;
         assert_eq!(pulled.preferences, expected);
@@ -826,7 +838,7 @@ mod tests {
         let mut shared = local.clone();
         shared.degree_plans.push(folder_only.clone());
         let folder = export_json(&shared, false);
-        let imported = import_folder_json(&folder, &local);
+        let imported = import_folder_json(&folder, &local).unwrap();
         let find = |id: &uuid::Uuid| {
             imported
                 .degree_plans
@@ -862,7 +874,7 @@ mod tests {
         }
         remote.degree_plans[2].name = "Renamed".into();
         let legacy = serde_json::to_string(&remote).unwrap();
-        let imported = import_folder_json(&legacy, &local);
+        let imported = import_folder_json(&legacy, &local).unwrap();
         assert_eq!(imported.degree_plans.len(), 3);
         for plan in &imported.degree_plans[..2] {
             assert_eq!(plan.student_name, None);
@@ -879,6 +891,69 @@ mod tests {
     fn set_mtime(path: &Path, time: SystemTime) {
         let file = fs::File::options().write(true).open(path).unwrap();
         file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn failed_backup_and_newer_folder_imports_leave_local_data_untouched() {
+        let dir = temp_dir("failed-import");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let mut local = UserData::default();
+        local.add_degree_plan(degree("Keep this plan"));
+        local.create_plan("Keep this schedule", "202710");
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        let original = fs::read(dir.join("user.json")).unwrap();
+        let remote = folder.join("user.json");
+        let newer = stamp.mtime.unwrap() + Duration::from_secs(60);
+        for (text, reason) in [
+            (r#"{"degreePlans":["#, "malformed JSON"),
+            ("[]", "expected an object"),
+            ("null", "expected an object"),
+            (r#"{"version":"1"}"#, "version is not an integer"),
+            (
+                r#"{"version":999,"degreePlans":[]}"#,
+                "unknown newer version",
+            ),
+        ] {
+            fs::write(&remote, text).unwrap();
+            set_mtime(&remote, newer);
+            let error = restore_backup(&dir, &remote, &stamp).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            let error = pull_folder(&dir, &mut local).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(local, stamp.baseline);
+            assert_eq!(fs::read(dir.join("user.json")).unwrap(), original);
+            assert!(!dir.join("user.json.bak").exists());
+            assert_eq!(fs::read_to_string(&remote).unwrap(), text);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn valid_imports_still_recover_readable_items() {
+        let dir = temp_dir("recover-items");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        fs::write(
+            &remote,
+            r#"{"degreePlans":[null,{"name":"Recovered"},{"id":"bad"}]}"#,
+        )
+        .unwrap();
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        pull_folder(&dir, &mut local).unwrap();
+        assert_eq!(names(&local), ["Recovered"]);
+        assert!(local.preferences.folder_sync_enabled);
+        let (restored, stamp) = restore_backup(&dir, &remote, &FileStamp::empty()).unwrap();
+        assert_eq!(names(&restored), ["Recovered"]);
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(restored, stamp.baseline);
+        assert_eq!(restored, load_user_checked(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn names(data: &UserData) -> Vec<String> {
@@ -904,16 +979,16 @@ mod tests {
 
         data.degree_plans[0].program = Some("Visiting Student: Spring 2027".into());
         let shared = export_json(&data, false);
-        let pulled = import_folder_json(&shared, &data);
+        let pulled = import_folder_json(&shared, &data).unwrap();
         assert_eq!(pulled.degree_plans, data.degree_plans);
-        let other = import_folder_json(&shared, &UserData::default());
+        let other = import_folder_json(&shared, &UserData::default()).unwrap();
         assert_eq!(other.degree_plans[0].name, "Transfer");
         assert_eq!(other.degree_plans[0].program.as_deref(), Some("Visiting"));
 
         // A user can also rename a PDF plan. A lone label is ambiguous.
         for source in [None, Some("plan.pdf".to_string())] {
             data.degree_plans[0].imported_from = source;
-            let restored = import_json(&export_json(&data, true));
+            let restored = import_json(&export_json(&data, true)).unwrap();
             let plan = &restored.degree_plans[0];
             assert_eq!(crate::degree_format::export_name(plan, true), name);
             assert_eq!(crate::degree_format::export_name(plan, false), "Transfer");
