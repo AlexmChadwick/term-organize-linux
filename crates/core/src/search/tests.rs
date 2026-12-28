@@ -109,6 +109,74 @@ fn exact_crn_and_raw_professor_hits_are_independent_of_course_filters() {
 }
 
 #[test]
+fn localized_search_order() {
+    // Run with a fresh process-wide collator, without mutating other tests' locale.
+    let Ok(locale) = std::env::var("TEST_COLLATION_LOCALE") else {
+        for locale in ["en_US.UTF-8", "sv_SE.UTF-8"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "search::tests::localized_search_order"])
+                .env("TEST_COLLATION_LOCALE", locale)
+                .env("LC_ALL", locale)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{locale}");
+        }
+        return;
+    };
+    let faculty = [
+        "Sample, Zoe",
+        "Sample, Éva",
+        "Sample, Drew",
+        "Sample, Blair",
+        "Sample, Ada10",
+        "Sample, Casey",
+        "Sample, Ada2",
+        "Sample, Dana",
+        "Sample, Alex",
+    ]
+    .map(|name| json!({"name":name}));
+    let index = catalog(
+        json!([
+            {"subject":"CS", "number":"1000", "title":"Zoology"},
+            {"subject":"CS", "number":"2000", "title":"Études 10"},
+            {"subject":"CS", "number":"3000", "title":"Études 2"},
+            {"subject":"CS", "number":"4000", "title":"Ångström"}
+        ]),
+        json!([
+            {"subject":"CS", "number":"1000", "crn":"12345", "instructors":faculty}
+        ]),
+    );
+    let hits = find(&index, "sample").instructors;
+    assert_eq!(
+        hits.iter().map(|hit| hit.name.as_str()).collect::<Vec<_>>(),
+        [
+            "Sample, Ada2",
+            "Sample, Ada10",
+            "Sample, Alex",
+            "Sample, Blair",
+            "Sample, Casey",
+            "Sample, Dana",
+            "Sample, Drew",
+            "Sample, Éva",
+        ]
+    );
+    let query = SearchQuery {
+        sort: SearchSort::Title,
+        ..Default::default()
+    };
+    let titles: Vec<_> = search(&query, &index)
+        .results
+        .into_iter()
+        .map(|hit| hit.course.title)
+        .collect();
+    if locale == "sv_SE.UTF-8" {
+        assert_eq!(titles, ["Études 2", "Études 10", "Zoology", "Ångström"]);
+    } else {
+        assert_eq!(titles, ["Ångström", "Études 2", "Études 10", "Zoology"]);
+    }
+}
+
+#[test]
 fn professor_limit_uses_display_order_and_topic_hits_require_special_topics() {
     let faculty: Vec<_> = (1..=9)
         .map(|n| json!({"name":format!("Sample{}, Robin{n}", 10-n)}))
