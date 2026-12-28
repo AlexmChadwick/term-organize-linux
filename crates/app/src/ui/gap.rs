@@ -298,12 +298,29 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
     refresh(shell);
 }
 
-pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live: bool) {
-    let (term, token, mut catalog) = {
+fn course_index<'a>(
+    active: &'a CatalogIndex,
+    term: &str,
+) -> Option<std::borrow::Cow<'a, CatalogIndex>> {
+    if active.catalog.term.code == term {
+        Some(std::borrow::Cow::Borrowed(active))
+    } else {
+        index_for_code(term)
+            .filter(|index| index.catalog.term.code == term)
+            .map(std::borrow::Cow::Owned)
+    }
+}
+
+pub(super) fn load_live_course(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    key: &CourseKey,
+    live: bool,
+) {
+    let token = format!("{term}|{key}");
+    let mut catalog = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let term = state.index.catalog.term.code.clone();
-        let token = format!("{term}|{key}");
         if shell_ref.course_loading.borrow().contains(&token) {
             if live {
                 toast(
@@ -313,14 +330,21 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
             }
             return;
         }
+        let Some(index) = course_index(&state.index, term) else {
+            toast(
+                shell,
+                &format!("Download term {term} to refresh this course."),
+            );
+            return;
+        };
         if !live {
             if shell_ref.details_attempted.borrow().contains(&token) {
                 return;
             }
-            let Some(course) = state.index.course(key) else {
+            let Some(course) = index.course(key) else {
                 return;
             };
-            let needs_details = state.index.sections_for(key).iter().any(|section| {
+            let needs_details = index.sections_for(key).iter().any(|section| {
                 !course.details_loaded
                     || section.instructors.is_none()
                     || section.restrictions.is_none()
@@ -335,8 +359,9 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                 .insert(token.clone());
         }
         shell_ref.course_loading.borrow_mut().insert(token.clone());
-        (term, token, state.index.catalog.clone())
+        index.catalog.clone()
     };
+    let term = term.to_owned();
     if live {
         toast(shell, "Asking Banner for current sections…");
     }
@@ -364,23 +389,9 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
             }
         };
         shell.borrow().course_loading.borrow_mut().remove(&token);
-        if shell.borrow().state.borrow().index.catalog.term.code != term {
-            return glib::ControlFlow::Break;
-        }
         match result {
             Ok(Some(update)) => {
-                let saved = {
-                    let shell_ref = shell.borrow();
-                    let mut state = shell_ref.state.borrow_mut();
-                    state.index.with_course_refresh(&key, update).map(|index| {
-                        let saved = catalog::save_cached(&index.catalog);
-                        state.index = index;
-                        state.generated.clear();
-                        state.picked = 0;
-                        saved
-                    })
-                };
-                if let Some(saved) = saved {
+                if let Some(saved) = install_course_refresh(&shell, &term, &key, update) {
                     if live {
                         shell
                             .borrow()
@@ -388,8 +399,6 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                             .borrow_mut()
                             .insert(token.clone());
                     }
-                    replace_course_window(&shell, &key);
-                    refresh(&shell);
                     match saved {
                         Err(error) => toast(
                             &shell,
@@ -398,6 +407,8 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                         Ok(()) if live => toast(&shell, "Updated sections from Banner"),
                         Ok(()) => {}
                     }
+                } else {
+                    toast(&shell, &format!("Could not update sections for term {term}. Reopen the course to retry."));
                 }
             }
             Ok(None) => toast(&shell, "Banner returned no sections. Showing cached data."),
@@ -410,29 +421,59 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
     });
 }
 
-pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    remember_recent(shell, key);
-    {
+/// A term can change while Banner is working. Merge into the latest index
+/// for this window, leaving the selected term and its schedules alone.
+fn install_course_refresh(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    key: &CourseKey,
+    update: TermCatalog,
+) -> Option<Result<(), String>> {
+    let index = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let token = format!("{}|{key}", state.index.catalog.term.code);
+        course_index(&state.index, term)?.with_course_refresh(key, update)?
+    };
+    let course = index.course(key)?;
+    let sections = index.sections_for(key);
+    let saved = catalog::save_cached(&index.catalog);
+    replace_course_window(shell, term, key, || {
+        listed_course_page(shell, term, course, &sections, false)
+    });
+    if shell.borrow().state.borrow().index.catalog.term.code == term {
+        {
+            let shell_ref = shell.borrow();
+            let mut state = shell_ref.state.borrow_mut();
+            state.index = index;
+            state.generated.clear();
+            state.picked = 0;
+        }
+        refresh(shell);
+    }
+    Some(saved)
+}
+
+pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+    remember_recent(shell, key);
+    let term = shell
+        .borrow()
+        .state
+        .borrow()
+        .index
+        .catalog
+        .term
+        .code
+        .clone();
+    {
+        let shell_ref = shell.borrow();
+        let token = format!("{term}|{key}");
         if !shell_ref.course_loading.borrow().contains(&token) {
             shell_ref.details_attempted.borrow_mut().remove(&token);
         }
-    }
-    {
-        let shell_ref = shell.borrow();
-        let term = shell_ref.state.borrow().index.catalog.term.code.clone();
         // Opening the course again retries a lookup that failed.
         shell_ref.lookups.borrow_mut().forget_failed(&term, key);
     }
-    let page = course_page(shell, key, false);
-    page.set_vexpand(true);
-    let clamp = adw::Clamp::new();
-    clamp.set_maximum_size(760);
-    clamp.set_tightening_threshold(480);
-    clamp.set_vexpand(true);
-    clamp.set_child(Some(&page));
+    let clamp = course_window_frame(&course_page(shell, key, false));
     let title = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
@@ -449,17 +490,17 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             .unwrap_or_else(|| key.to_string())
     };
     let window = adw::Window::builder()
-        .title(&title)
+        .title(format!("{title} · {term}"))
         .default_width(760)
         .default_height(680)
         .content(&clamp)
         .build();
-    window.set_widget_name(&super::course_window_name(key));
+    let name = course_window_name(&term, key);
+    window.set_widget_name(&name);
     window.connect_close_request({
         let shell = shell.clone();
         let key = key.clone();
         move |closing| {
-            let name = super::course_window_name(&key);
             let shell_ref = shell.borrow();
             let other_open = shell_ref
                 .windows
@@ -467,7 +508,6 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 .iter()
                 .any(|w| w != closing && w.widget_name().as_str() == name && w.is_visible());
             if !other_open {
-                let term = shell_ref.state.borrow().index.catalog.term.code.clone();
                 shell_ref.lookups.borrow_mut().leave(&term, &key);
             }
             glib::Propagation::Proceed
@@ -587,12 +627,21 @@ pub fn missing_course_page(
                 let key = key.clone();
                 let term_code = term_code.clone();
                 move |_| {
+                    if shell.borrow().state.borrow().index.catalog.term.code != term_code {
+                        toast(
+                            &shell,
+                            &format!("Select term {term_code} to retry this lookup."),
+                        );
+                        return;
+                    }
                     shell
                         .borrow()
                         .lookups
                         .borrow_mut()
                         .forget_failed(&term_code, &key);
-                    replace_course_window(&shell, &key);
+                    replace_course_window(&shell, &term_code, &key, || {
+                        course_page(&shell, &key, false)
+                    });
                 }
             });
             root.append(&retry);
@@ -714,7 +763,7 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         let (applied, was_found) = {
             let shell_ref = shell.borrow();
             let current_term = shell_ref.state.borrow().index.catalog.term.code.clone();
-            let name = course_window_name(&key);
+            let name = course_window_name(ticket.term(), &key);
             let window_open = shell_ref
                 .windows
                 .borrow()
@@ -742,7 +791,9 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             (applied, was_found)
         };
         if applied == course_page::Applied::Stored {
-            replace_course_window(&shell, &key);
+            replace_course_window(&shell, ticket.term(), &key, || {
+                course_page(&shell, &key, false)
+            });
             if was_found {
                 refresh(&shell);
             }
@@ -2805,6 +2856,107 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn course_windows_keep_their_term_through_refresh_and_close() {
+        // GTK owns the process main context. Isolate it and the two test
+        // catalogs from the desktop and the rest of the test suite.
+        let Ok(id) = std::env::var("TERMORGANIZE_WINDOW_TEST") else {
+            let id = Uuid::new_v4().to_string();
+            let dir = std::env::temp_dir().join(&id);
+            let status = std::process::Command::new("xvfb-run")
+                .arg("-a")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::gap::tests::course_windows_keep_their_term_through_refresh_and_close",
+                ])
+                .env("TERMORGANIZE_DATA", &dir)
+                .env("TERMORGANIZE_WINDOW_TEST", id)
+                .env("GDK_BACKEND", "x11")
+                .env("GSK_RENDERER", "cairo")
+                .status();
+            if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                eprintln!("Install xvfb to run the course window test");
+                return;
+            }
+            assert!(status.unwrap().success());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = std::env::temp_dir().join(Uuid::parse_str(&id).unwrap().to_string());
+        assert_eq!(store::data_dir(), dir);
+        std::fs::create_dir(&dir).unwrap();
+        use crate::ui::watch_tests::index;
+        let (a, b) = ("202710", "202730");
+        let key = CourseKey::parse("CS 3000").unwrap();
+        catalog::save_cached(&index(a, 1).catalog).unwrap();
+        catalog::save_cached(&index(b, 2).catalog).unwrap();
+        let mut data = UserData::default();
+        data.preferences.selected_term_code = Some(a.into());
+        data.preferences.has_completed_onboarding = true;
+        store::save(&data).unwrap();
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let shell = present(&app, None, true).unwrap();
+        open_course_window(&shell, &key);
+        switch_term(&shell, b);
+        open_course_window(&shell, &key);
+        let windows = shell.borrow().windows.borrow().clone();
+        assert_eq!(windows.len(), 2);
+        let watch_both = |counts: [i32; 2]| {
+            for window in &windows {
+                find_named(window.upcast_ref(), "watch-section")
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+            }
+            let saved = store::load();
+            let watches: Vec<_> = saved
+                .watchlist
+                .iter()
+                .map(|w| (w.id(), w.last_seats_remaining))
+                .collect();
+            assert_eq!(
+                watches,
+                [
+                    ("202710|1".into(), counts[0]),
+                    ("202730|1".into(), counts[1])
+                ]
+            );
+            for watch in saved.watchlist {
+                remove_watch(&shell, &watch.id());
+            }
+        };
+        watch_both([1, 2]);
+        install_course_refresh(&shell, b, &key, index(b, 3).catalog)
+            .unwrap()
+            .unwrap();
+        watch_both([1, 3]);
+        {
+            let shell_ref = shell.borrow();
+            let state = shell_ref.state.borrow();
+            let source = course_index(&state.index, a).unwrap();
+            assert_eq!(source.catalog.term.code, a);
+            assert!(course_index(&state.index, "209910").is_none());
+        }
+        install_course_refresh(&shell, a, &key, index(a, 4).catalog)
+            .unwrap()
+            .unwrap();
+        watch_both([4, 3]);
+        assert_eq!(shell.borrow().state.borrow().index.catalog.term.code, b);
+        let first = shell.borrow().lookups.borrow_mut().begin(a, &key).unwrap();
+        let second = shell.borrow().lookups.borrow_mut().begin(b, &key).unwrap();
+        windows[0].close();
+        assert!(!first.wanted());
+        assert!(second.wanted());
+        windows[1].close();
+        assert!(!second.wanted());
+    }
 
     #[test]
     fn lost_worker_reply_ends_loading_and_allows_retry() {

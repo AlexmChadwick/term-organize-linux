@@ -126,8 +126,8 @@ struct Shell {
     lookup_queue: course_page::LookupQueue<gap::LookupJob>,
 }
 
-pub(crate) fn course_window_name(key: &CourseKey) -> String {
-    format!("course-{}-{}", key.subject, key.number)
+pub(crate) fn course_window_name(term: &str, key: &CourseKey) -> String {
+    format!("course-{term}-{}-{}", key.subject, key.number)
 }
 
 pub fn run(open: Option<String>, smoke: bool) {
@@ -237,7 +237,11 @@ fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -
     }
 }
 
-fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
+fn present(
+    app: &adw::Application,
+    open: Option<String>,
+    smoke: bool,
+) -> Option<Rc<RefCell<Shell>>> {
     let Some(index) = load_index() else {
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -253,7 +257,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         label.set_margin_end(24);
         window.set_content(Some(&label));
         window.present();
-        return;
+        return None;
     };
     let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
     if data.preferences.selected_term_code.is_none() {
@@ -474,6 +478,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
         });
     }
+    Some(shell)
 }
 
 fn fill(widget: &impl IsA<gtk::Widget>) {
@@ -1274,10 +1279,11 @@ fn track_list_selection<T: Clone + 'static>(
 }
 
 fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gtk::Widget {
-    let (course, sections) = {
+    let (term, course, sections) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         (
+            state.index.catalog.term.code.clone(),
             state.index.course(key).cloned(),
             state.index.sections_for(key),
         )
@@ -1285,6 +1291,19 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     let Some(course) = course else {
         return gap::missing_course_page(shell, key, preview);
     };
+    if !preview {
+        gap::load_live_course(shell, &term, key, false);
+    }
+    listed_course_page(shell, &term, &course, &sections, preview)
+}
+
+fn listed_course_page(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    course: &Course,
+    sections: &[CourseSection],
+    preview: bool,
+) -> gtk::Widget {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     root.set_margin_top(18);
     root.set_margin_start(18);
@@ -1294,19 +1313,20 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     let save = gtk::Button::with_label("Save");
     save.connect_clicked({
         let shell = shell.clone();
-        let key = key.clone();
+        let key = course.key();
         move |_| save_course(&shell, &key)
     });
     let refresh_sections = gtk::Button::with_label("Refresh sections");
     refresh_sections.connect_clicked({
         let shell = shell.clone();
-        let key = key.clone();
-        move |_| gap::load_live_course(&shell, &key, true)
+        let key = course.key();
+        let term = term.to_owned();
+        move |_| gap::load_live_course(&shell, &term, &key, true)
     });
     let add = gtk::Button::with_label("Add to schedule");
     add.connect_clicked({
         let shell = shell.clone();
-        let key = key.clone();
+        let key = course.key();
         move |_| add_course_to_plan(&shell, &key)
     });
     bar.append(&save);
@@ -1369,10 +1389,7 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.set_vexpand(true);
     page.append(&header);
-    page.append(&section_list(shell, &course.title, &sections));
-    if !preview {
-        gap::load_live_course(shell, key, false);
-    }
+    page.append(&section_list(shell, term, &course.title, sections));
     page.upcast()
 }
 
@@ -1388,6 +1405,7 @@ struct SectionLine {
 /// Sections under a course. Selection and arrow keys stay inside this list.
 fn section_list(
     shell: &Rc<RefCell<Shell>>,
+    term: &str,
     course_title: &str,
     sections: &[CourseSection],
 ) -> gtk::Widget {
@@ -1397,21 +1415,12 @@ fn section_list(
         column.append(&dim_label("No sections in this term."));
         return column.upcast();
     }
-    let term = shell
-        .borrow()
-        .state
-        .borrow()
-        .index
-        .catalog
-        .term
-        .code
-        .clone();
     let lines: Vec<SectionLine> = sections
         .iter()
         .map(|section| {
             let (seats, style) = seat_display(section);
             SectionLine {
-                term: term.clone(),
+                term: term.to_owned(),
                 seats,
                 style,
                 summary: format!(
@@ -1653,6 +1662,7 @@ fn fill_section_details(
     let shell_copy = shell.clone();
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
+    watch.set_widget_name("watch-section");
     let shell_watch = shell.clone();
     let term = line.term.clone();
     let section = line.section.clone();
@@ -5430,21 +5440,28 @@ fn update_prefs(shell: &Rc<RefCell<Shell>>, change: impl FnOnce(&mut SchedulePre
     refresh(shell);
 }
 
-fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    let name = course_window_name(key);
+fn course_window_frame(page: &gtk::Widget) -> adw::Clamp {
+    page.set_vexpand(true);
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(760);
+    clamp.set_tightening_threshold(480);
+    clamp.set_vexpand(true);
+    clamp.set_child(Some(page));
+    clamp
+}
+
+fn replace_course_window(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    key: &CourseKey,
+    build: impl Fn() -> gtk::Widget,
+) {
+    let name = course_window_name(term, key);
     let windows = shell.borrow().windows.borrow().clone();
     for window in windows {
-        if window.widget_name().as_str() != name || !window.is_visible() {
-            continue;
+        if window.widget_name().as_str() == name && window.is_visible() {
+            window.set_content(Some(&course_window_frame(&build())));
         }
-        let page = course_page(shell, key, false);
-        page.set_vexpand(true);
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(760);
-        clamp.set_tightening_threshold(480);
-        clamp.set_vexpand(true);
-        clamp.set_child(Some(&page));
-        window.set_content(Some(&clamp));
     }
 }
 
