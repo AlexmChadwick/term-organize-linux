@@ -2,7 +2,7 @@
 
 Linux build of Term Organize. The spec is the Swift app in [Northeastern-Term-Organize](https://github.com/AlexmChadwick/Northeastern-Term-Organize), especially the README section “On the Mac”. Shortcuts use Ctrl where the Mac app uses Command.
 
-Status words: **ported** (same behavior, covered by tests or the window), **substituted** (a Linux stand-in for an Apple-only API), **partial** (the core is there and the window does not expose all of it), **gap** (not in this build).
+Status words: **ported** (same behavior, covered by tests or the window), **Linux only** (a feature added on Linux), **substituted** (a Linux stand-in for an Apple-only API), **partial** (the core is there and the window does not expose all of it), **gap** (not in this build).
 
 ## Window
 
@@ -65,7 +65,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | PDF import of a View Plan export | `pdftotext -layout`, then `degree_format::parse` | ported |
 | Edit semesters and courses, checks, totals | Add semester, add a code, drag between semesters, duplicate checks, credit totals, offering line on each course | ported |
-| Degree plan requisites | Completed courses and earlier terms count for prerequisites. Corequisites also accept the same term. Placement tests count as met in plan checks and stay unmarked on course cards. Plans have no grades, so the app cannot verify a minimum grade. | ported |
+| Degree plan prerequisites | Completed courses and earlier terms count for prerequisites. Placement tests count as met in plan checks and stay unmarked on course cards. Plans have no grades, so the app cannot verify a minimum grade. | ported |
+| Swift checks corequisites when reorganizing a plan. Plan review checks prerequisites only. | Linux also warns about missing corequisites during plan review. As in Swift's reorganizer, completed courses and courses in earlier terms or the same term satisfy corequisites. | Linux only |
 | Export PDF in the same layout | `degree_format::pdf` (A4, Helvetica, 115-dash rule, hour labels) | ported |
 | Autofill missing catalog courses | Audit leftovers that exist in the snapshot | ported |
 | Requirements from catalog.northeastern.edu | “Load requirements” fetches the path and runs `program_parser`. Saved next to user data | ported |
