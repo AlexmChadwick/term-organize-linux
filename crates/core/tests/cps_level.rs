@@ -66,15 +66,25 @@ fn cps_detection_uses_must_lists_only() {
     assert!(!is_cps_only(&mixed));
 
     assert!(is_cps_only(&enrollment_restrictions(CPS_COLLEGE).unwrap()));
-    assert!(is_cps_only(
-        &enrollment_restrictions(CPS_COLLEGE_SHORT).unwrap()
-    ));
     let cannot = enrollment_restrictions(CANNOT_ONLY).unwrap();
     assert!(cannot
         .iter()
         .all(|item| item.kind == RestrictionKind::Cannot));
     assert!(!is_cps_only(&cannot));
     assert!(enrollment_restrictions("<p>Banner is down</p>").is_none());
+}
+
+#[test]
+fn abbreviated_college_does_not_trigger_a_cps_warning() {
+    let restrictions = enrollment_restrictions(CPS_COLLEGE_SHORT).unwrap();
+    assert_eq!(restrictions[0].values, ["Coll of Prof Studies(CPS)"]);
+    assert!(!is_cps_only(&restrictions));
+
+    let only_section = section("1", Some(restrictions));
+    let flag = only_section.cps_only();
+    assert_eq!(flag, Some(false));
+    assert_eq!(course_cps_only([flag]), Some(false));
+    assert_eq!(cps_note([flag]), None);
 }
 
 #[test]

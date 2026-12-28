@@ -10,7 +10,6 @@ pub const CPS_ONLY_NOTE: &str = "Restricted to CPS (College of Professional Stud
 pub const CPS_SOME_NOTE: &str = "Some sections are CPS only";
 
 const CPS_LEVEL_PREFIX: &str = "CPS -";
-const CPS_COLLEGE: &str = "College of Professional Studies";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,37 +66,6 @@ pub fn is_cps_college(value: &str) -> bool {
         || label.starts_with("cps -")
         || label.starts_with("cps-")
         || label.contains("college of professional studies")
-        || normalized_college(value).eq_ignore_ascii_case(CPS_COLLEGE)
-}
-
-fn normalized_college(value: &str) -> String {
-    let bare = strip_parenthetical_code(value.trim());
-    let mut out = format!(" {bare} ");
-    for (from, to) in [
-        (" Coll of ", " College of "),
-        (" Col of ", " College of "),
-        (" Coll ", " College "),
-        (" Prof ", " Professional "),
-    ] {
-        out = out.replace(from, to);
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn strip_parenthetical_code(value: &str) -> &str {
-    let Some(open) = value.rfind('(') else {
-        return value;
-    };
-    let code = value[open + 1..].trim_end_matches(')').trim();
-    if code.is_empty()
-        || code.len() > 6
-        || !code
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-    {
-        return value;
-    }
-    value[..open].trim()
 }
 
 /// A single non-CPS section rules out a course-wide restriction.
