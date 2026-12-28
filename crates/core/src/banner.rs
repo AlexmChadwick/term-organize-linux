@@ -619,34 +619,67 @@ fn jitter_seconds() -> f64 {
     f64::from(nanos % 501) / 1000.0
 }
 
+struct BannerResponse {
+    body: String,
+    cookie: String,
+}
+
 enum Attempt {
-    Ready(Box<ureq::Response>),
+    Ready(BannerResponse),
     Retry(String),
     Stop(String),
 }
 
+/// Read the body inside the retry loop. A dropped connection can fail after the
+/// headers arrive. JSON and HTML parsing stay outside so bad payloads are not retried.
 fn classify(result: Result<ureq::Response, ureq::Error>) -> Attempt {
-    match result {
-        Ok(response) => Attempt::Ready(Box::new(response)),
-        Err(ureq::Error::Status(code, _)) if !should_retry_status(code) => {
-            Attempt::Stop(format!("HTTP {code}"))
-        }
+    let response = match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => return Attempt::Retry(error.to_string()),
+    };
+    // ureq can return a final redirect or a 304 as Ok.
+    let status = response.status();
+    if should_retry_status(status) {
+        return Attempt::Retry(format!("HTTP {status}"));
+    }
+    if !(200..300).contains(&status) {
+        return Attempt::Stop(format!("HTTP {status}"));
+    }
+    let cookie = response
+        .all("set-cookie")
+        .into_iter()
+        .filter_map(|header| header.split(';').next().map(str::trim))
+        .filter(|part| {
+            part.split_once('=')
+                .is_some_and(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    match response.into_string() {
+        Ok(body) => Attempt::Ready(BannerResponse { body, cookie }),
         Err(error) => Attempt::Retry(error.to_string()),
     }
 }
 
-/// Runs a request, retrying 429, 5xx, and transport errors. Other HTTP statuses return immediately.
-fn perform(build: impl Fn() -> Attempt) -> Result<ureq::Response, String> {
+fn perform(request: impl Fn() -> Attempt) -> Result<BannerResponse, String> {
+    perform_with_backoff(request, jitter_seconds, std::thread::sleep)
+}
+
+fn perform_with_backoff(
+    mut request: impl FnMut() -> Attempt,
+    jitter: impl Fn() -> f64,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<BannerResponse, String> {
     let mut delay = 1.0;
     let mut last = String::from("Banner request failed");
     for attempt in 1..=MAX_ATTEMPTS {
-        match build() {
-            Attempt::Ready(response) => return Ok(*response),
+        match request() {
+            Attempt::Ready(response) => return Ok(response),
             Attempt::Stop(message) => return Err(message),
             Attempt::Retry(message) => last = message,
         }
-        if let Some((sleep_for, next)) = backoff(attempt, delay, jitter_seconds()) {
-            std::thread::sleep(std::time::Duration::from_secs_f64(sleep_for));
+        if let Some((sleep_for, next)) = backoff(attempt, delay, jitter()) {
+            sleep(std::time::Duration::from_secs_f64(sleep_for));
             delay = next;
         }
     }
@@ -787,9 +820,8 @@ impl BannerClient {
                     .timeout(std::time::Duration::from_secs(20))
                     .call(),
             )
-        })?
-        .into_string()
-        .map_err(|e| e.to_string())
+        })
+        .map(|response| response.body)
     }
 
     pub fn refresh_course(
@@ -1038,18 +1070,10 @@ impl BannerClient {
                     .send_string(&body),
             )
         })?;
-        let cookie = opened
-            .all("set-cookie")
-            .into_iter()
-            .filter_map(|header| header.split(';').next().map(str::trim))
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let _ = opened.into_string();
-        if cookie.is_empty() {
+        if opened.cookie.is_empty() {
             Err("Banner did not start a search session".into())
         } else {
-            Ok(cookie)
+            Ok(opened.cookie)
         }
     }
 
@@ -1063,17 +1087,15 @@ impl BannerClient {
         page_size: i32,
     ) -> Result<serde_json::Value, String> {
         let url = search_url(&self.ssb(), term, subject, number, offset, page_size);
-        let cookie = cookie.to_string();
         let body = perform(|| {
             classify(
                 ureq::get(&url)
-                    .set("Cookie", &cookie)
+                    .set("Cookie", cookie)
                     .timeout(std::time::Duration::from_secs(40))
                     .call(),
             )
         })?
-        .into_string()
-        .map_err(|e| e.to_string())?;
+        .body;
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
@@ -1292,9 +1314,8 @@ impl BannerClient {
                     .timeout(std::time::Duration::from_secs(25))
                     .send_string(&body),
             )
-        })?
-        .into_string()
-        .map_err(|e| e.to_string())
+        })
+        .map(|response| response.body)
     }
 
     /// Pause between section restriction requests so a course open does not hammer Banner.
@@ -1313,9 +1334,8 @@ impl BannerClient {
                     .timeout(std::time::Duration::from_secs(25))
                     .send_string(&body),
             )
-        })?
-        .into_string()
-        .map_err(|e| e.to_string())
+        })
+        .map(|response| response.body)
     }
 
     /// Catalog entry for one course in one term. `None` when that catalog does not list it.
@@ -2234,6 +2254,84 @@ mod tests {
     }
 
     #[test]
+    fn retry_loop_stops_on_success_or_a_permanent_http_error() {
+        for (last, expected) in [(200, "ok"), (304, "HTTP 304"), (403, "HTTP 403")] {
+            let mut responses = [429, 503, last].into_iter();
+            let mut sleeps = Vec::new();
+            let result = super::perform_with_backoff(
+                || {
+                    let code = responses.next().expect("unexpected retry");
+                    let response = ureq::Response::new(code, "fixture", "ok").unwrap();
+                    super::classify(if code >= 400 {
+                        Err(ureq::Error::Status(code, response))
+                    } else {
+                        Ok(response)
+                    })
+                },
+                || 0.25,
+                |duration| sleeps.push(duration.as_millis()),
+            );
+            assert_eq!(
+                result
+                    .map(|response| response.body)
+                    .unwrap_or_else(|error| error),
+                expected
+            );
+            assert_eq!(sleeps, [1250, 2250]);
+        }
+    }
+
+    #[test]
+    fn retry_budget_includes_body_errors_and_returns_the_last_failure_without_sleeping() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = super::perform_with_backoff(
+            || {
+                attempts += 1;
+                super::classify(match attempts {
+                    1 => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort".parse(),
+                    2 => "not an HTTP response".parse(),
+                    3 => Err(ureq::Error::Status(
+                        429,
+                        ureq::Response::new(429, "Busy", "").unwrap(),
+                    )),
+                    4 => Err(ureq::Error::Status(
+                        502,
+                        ureq::Response::new(502, "Gateway", "").unwrap(),
+                    )),
+                    _ => panic!("unexpected retry"),
+                })
+            },
+            || 0.0,
+            |duration| sleeps.push(duration.as_secs()),
+        );
+        assert_eq!(attempts, 4);
+        assert_eq!(sleeps, [1, 2, 4]);
+        assert_eq!(result.err().as_deref(), Some("HTTP 502"));
+    }
+
+    #[test]
+    fn sessions_need_a_nonempty_cookie_and_drop_cookie_attributes() {
+        let (client, server) = tcp_fixture([
+            ("200 OK", "", ""),
+            (
+                "200 OK",
+                "Set-Cookie: invalid\r\nSet-Cookie: name=; Path=/\r\n",
+                "",
+            ),
+            (
+                "200 OK",
+                "Set-Cookie: one=a=b; Path=/\r\nSet-Cookie: two=c; HttpOnly\r\n",
+                "",
+            ),
+        ]);
+        assert!(client.open_session("202710").is_err());
+        assert!(client.open_session("202710").is_err());
+        assert_eq!(client.open_session("202710").unwrap(), "one=a=b; two=c");
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
     fn backoff_doubles_and_stops_after_four_attempts() {
         let (sleep, next) = super::backoff(1, 1.0, 0.25).unwrap();
         assert!((sleep - 1.25).abs() < 1e-9);
@@ -2245,6 +2343,8 @@ mod tests {
         assert!((sleep - 16.5).abs() < 1e-9);
         assert!((next - 20.0).abs() < 1e-9);
         assert!(super::backoff(4, 20.0, 0.1).is_none());
+        assert!(super::backoff(0, 1.0, 0.0).is_none());
+        assert_eq!(super::backoff(1, 1.0, -1.0), Some((1.0, 2.0)));
         let (sleep, _) = super::backoff(1, 1.0, 9.0).unwrap();
         assert!((sleep - 1.5).abs() < 1e-9);
     }
