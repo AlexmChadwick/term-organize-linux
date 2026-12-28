@@ -701,7 +701,10 @@ pub fn measure_sections(sections: &[CourseSection]) -> Measure {
 }
 
 pub(crate) fn measure(intervals: &[Interval], options: &MeasureOptions) -> Measure {
-    let mut items = intervals.to_vec();
+    measure_in_place(&mut intervals.to_vec(), options)
+}
+
+fn measure_in_place(items: &mut [Interval], options: &MeasureOptions) -> Measure {
     // Keep catalog order for equal starts. The last meeting supplies the building for the next walk.
     items.sort_by_key(|i| (i.day, i.start));
     let mut result = Measure::default();
@@ -1817,7 +1820,6 @@ struct SearchRules {
     slot_max: Vec<i32>,
 }
 
-#[derive(Clone)]
 struct Leaf {
     picks: Vec<i32>,
     class_days: i32,
@@ -1846,6 +1848,7 @@ struct Search<'a> {
     leaf_count: usize,
     hit_limit: bool,
     collector: Vec<Leaf>,
+    scoring_intervals: Vec<Interval>,
     seq: i32,
 }
 
@@ -1932,6 +1935,7 @@ impl<'a> Search<'a> {
             leaf_count: 0,
             hit_limit: false,
             collector: vec![],
+            scoring_intervals: vec![],
             seq: 0,
         }
     }
@@ -2001,10 +2005,11 @@ impl<'a> Search<'a> {
         self.leaf_count = 0;
         self.hit_limit = false;
         self.collector.clear();
-        let domain = self.full_domain();
+        let mut domain = self.full_domain();
         let deadline =
             Instant::now() + std::time::Duration::from_secs_f64(self.limits.time_budget.max(0.05));
         let mut ctx = Walk {
+            changes: vec![],
             picks: vec![-1; self.slots.len()],
             chosen: 0,
             nodes: 0,
@@ -2016,7 +2021,7 @@ impl<'a> Search<'a> {
         };
         self.descend(
             0,
-            &domain,
+            &mut domain,
             &mut ctx,
             false,
             self.limits.max_exhaustive_leaves,
@@ -2041,10 +2046,11 @@ impl<'a> Search<'a> {
         sort: ScheduleSort,
     ) {
         self.leaf_count = 0;
-        let domain = self.full_domain();
+        let mut domain = self.full_domain();
         let deadline = Instant::now()
             + std::time::Duration::from_secs_f64(self.limits.sample_time_budget.max(0.05));
         let mut ctx = Walk {
+            changes: vec![],
             picks: vec![-1; self.slots.len()],
             chosen: 0,
             nodes: 0,
@@ -2057,7 +2063,7 @@ impl<'a> Search<'a> {
         let mut rng = SplitMix::new(self.seed);
         self.descend(
             0,
-            &domain,
+            &mut domain,
             &mut ctx,
             true,
             self.limits.sample_leaves,
@@ -2090,7 +2096,7 @@ impl<'a> Search<'a> {
     fn descend(
         &mut self,
         depth: usize,
-        domain: &[Vec<u64>],
+        domain: &mut [Vec<u64>],
         ctx: &mut Walk,
         sampled: bool,
         max_leaves: usize,
@@ -2162,8 +2168,7 @@ impl<'a> Search<'a> {
         if !self.slots[depth].is_required && self.feasible(depth, domain, ctx, depth + 1) {
             options_local.push(-1);
         }
-        let words = domain[depth].clone();
-        for (word_index, mut bits) in words.into_iter().enumerate() {
+        for (word_index, mut bits) in domain[depth].iter().copied().enumerate() {
             while bits != 0 {
                 let local = word_index * 64 + bits.trailing_zeros() as usize;
                 bits &= bits.wrapping_sub(1);
@@ -2177,7 +2182,6 @@ impl<'a> Search<'a> {
         if sampled {
             options_local = shuffle(options_local, rng);
             let mut remaining = max_leaves.saturating_sub(self.leaf_count).max(1);
-            let mut left = options_local.len();
             for option in options_local {
                 if ctx.aborted || remaining == 0 {
                     break;
@@ -2201,8 +2205,6 @@ impl<'a> Search<'a> {
                 );
                 let got = self.leaf_count.saturating_sub(before);
                 remaining = remaining.saturating_sub(got.max(1).min(remaining));
-                left = left.saturating_sub(1);
-                let _ = left;
             }
             return;
         }
@@ -2234,7 +2236,7 @@ impl<'a> Search<'a> {
         &mut self,
         depth: usize,
         option: i32,
-        domain: &[Vec<u64>],
+        domain: &mut [Vec<u64>],
         ctx: &mut Walk,
         sampled: bool,
         max_leaves: usize,
@@ -2268,53 +2270,61 @@ impl<'a> Search<'a> {
         }
         let local = option as usize;
         let g = self.slots[depth].start + local;
-        let Some(next) = self.forward(domain, depth, g) else {
-            return;
-        };
-        if !self.can_add(g, depth, ctx) {
-            return;
+        let checkpoint = ctx.changes.len();
+        if self.forward(domain, depth, g, &mut ctx.changes) {
+            self.take(g, depth, ctx);
+            ctx.picks[depth] = option;
+            ctx.chosen += 1;
+            self.descend(
+                depth + 1,
+                domain,
+                ctx,
+                sampled,
+                max_leaves,
+                deadline,
+                intervals,
+                interval_start,
+                points,
+                weights,
+                options,
+                sort,
+                rng,
+            );
+            ctx.chosen -= 1;
+            ctx.picks[depth] = -1;
+            self.release(g, depth, ctx);
         }
-        self.take(g, depth, ctx);
-        ctx.picks[depth] = option;
-        ctx.chosen += 1;
-        self.descend(
-            depth + 1,
-            &next,
-            ctx,
-            sampled,
-            max_leaves,
-            deadline,
-            intervals,
-            interval_start,
-            points,
-            weights,
-            options,
-            sort,
-            rng,
-        );
-        ctx.chosen -= 1;
-        ctx.picks[depth] = -1;
-        self.release(g, depth, ctx);
+        // A pruned branch can already have narrowed several slots.
+        for (s, k, old) in ctx.changes.drain(checkpoint..) {
+            domain[s][k] = old;
+        }
     }
 
-    fn forward(&self, domain: &[Vec<u64>], depth: usize, g: usize) -> Option<Vec<Vec<u64>>> {
-        let mut next = domain.to_vec();
-        for s in 0..self.slots.len() {
+    fn forward(
+        &self,
+        domain: &mut [Vec<u64>],
+        depth: usize,
+        g: usize,
+        changes: &mut Vec<(usize, usize, u64)>,
+    ) -> bool {
+        for (s, words) in domain.iter_mut().enumerate() {
             if s == depth {
                 continue;
             }
-            let compat = &self.compat[g][s];
             let mut any = false;
-            for (k, word) in next[s].iter_mut().enumerate() {
-                let mask = compat.get(k).copied().unwrap_or(0);
-                *word &= mask;
-                any |= *word != 0;
+            for (k, word) in words.iter_mut().enumerate() {
+                let next = *word & self.compat[g][s][k];
+                if next != *word {
+                    changes.push((s, k, *word));
+                    *word = next;
+                }
+                any |= next != 0;
             }
             if !any && s > depth && self.slots[s].is_required {
-                return None;
+                return false;
             }
         }
-        Some(next)
+        true
     }
 
     fn can_add(&self, g: usize, slot: usize, ctx: &Walk) -> bool {
@@ -2464,7 +2474,8 @@ impl<'a> Search<'a> {
         options: &MeasureOptions,
         sort: ScheduleSort,
     ) {
-        let mut own = vec![];
+        let own = &mut self.scoring_intervals;
+        own.clear();
         let mut min_seats = i32::MAX;
         let mut total_seats = 0;
         let mut full = 0;
@@ -2483,15 +2494,16 @@ impl<'a> Search<'a> {
             }
             extra += points[g];
         }
-        let raw = measure(&own, options);
+        let raw = measure_in_place(own, options);
         let seats_floor = if min_seats == i32::MAX { 0 } else { min_seats };
         let latest = if raw.latest == i32::MIN {
             0
         } else {
             raw.latest
         };
-        let leaf = Leaf {
-            picks: ctx.picks.clone(),
+        // Ranking uses metrics and sequence only. Copy picks for retained leaves.
+        let mut leaf = Leaf {
+            picks: vec![],
             class_days: raw.class_days,
             campus_days: raw.campus_days,
             earliest: raw.earliest,
@@ -2506,9 +2518,12 @@ impl<'a> Search<'a> {
         self.seq += 1;
         let capacity = self.limits.max_results.max(1);
         if self.collector.len() < capacity {
+            leaf.picks = ctx.picks.clone();
             self.collector.push(leaf);
             self.sift_up(self.collector.len() - 1, sort);
         } else if precedes(sort, &leaf, &self.collector[0]) {
+            leaf.picks = std::mem::take(&mut self.collector[0].picks);
+            leaf.picks.copy_from_slice(&ctx.picks);
             self.collector[0] = leaf;
             self.sift_down(0, sort);
         }
@@ -2615,6 +2630,7 @@ impl<'a> Search<'a> {
 }
 
 struct Walk {
+    changes: Vec<(usize, usize, u64)>,
     picks: Vec<i32>,
     chosen: i32,
     nodes: usize,
