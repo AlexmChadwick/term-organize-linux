@@ -645,10 +645,65 @@ mod tests {
         plan
     }
 
-    #[test]
-    fn legacy_student_suffixes_are_repaired_on_load_and_restore() {
+    fn redacted_outputs(data: &UserData) -> [String; 5] {
         use crate::{degree_format, sync};
 
+        let plan = &data.degree_plans[0];
+        let entity = sync::Entity::DegreePlan(plan.clone());
+        let payload = sync::payload_for(&entity, &BTreeMap::new()).unwrap();
+        let record = sync::export_snapshot(data)
+            .into_iter()
+            .find(|record| record.kind == "degree")
+            .unwrap();
+        [
+            export_json(data, false),
+            degree_format::text(plan, 0, false),
+            degree_format::pdf_text(&degree_format::pdf(plan, 0, false)),
+            String::from_utf8(payload).unwrap(),
+            record.payload.to_string(),
+        ]
+    }
+
+    #[test]
+    fn student_name_and_id_columns_stay_private_on_parse_and_restore() {
+        for program in [
+            "CS    Student Name : Ada    Student ID : 123",
+            "CSSTUDENT\t  NAME: AdaStudentID: 123",
+            "CS StudentName : Ada Student ID: 123",
+        ] {
+            let header = format!("Plan Name: Fall\nProgram: {program}");
+            let plan = crate::degree_format::parse(&header, Some("PRIVATE_FILE.pdf"))
+                .unwrap()
+                .plan;
+            assert_eq!(plan.student_name.as_deref(), Some("Ada"));
+            assert_eq!(plan.student_id.as_deref(), Some("123"));
+            let fresh = UserData {
+                degree_plans: vec![plan],
+                ..UserData::default()
+            };
+            let legacy = serde_json::json!({"degreePlans": [{
+                "name": "Fall", "program": program, "importedFrom": "PRIVATE_FILE.pdf"
+            }]})
+            .to_string();
+            let restored = import_json(&legacy);
+            assert_eq!(restored.degree_plans[0].student_name, None);
+            assert_eq!(restored.degree_plans[0].student_id, None);
+            for data in [&fresh, &restored] {
+                assert_eq!(data.degree_plans[0].program.as_deref(), Some("CS"));
+            }
+            for data in [fresh, restored, UserData::from_json_lossy(&legacy)] {
+                for output in redacted_outputs(&data) {
+                    assert!(output.contains("CS"));
+                    assert!(!output.contains("Ada"));
+                    assert!(!output.contains("PRIVATE_FILE"));
+                    assert!(!output.to_ascii_lowercase().contains("student"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_student_suffixes_are_repaired_on_load_and_restore() {
         let fixture = r#"{"degreePlans":[{
             "name":"Fall StudentID: PRIVATE_ID",
             "program":"Honors Program: RoboticsStudent : PRIVATE_NAME",
@@ -676,20 +731,7 @@ mod tests {
             restored,
             UserData::from_json_lossy(fixture),
         ] {
-            let plan = &data.degree_plans[0];
-            let entity = sync::Entity::DegreePlan(plan.clone());
-            let payload = sync::payload_for(&entity, &BTreeMap::new()).unwrap();
-            let record = sync::export_snapshot(&data)
-                .into_iter()
-                .find(|record| record.kind == "degree")
-                .unwrap();
-            for output in [
-                export_json(&data, false),
-                degree_format::text(plan, 0, false),
-                degree_format::pdf_text(&degree_format::pdf(plan, 0, false)),
-                String::from_utf8(payload).unwrap(),
-                record.payload.to_string(),
-            ] {
+            for output in redacted_outputs(&data) {
                 assert!(output.contains("Fall"));
                 assert!(output.contains("Honors Program: Robotics"));
                 assert!(!output.contains("PRIVATE_"));

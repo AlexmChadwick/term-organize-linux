@@ -172,7 +172,7 @@ fn is_separator(line: &str) -> bool {
 
 const PUBLIC_LABEL: &str =
     r"(?:^|\t| {2,})(?:printed|(?:degree\s+audit\s+)?plan\s+name|program)\s*:";
-const STUDENT_LABEL: &str = r"student(?:\s*id)?\s*:";
+const STUDENT_LABEL: &str = r"student(?:\s*(?:name|id))?\s*:";
 
 // Older imports stored the entire line after the public label. Never infer
 // consent or repopulate cleared student fields from a leftover suffix.
@@ -192,11 +192,11 @@ pub(crate) fn repair_legacy_headers(plan: &mut DegreePlan) {
     }
 }
 
-// Poppler can join columns. Require a tab or a run of spaces before a second
-// public label, but recognize private labels even if the gap disappeared.
+// Consume the value padding with each label. A second public column then
+// needs a value followed by a new gap. Poppler can join private labels.
 fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
     static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(&format!("(?i-u){PUBLIC_LABEL}|{STUDENT_LABEL}")).unwrap()
+        regex::Regex::new(&format!("(?i-u)(?:{PUBLIC_LABEL}|{STUDENT_LABEL})[ \t]*")).unwrap()
     });
     let mut labels = LABEL.find_iter(line).peekable();
     if labels.peek().is_none_or(|c| c.start() != 0) {
@@ -206,11 +206,11 @@ fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
         let start = label.end();
         let end = labels.peek().map_or(line.len(), |c| c.start());
         let value = collapse_spaces(&line[start..end]);
-        let key = collapse_spaces(label.as_str().trim_end_matches(':'));
+        let key = collapse_spaces(label.as_str().trim_end().trim_end_matches(':'));
         match key.to_ascii_lowercase().as_str() {
             "printed" => plan.printed_at = parse_printed_date(&value).map(|t| t.to_string()),
             "studentid" | "student id" => plan.student_id = blank_none(&value),
-            "student" => plan.student_name = blank_none(&value),
+            "student" | "studentname" | "student name" => plan.student_name = blank_none(&value),
             "degree audit plan name" | "plan name" => {
                 plan.name = value;
                 *saw = true;
@@ -679,6 +679,31 @@ mod tests {
         assert_eq!(redacted["program"], "CS");
         assert!(redacted.get("studentName").is_none());
         assert!(redacted.get("studentId").is_none());
+    }
+
+    #[test]
+    fn plan_name_can_start_with_a_public_label_even_without_courses() {
+        let mut plan = DegreePlan {
+            name: "Program: Robotics".into(),
+            program: Some("CS".into()),
+            ..DegreePlan::default()
+        };
+        for course_count in 0..=1 {
+            if course_count == 1 {
+                plan.completed
+                    .push(parse_course_line("CS 8982 (1.0 Hour) Readings").unwrap());
+            }
+            for output in [text(&plan, 0, false), pdf_text(&pdf(&plan, 0, false))] {
+                let copy = parse(&output, None).unwrap().plan;
+                assert_eq!(copy.name, plan.name);
+                assert_eq!(copy.program, plan.program);
+                assert_eq!(copy.completed.len(), course_count);
+            }
+        }
+        let columns = "Plan Name:    Program: Robotics\tProgram: CS";
+        let copy = parse(columns, None).unwrap().plan;
+        assert_eq!(copy.name, plan.name);
+        assert_eq!(copy.program, plan.program);
     }
 
     #[test]
