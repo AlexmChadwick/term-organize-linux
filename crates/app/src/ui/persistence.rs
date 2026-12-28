@@ -6,6 +6,66 @@ use std::path::Path;
 const READ_ERROR: &str = "Cannot read the import file. Choose a readable UTF-8 JSON file.";
 const INVALID_IMPORT: &str = "Cannot import incomplete or unsupported user data.";
 
+pub(super) fn load_startup(
+    dir: &Path,
+    term_code: &str,
+    courses: &[Course],
+) -> (
+    UserData,
+    store::FileStamp,
+    store::FolderSync,
+    Option<&'static str>,
+) {
+    let (mut stamp, mut warning) = store::load_with_warning(dir);
+    let mut data = stamp.baseline.clone();
+    let mut pulled = false;
+    let mut folder_sync = store::FolderSync::default();
+    if warning.is_none() {
+        match folder_sync.pull(dir, &data, &stamp) {
+            Ok(Some(imported)) => {
+                data = imported;
+                pulled = true;
+            }
+            Ok(None) if folder_sync.needs_reconnect(&data) => {
+                warning =
+                    Some("Kept your local changes. Turn folder sync off and back on to merge.");
+            }
+            Ok(None) => {}
+            Err(_) => {
+                warning =
+                    Some("Cannot load folder sync data. Check the folder and reconnect to merge.")
+            }
+        }
+    }
+    if data.preferences.selected_term_code.is_none() {
+        data.preferences.selected_term_code = Some(term_code.to_owned());
+    }
+    let loaded = data.clone();
+    planlogic::clamp_saved_credits(&mut data, courses);
+    if pulled || data != loaded {
+        match store::save_merging(dir, &data, &stamp) {
+            Ok((saved, next)) => {
+                data = saved;
+                warning = next.durability_warning.or(warning);
+                if pulled
+                    && next.durability_warning.is_none()
+                    && folder_sync.record_pull(dir, loaded, &next).is_err()
+                {
+                    warning
+                        .get_or_insert("Could not record folder sync status. Reconnect to merge.");
+                }
+                stamp = next;
+            }
+            Err(_) => {
+                data = stamp.baseline.clone();
+                folder_sync = store::FolderSync::default();
+                warning = Some("Cannot save startup changes. Using the previous local data.");
+            }
+        }
+    }
+    (data, stamp, folder_sync, warning)
+}
+
 pub(super) fn read_import(
     file: &gio::File,
     local: &AppPreferences,
@@ -205,6 +265,22 @@ mod tests {
         let warning = save_changes(&dir, &mut data, &mut stamp, &mut sync).unwrap();
         assert!(warning.unwrap().contains("Saved locally"));
         assert_eq!(stamp.baseline, data);
+        assert_eq!(store::load_user_checked(&dir).unwrap(), data);
+        assert_eq!(store::load_user_checked(&folder).unwrap(), remote);
+
+        // The first push never succeeded, so no shared baseline exists yet.
+        remote.create_plan("Another save", "202710");
+        store::save_user(&folder, &remote).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(folder.join("user.json"))
+            .unwrap();
+        file.set_modified(stamp.mtime.unwrap() + Duration::from_secs(10))
+            .unwrap();
+        let (reopened, _, mut sync, warning) = load_startup(&dir, "202710", &[]);
+        assert!(warning.unwrap().contains("off and back on"));
+        assert_eq!(reopened.plans, data.plans);
+        assert!(sync.push(&dir, &reopened).is_err());
         assert_eq!(store::load_user_checked(&dir).unwrap(), data);
         assert_eq!(store::load_user_checked(&folder).unwrap(), remote);
         fs::remove_dir_all(dir).unwrap();

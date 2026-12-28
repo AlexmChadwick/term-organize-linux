@@ -233,39 +233,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         return;
     };
     let dir = store::data_dir();
-    let (mut stamp, mut warning) = store::load_with_warning(&dir);
-    let mut data = stamp.baseline.clone();
-    let mut pulled = false;
-    let mut folder_sync = store::FolderSync::default();
-    if warning.is_none() {
-        match folder_sync.pull(&dir, &data, &stamp) {
-            Ok(Some(imported)) => {
-                data = imported;
-                pulled = true;
-            }
-            Ok(None) => {}
-            Err(_) => warning = Some("Cannot load the sync folder file. Using local data."),
-        }
-    }
-    if data.preferences.selected_term_code.is_none() {
-        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
-    }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if pulled || data != loaded {
-        match store::save_merging(&dir, &data, &stamp) {
-            Ok((saved, next)) => {
-                data = saved;
-                warning = next.durability_warning.or(warning);
-                stamp = next;
-            }
-            Err(_) => {
-                data = stamp.baseline.clone();
-                folder_sync = store::FolderSync::default();
-                warning = Some("Cannot save startup changes. Using the previous local data.");
-            }
-        }
-    }
+    let (data, stamp, folder_sync, warning) =
+        persistence::load_startup(&dir, &index.catalog.term.code, &index.catalog.courses);
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
     let toast = adw::ToastOverlay::new();

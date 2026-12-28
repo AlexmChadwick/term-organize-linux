@@ -77,9 +77,11 @@ Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog
 
 Each local save keeps the previous file in `user.json.bak`. If the app cannot decode `user.json`, it warns you and shows the backup when available. Changes cannot be saved while the file is invalid. Close the app and MCP server, preserve both files, then restore a known good copy as `user.json`. For a newer file version, use a compatible app version.
 
-In Settings, choose a separate folder, apply the path, and enable sync. Connecting to an existing folder combines its plans with yours before saving. If the same plan has different edits, the app keeps the folder version and a separate local edit marked "(edited in app)". On later launches a newer, complete folder snapshot replaces local collections. Only matching local degree plans supply student fields and PDF filenames. Search history, folder settings and the export opt-in stay local.
+In Settings, choose a separate folder, apply the path, and enable sync. Connecting to an existing folder combines its plans with yours before saving. If the same plan has different edits, the app keeps the folder version and a separate local edit marked "(edited in app)". Only matching local degree plans supply student fields and PDF filenames. Search history, folder settings and the export opt-in stay local.
 
-If the folder changes while you work, the app keeps your local save and leaves the other writer's file alone. Turn sync off and back on to combine the files again. An invalid or newer-format snapshot must be repaired or moved before the app will sync with it. If the app warns that it replaced a file but could not sync the directory, the change is visible but might be lost after a crash. Keep the backup until you have verified the change.
+The app keeps the folder identity and file hashes in `folder-sync.json` beside your local `user.json`. If the folder is unchanged, the next app save includes local edits made while the app was closed, including MCP edits and seat checks. A newer, complete folder snapshot replaces local collections on launch only when the local file still matches the last sync.
+
+If both copies changed, the app keeps your local save across restarts and leaves the other writer's file alone. Turn sync off and back on to combine the files. You may also need to reconnect if the files differ and the app has no record of the last sync. Repair or move an invalid or newer-format snapshot before reconnecting. If the app warns that it replaced a file but could not sync the directory, the change is visible but might be lost after a crash. Keep the backup until you have verified the change.
 
 ## Commands
 
