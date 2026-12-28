@@ -597,6 +597,38 @@ fn outcome_json(outcome: &reorganize::ReorganizeOutcome) -> Result<Value, ToolEr
     }))
 }
 
+// A PDF import can repeat the student fields in the plan name or free
+// text on a row. Scrub display text only, leaving identifiers and the
+// local user file intact.
+fn plan_text(plan: &DegreePlan, text: &str) -> String {
+    let mut output = text.to_owned();
+    for private in [plan.student_name.as_deref(), plan.student_id.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let mut clean = String::new();
+        let mut last = 0;
+        for (start, _) in output.match_indices(private) {
+            let end = start + private.len();
+            if output[..start].ends_with(char::is_alphanumeric)
+                || output[end..].starts_with(char::is_alphanumeric)
+            {
+                continue;
+            }
+            clean.push_str(&output[last..start]);
+            clean.push_str("[redacted]");
+            last = end;
+        }
+        if last > 0 {
+            clean.push_str(&output[last..]);
+            output = clean;
+        }
+    }
+    output
+}
+
 pub fn list_plans(dir: &Path) -> Result<Value, ToolError> {
     let data = planfile::read_user(dir).map_err(ToolError::from_plan)?;
     let plans: Vec<Value> = data
@@ -605,7 +637,7 @@ pub fn list_plans(dir: &Path) -> Result<Value, ToolError> {
         .map(|plan| {
             json!({
                 "id": plan.id.to_string(),
-                "name": plan.name,
+                "name": plan_text(plan, &plan.name),
                 "terms": plan.terms.iter().map(|term| json!({
                     "term": term_code(term).unwrap_or_else(|| term.name()),
                     "name": term.name(),
@@ -999,30 +1031,30 @@ fn plan_value(dir: &Path, id: Uuid) -> Result<Value, ToolError> {
         .ok_or_else(|| ToolError::not_found("No degree plan has that id."))?;
     Ok(json!({
         "id": plan.id.to_string(),
-        "name": plan.name,
+        "name": plan_text(plan, &plan.name),
         "revision": plan_revision(&data, id),
         "updated_at": plan.updated_at,
-        "terms": plan.terms.iter().map(term_json).collect::<Vec<_>>(),
+        "terms": plan.terms.iter().map(|term| term_json(plan, term)).collect::<Vec<_>>(),
         "validation": validation(plan),
     }))
 }
 
-fn term_json(term: &DegreePlanTerm) -> Value {
+fn term_json(plan: &DegreePlan, term: &DegreePlanTerm) -> Value {
     let index = reorganize::catalog_for_term(catalogs(), term.season, term.year);
     json!({
         "term": index
             .map(|catalog| catalog.catalog.term.code.clone())
             .unwrap_or_else(|| term.name()),
         "name": term.name(),
-        "courses": term.courses.iter().map(|course| course_row(course, index)).collect::<Vec<_>>(),
+        "courses": term.courses.iter().map(|course| course_row(plan, course, index)).collect::<Vec<_>>(),
     })
 }
 
-fn course_row(course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value {
+fn course_row(plan: &DegreePlan, course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value {
     let Some(key) = &course.key else {
         return json!({
-            "label": course.label,
-            "title": course.title,
+            "label": plan_text(plan, &course.label),
+            "title": plan_text(plan, &course.title),
             "credits": course.credits,
             "crn": Value::Null,
             "section": Value::Null,
@@ -1042,7 +1074,7 @@ fn course_row(course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value 
     json!({
         "subject": key.subject,
         "number": key.number,
-        "title": course.title,
+        "title": plan_text(plan, &course.title),
         "credits": course.credits,
         "credit_low": listed.map(|item| item.min_credits),
         "credit_high": listed.map(|item| item.max_credits),

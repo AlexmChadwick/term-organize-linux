@@ -5,11 +5,13 @@ use crate::tools::{self, ToolError};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResponse, CallToolResult, Implementation, ProtocolVersion, ServerCapabilities,
+    ServerConfig,
 };
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use termorganize_core::email::redact_json_emails;
 
 pub const INSTRUCTIONS: &str = "Unofficial Northeastern course planner. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox. Reads the bundled Fall 2026 and Spring 2027 catalogs only. Can read and update degree plans stored in the local Term Organize user file. Does not use the network, does not log in, and does not return student name or student ID.";
 
@@ -64,32 +66,25 @@ pub fn resolve_mcp_data_dir(flag: Option<&Path>, mcp_env: Option<&str>) -> PathB
     termorganize_core::store::data_dir()
 }
 
-/// rmcp turns a schema mismatch into `isError` text and no `structuredContent`.
-/// Every tool's argument failure has to use the same error object as the others.
-fn argument_error(response: rmcp::model::CallToolResponse) -> rmcp::model::CallToolResponse {
-    let rmcp::model::CallToolResponse::Complete(result) = response else {
-        return response;
-    };
-    if result.is_error != Some(true) || result.structured_content.is_some() {
-        return rmcp::model::CallToolResponse::Complete(result);
-    }
-    let message = result
-        .content
-        .first()
-        .and_then(|block| block.as_text())
-        .map(|text| text.text.clone())
-        .unwrap_or_default();
-    const PREFIX: &str = "failed to deserialize parameters:";
-    if !message.starts_with(PREFIX) {
-        return rmcp::model::CallToolResponse::Complete(result);
-    }
-    finish(Err(ToolError::invalid(message))).into()
+// Deserializer messages can contain the rejected value. Do not reflect it
+// in either representation of a tool error.
+fn invalid_arguments() -> CallToolResponse {
+    finish(Err(ToolError::invalid(
+        "Check the required arguments and their types in tools/list.",
+    )))
+    .into()
 }
 
 fn finish(result: Result<serde_json::Value, ToolError>) -> CallToolResult {
-    match result {
-        Ok(value) => CallToolResult::structured(value),
-        Err(error) => CallToolResult::structured_error(error.to_value()),
+    // Free text in titles, plan labels and diagnostics can contain addresses
+    // too. Filter before rmcp creates the text copy of structuredContent.
+    let failed = result.is_err();
+    let mut body = result.unwrap_or_else(|error| error.to_value());
+    redact_json_emails(&mut body);
+    if failed {
+        CallToolResult::structured_error(body)
+    } else {
+        CallToolResult::structured(body)
     }
 }
 
@@ -104,7 +99,7 @@ impl TermOrganize {
         )
     )]
     fn list_terms(&self) -> CallToolResult {
-        CallToolResult::structured(tools::list_terms())
+        finish(Ok(tools::list_terms()))
     }
 
     #[tool(
@@ -341,18 +336,24 @@ impl ServerHandler for TermOrganize {
             .into());
         }
         if !self.tool_router.has_route(name) {
-            return Ok(finish(Err(ToolError::unknown_tool(format!(
-                "Unknown tool \"{name}\"."
-            ))))
+            return Ok(finish(Err(ToolError::unknown_tool(
+                "Unknown tool. See tools/list for available tools.",
+            )))
             .into());
         }
         let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         match self.tool_router.call(context).await {
-            Ok(response) => Ok(argument_error(response)),
-            Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
-                Ok(finish(Err(ToolError::invalid(error.message.to_string()))).into())
+            // Our own errors are structured. rmcp can report a schema
+            // mismatch as either a text-only error or INVALID_PARAMS.
+            Ok(CallToolResponse::Complete(result))
+                if result.is_error == Some(true) && result.structured_content.is_none() =>
+            {
+                Ok(invalid_arguments())
             }
-            Err(error) => Err(error),
+            Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
+                Ok(invalid_arguments())
+            }
+            other => other,
         }
     }
 

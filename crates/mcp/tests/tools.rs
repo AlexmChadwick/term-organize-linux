@@ -74,7 +74,7 @@ fn every_catalog_tool_reads_the_bundled_terms() {
     for section in sections {
         for instructor in section["instructors"].as_array().unwrap() {
             if let Some(email) = instructor["email"].as_str() {
-                assert!(is_northeastern_address(email), "{email}");
+                assert!(email.split(' ').all(is_northeastern_address));
             }
         }
     }
@@ -141,19 +141,16 @@ fn bundled_instructor_emails_stay_on_northeastern_domains() {
             let value = term_organize_mcp::present::section_json(section);
             for instructor in value["instructors"].as_array().unwrap() {
                 if let Some(email) = instructor["email"].as_str() {
-                    assert!(
-                        is_northeastern_address(email),
-                        "{} leaked {email}",
-                        section.crn
-                    );
-                    let domain = email.rsplit_once('@').unwrap().1.to_ascii_lowercase();
-                    assert!(
-                        domain == "northeastern.edu" || domain == "neu.edu",
-                        "{} leaked subdomain {email}",
-                        section.crn
-                    );
-                    assert!(!email.to_ascii_lowercase().contains("husky.neu.edu"));
-                    assert!(!email.to_ascii_lowercase().contains("ccs.neu.edu"));
+                    for address in email.split(' ') {
+                        let (local, domain) = address.split_once('@').expect("complete address");
+                        assert!(!local.is_empty() && !local.contains(char::is_whitespace));
+                        assert!(
+                            domain.eq_ignore_ascii_case("northeastern.edu")
+                                || domain.eq_ignore_ascii_case("neu.edu"),
+                            "unexpected instructor domain on CRN {}",
+                            section.crn
+                        );
+                    }
                 }
             }
         }

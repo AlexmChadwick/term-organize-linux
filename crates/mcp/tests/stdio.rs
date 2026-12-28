@@ -519,3 +519,110 @@ fn duplicate_crns_report_each_real_overlap_once() {
     assert_eq!(plan["validation"]["clashes"], json!([]));
     client.finish();
 }
+
+#[test]
+fn schema_and_lookup_errors_do_not_echo_private_values() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    for (id, (name, args, code)) in [
+        (
+            "rename_plan",
+            json!({"plan_id":"bad","name":"N","expected_revision":"PRIVATE_MARKER"}),
+            "invalid_argument",
+        ),
+        (
+            "search_courses",
+            json!({"term":"202710", "level":"PRIVATE_MARKER"}),
+            "invalid_argument",
+        ),
+        ("PRIVATE_MARKER", json!({}), "unknown_tool"),
+        (
+            "get_course",
+            json!({"term":"202710","subject":"CS","number":"PRIVATE_MARKER@example.org"}),
+            "not_found",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = client.call(2 + id as i32, name, args);
+        assert_eq!(result["error"]["code"], code);
+        assert!(!result.to_string().contains("PRIVATE_MARKER"));
+    }
+    assert!(!client.dir.join("user.json").exists());
+    client.finish();
+}
+
+#[test]
+fn imported_fields_stay_private_in_tool_results_and_intact_on_disk() {
+    use termorganize_core::model::{DegreePlan, DegreePlanCourse, DegreePlanTerm, PlanSeason};
+    use termorganize_core::{store, UserData};
+
+    let mut client = Client::start(&[]);
+    let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+    term.courses.push(DegreePlanCourse::other(
+        "Transfer (ID_MARKER)",
+        "Elective NAME_MARKER contact@outside.test",
+        3.0,
+    ));
+    let mut data = UserData::default();
+    let id = data.add_degree_plan(DegreePlan {
+        name: "Draft NAME_MARKER - ID_MARKER".into(),
+        student_name: Some("NAME_MARKER".into()),
+        student_id: Some("ID_MARKER".into()),
+        imported_from: Some("SOURCE_MARKER.pdf".into()),
+        program: Some("PROGRAM_MARKER".into()),
+        terms: vec![term],
+        ..Default::default()
+    });
+    store::save_user(&client.dir, &data).unwrap();
+    client.initialize();
+    let listed = client.call(2, "list_plans", json!({}));
+    let read = client.call(3, "get_plan", json!({"plan_id":id}));
+    assert_eq!(listed["plans"][0]["name"], "Draft [redacted] - [redacted]");
+    assert_eq!(
+        read["terms"][0]["courses"][0]["label"],
+        "Transfer ([redacted])"
+    );
+    let preview = client.call(4, "reorganize_plan", json!({"plan_id":id}));
+    let applied = client.call(
+        5,
+        "apply_reorganize",
+        json!({"plan_id":id,"expected_revision":1}),
+    );
+    let renamed = client.call(
+        6,
+        "rename_plan",
+        json!({
+            "plan_id":id,"name":"New contact@outside.test allowed@NEU.edu","expected_revision":1
+        }),
+    );
+    assert_eq!(renamed["name"], "New allowed@NEU.edu");
+    assert_eq!(renamed["revision"], 2);
+    let stale = client.call(
+        7,
+        "delete_plan",
+        json!({"plan_id":id,"confirm":true,"expected_revision":1}),
+    );
+    assert_eq!(stale["error"]["code"], "revision_conflict");
+    for body in [listed, read, preview, applied, renamed, stale] {
+        let text = body.to_string();
+        for private in [
+            "studentName",
+            "studentId",
+            "studentID",
+            "student_name",
+            "student_id",
+            "_MARKER",
+            "outside.test",
+        ] {
+            assert!(!text.contains(private), "leaked {private}");
+        }
+    }
+    let saved = &store::load_user_checked(&client.dir).unwrap().degree_plans[0];
+    assert_eq!(saved.student_name.as_deref(), Some("NAME_MARKER"));
+    assert_eq!(saved.student_id.as_deref(), Some("ID_MARKER"));
+    assert_eq!(saved.terms[0].courses[0].label, "Transfer (ID_MARKER)");
+    assert_eq!(saved.name, "New contact@outside.test allowed@NEU.edu");
+    client.finish();
+}

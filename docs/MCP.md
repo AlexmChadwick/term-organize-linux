@@ -19,7 +19,9 @@ SHARED CONTRACT
 
 The server does not use the network, does not log in, and does not return student name or student ID. Those fields can sit in the file after a PDF import. They stay there for the app, and they are left out of every MCP response.
 
-Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
+Instructor addresses pass through the app's filter (`crates/core/src/email.rs`). Only the exact domains `northeastern.edu` and `neu.edu` qualify, regardless of ASCII case. Multiple qualifying addresses share one space-separated field. If none qualify, the field is omitted. The server also filters addresses in free text before creating the two copies of each tool result.
+
+If a plan name, course title or row label repeats the imported student name or ID as a standalone value, the response replaces that exact text with `[redacted]`. This leaves the stored text intact. Avoid putting personal information in free text or request IDs. The server cannot recognize arbitrary personal details and must return request IDs to the client.
 
 ## Stdio errors
 
