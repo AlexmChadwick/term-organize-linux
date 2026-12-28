@@ -521,7 +521,7 @@ fn page_root() -> gtk::Box {
 }
 
 fn page_title(text: &str) -> gtk::Label {
-    let heading = gtk::Label::new(Some(text));
+    let heading = accessibility::heading(text, 1);
     heading.add_css_class("title-1");
     heading.set_xalign(0.0);
     heading.set_wrap(true);
@@ -1078,7 +1078,14 @@ fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
 }
 
 /// Small whole-number stepper. The label reads `Credits: 4 (1 to 8)`.
-pub fn credit_spin(low: f64, high: f64, value: f64, changed: impl Fn(f64) + 'static) -> gtk::Box {
+pub fn credit_spin(
+    id: Uuid,
+    course: &str,
+    low: f64,
+    high: f64,
+    value: f64,
+    changed: impl Fn(f64) + 'static,
+) -> gtk::Box {
     use std::cell::Cell;
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_valign(gtk::Align::Center);
@@ -1094,6 +1101,8 @@ pub fn credit_spin(low: f64, high: f64, value: f64, changed: impl Fn(f64) + 'sta
     label.add_css_class("dim-label");
     label.set_xalign(0.0);
     let spin = gtk::SpinButton::with_range(low.ceil(), high.floor().max(low.ceil()), 1.0);
+    focus::mark(&spin, &format!("credits-{id}"));
+    accessibility::entry_label(&spin, &format!("Credits for {course}"));
     spin.set_digits(0);
     spin.set_snap_to_ticks(true);
     spin.set_numeric(true);
@@ -1412,6 +1421,7 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
     list.set_widget_name(&format!("to-list-semester-{}", semester.id));
+    accessibility::label(&list, &format!("Courses in {}", semester.title));
     let count = semester.courses.len() as i32;
     let ids: Vec<Uuid> = semester.courses.iter().map(|course| course.id).collect();
     let keys: Vec<Option<CourseKey>> = semester
@@ -1447,6 +1457,7 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
         row.append(&selectable(&suggestion.title));
         row.append(&dim_label(&suggestion.reasons.join(" · ")));
         let apply = gtk::Button::with_label("Move");
+        accessibility::label(&apply, &format!("Move, {}", suggestion.title));
         let suggestion = suggestion.clone();
         apply.connect_clicked({
             let shell = shell.clone();
@@ -1485,29 +1496,37 @@ fn course_drag_row(
     if let Some((low, high, value)) = course.credits {
         let course_id = course.id;
         let shell_spin = shell.clone();
-        text.append(&credit_spin(low, high, value, move |chosen| {
-            {
-                let shell_ref = shell_spin.borrow();
-                let mut state = shell_ref.state.borrow_mut();
-                planlogic::set_chosen_credits(
-                    &mut state.data,
-                    planlogic::CreditEdit::DegreeRow(course_id),
-                    chosen,
-                );
-                persist(&mut state);
-            }
-            // Rebuild after the click is finished. Refreshing under a held
-            // pointer delivers the rest of the click to the new stepper.
-            let later = shell_spin.clone();
-            glib::timeout_add_local(Duration::from_millis(250), move || {
-                refresh(&later);
-                glib::ControlFlow::Break
-            });
-        }));
+        text.append(&credit_spin(
+            course_id,
+            &course.label,
+            low,
+            high,
+            value,
+            move |chosen| {
+                {
+                    let shell_ref = shell_spin.borrow();
+                    let mut state = shell_ref.state.borrow_mut();
+                    planlogic::set_chosen_credits(
+                        &mut state.data,
+                        planlogic::CreditEdit::DegreeRow(course_id),
+                        chosen,
+                    );
+                    persist(&mut state);
+                }
+                // Rebuild after the click is finished. Refreshing under a held
+                // pointer delivers the rest of the click to the new stepper.
+                let later = shell_spin.clone();
+                glib::timeout_add_local(Duration::from_millis(250), move || {
+                    refresh(&later);
+                    glib::ControlFlow::Break
+                });
+            },
+        ));
     }
     box_.append(&text);
     if let Some(key) = &course.key {
         let open = gtk::Button::with_label("Open");
+        accessibility::label(&open, &format!("Open {key}"));
         let key_open = key.clone();
         open.connect_clicked({
             let shell = shell.clone();
@@ -1517,6 +1536,7 @@ fn course_drag_row(
         attach_course_drag(&box_, key);
     }
     focus::mark(&row, &format!("degree-course-{}", course.id));
+    accessibility::label(&row, &course.label);
     let mut entries = Vec::new();
     if let Some(key) = &course.key {
         let shell_open = shell.clone();
@@ -1724,6 +1744,10 @@ fn petition_card(
         .placeholder_text("Minimum, like 2000")
         .text(minimum.to_string())
         .build();
+    accessibility::entry_label(
+        &entry,
+        &format!("Minimum course number for {}", question.like_title),
+    );
     let group = gtk::CheckButton::with_label(
         &CourseNumberChoice::SameAsRequirement.title(&question.like_title),
     );
@@ -1835,6 +1859,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     apply_row.set_subtitle("Or press Enter in the description");
     let apply = gtk::Button::with_label("Apply");
     focus::mark(&apply, "apply-description");
+    accessibility::label(&apply, "Apply schedule description");
     apply.add_css_class("suggested-action");
     apply.set_valign(gtk::Align::Center);
     apply_row.add_suffix(&apply);
@@ -2155,6 +2180,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     add.add_css_class("suggested-action");
     add.set_valign(gtk::Align::Center);
     focus::mark(&add, "add-block");
+    accessibility::label(&add, "Add blocked time");
     add_row.add_suffix(&add);
     blocked.add(&label);
     blocked.add(&block_days);
@@ -2448,6 +2474,7 @@ fn entry_row(title: &str, text: impl AsRef<str>) -> adw::EntryRow {
     let row = adw::EntryRow::new();
     focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
+    accessibility::entry_label(&row, title);
     row.set_text(text.as_ref());
     row
 }
@@ -2509,6 +2536,7 @@ fn day_picker(
     for (name, bit) in days {
         let button = gtk::ToggleButton::with_label(name);
         focus::mark(&button, &format!("{title}-{name}"));
+        accessibility::label(&button, &accessibility::day_label(title, *bit));
         button.add_css_class("day-toggle");
         button.set_active(is_on(*bit));
         button.set_hexpand(true);
@@ -2548,6 +2576,10 @@ fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRo
         0
     });
     focus::mark(&strength, &format!("strength-{id}"));
+    accessibility::label(
+        &strength,
+        &format!("Preference strength for {}", block.label),
+    );
     strength.set_valign(gtk::Align::Center);
     strength.connect_selected_notify({
         let shell = shell.clone();
@@ -2565,6 +2597,7 @@ fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRo
         }
     });
     let remove = gtk::Button::with_label("Remove");
+    accessibility::label(&remove, &format!("Remove blocked time {}", block.label));
     remove.add_css_class("flat");
     remove.set_valign(gtk::Align::Center);
     remove.connect_clicked({

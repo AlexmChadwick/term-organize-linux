@@ -31,6 +31,7 @@ use uuid::Uuid;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+mod accessibility;
 mod focus;
 mod gap;
 pub(crate) use gap::index_for_code;
@@ -260,9 +261,15 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
 
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("navigation-sidebar");
+    accessibility::label(&sidebar, "Views");
     sidebar.set_selection_mode(gtk::SelectionMode::Single);
-    for (icon, name) in AREAS {
-        sidebar.append(&sidebar_row(icon, name));
+    for (index, (icon, name)) in AREAS.iter().enumerate() {
+        let row = sidebar_row(icon, name);
+        row.update_property(&[
+            gtk::accessible::Property::Label(name),
+            gtk::accessible::Property::KeyShortcuts(&format!("Control+{}", index + 1)),
+        ]);
+        sidebar.append(&row);
     }
     let sidebar_scroll = gtk::ScrolledWindow::builder()
         .child(&sidebar)
@@ -298,6 +305,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
     let term = gtk::DropDown::from_strings(&[term_name.as_str()]);
+    accessibility::label(&term, "Academic term");
     term.set_tooltip_text(Some(
         "Term. Cached terms open immediately. Any other Banner term is downloaded and kept.",
     ));
@@ -306,6 +314,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         .icon_name("open-menu-symbolic")
         .build();
     menu_button.set_menu_model(Some(&menu_model()));
+    accessibility::label(&menu_button, "Main menu");
     header.pack_end(&menu_button);
 
     let toast = adw::ToastOverlay::new();
@@ -828,6 +837,8 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .text(&query)
         .build();
     focus::mark(&entry, "search");
+    entry.update_property(&[gtk::accessible::Property::KeyShortcuts("Control+f")]);
+    accessibility::entry_label(&entry, "Search courses, professors or CRNs");
     entry.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
@@ -890,6 +901,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .width_chars(8)
         .build();
     focus::mark(&subject, "subject");
+    accessibility::entry_label(&subject, "Filter by subject");
     subject.connect_changed({
         let shell = shell.clone();
         move |entry| {
@@ -920,6 +932,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         SearchSort::OpenSeats => 3,
     });
     focus::mark(&sort_box, "sort_box");
+    accessibility::label(&sort_box, "Sort courses by");
     sort_box.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -950,7 +963,13 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     if filters.active_count() > 0 {
         note = format!("{note} · {} filters", filters.active_count());
     }
-    root.append(&dim_label(&note));
+    let status = gtk::Label::builder()
+        .label(&note)
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Status)
+        .build();
+    status.add_css_class("dim-label");
+    root.append(&status);
     if rows.is_empty() {
         root.append(&dim_label(
             "Nothing matches. Try a course code, a shorter word, or clear a filter.",
@@ -1149,6 +1168,7 @@ fn course_list(
             let id = object.string().to_string();
             row.set_widget_name(&id);
             let Some(text) = texts.get(&id) else { return };
+            item.set_accessible_label(&accessibility::course_label(&id, text));
             if let Some(label) = label_named(&row, "code-label") {
                 label.set_text(&id);
             }
@@ -1181,6 +1201,14 @@ fn course_list(
     } else {
         "course-results"
     });
+    accessibility::label(
+        &view,
+        if saved {
+            "Saved courses"
+        } else {
+            "Course results"
+        },
+    );
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
     view.set_single_click_activate(false);
@@ -1312,7 +1340,7 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     bar.append(&add);
     bar.append(&refresh_sections);
     root.append(&bar);
-    let heading = gtk::Label::new(Some(&format!("{}  {}", course.code(), course.title)));
+    let heading = accessibility::heading(&format!("{}  {}", course.code(), course.title), 1);
     heading.add_css_class("title-1");
     heading.set_xalign(0.0);
     heading.set_wrap(true);
@@ -1502,6 +1530,17 @@ fn section_list(
             let crn = object.string().to_string();
             row.set_widget_name(&crn);
             let Some(line) = by_crn.get(&crn) else { return };
+            item.set_accessible_label(&format!(
+                "CRN {crn}, section {}, {}, {}{}",
+                line.section.section_number,
+                line.seats,
+                line.summary,
+                if line.section.cps_only() == Some(true) {
+                    format!(", {CPS_ONLY_NOTE}")
+                } else {
+                    String::new()
+                }
+            ));
             if let Some(label) = label_named(&row, "section-title") {
                 label.set_text(&format!(
                     "CRN {} · {}",
@@ -1528,6 +1567,7 @@ fn section_list(
     selection.set_can_unselect(false);
     let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
     view.set_widget_name("section-results");
+    accessibility::label(&view, &format!("Sections for {course_title}"));
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
     view.set_single_click_activate(false);
@@ -1638,10 +1678,12 @@ fn fill_section_details(
     buttons.set_margin_start(12);
     buttons.set_margin_bottom(8);
     let copy = gtk::Button::with_label("Copy CRN");
+    accessibility::label(&copy, &format!("Copy CRN {}", section.crn));
     let crn = line.section.crn.clone();
     let shell_copy = shell.clone();
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
+    accessibility::label(&watch, &format!("Watch CRN {}", section.crn));
     let shell_watch = shell.clone();
     let section = line.section.clone();
     let course_title = course_title.to_string();
@@ -1823,6 +1865,7 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .text(&query)
         .build();
     focus::mark(&entry, "professors");
+    accessibility::entry_label(&entry, "Search professors");
     entry.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
@@ -2090,6 +2133,7 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .text(&query)
         .build();
     focus::mark(&search, "rooms");
+    accessibility::entry_label(&search, "Search buildings");
     search.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
@@ -2150,8 +2194,9 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.append(&new_button);
     let plans = gtk::ListBox::new();
     plans.set_widget_name("to-list-schedules");
+    accessibility::label(&plans, "Schedule plans");
     plans.add_css_class("navigation-sidebar");
-    for (i, (id, name, count, primary)) in snapshot.plans.iter().enumerate() {
+    for (id, name, count, primary) in &snapshot.plans {
         let label = gtk::Label::new(Some(&format!(
             "{}{}",
             name,
@@ -2176,7 +2221,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         if snapshot.plan.as_ref().map(|p| p.id) == Some(*id) {
             plans.select_row(Some(&row));
         }
-        let _ = (i, count);
+        accessibility::label(&row, &format!("{}, {count} courses", label.text()));
     }
     {
         let ids: Rc<Vec<Uuid>> = Rc::new(snapshot.plans.iter().map(|(id, _, _, _)| *id).collect());
@@ -2257,6 +2302,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ));
     let course_list = gtk::ListBox::new();
     course_list.set_widget_name("to-list-courses");
+    accessibility::label(&course_list, "Courses in this schedule");
     course_list.add_css_class("boxed-list");
     course_list.set_selection_mode(gtk::SelectionMode::Single);
     course_list.set_activate_on_single_click(false);
@@ -2292,26 +2338,33 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
         if let Some((value, low, high)) = course.credits {
             let shell_spin = shell.clone();
-            text.append(&gap::credit_spin(low, high, value, move |chosen| {
-                {
-                    let shell_ref = shell_spin.borrow();
-                    let mut state = shell_ref.state.borrow_mut();
-                    planlogic::set_chosen_credits(
-                        &mut state.data,
-                        planlogic::CreditEdit::ScheduleRow {
-                            plan: schedule_id,
-                            row_id,
-                        },
-                        chosen,
-                    );
-                    persist(&mut state);
-                }
-                let later = shell_spin.clone();
-                glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                    refresh(&later);
-                    glib::ControlFlow::Break
-                });
-            }));
+            text.append(&gap::credit_spin(
+                row_id,
+                &course.key,
+                low,
+                high,
+                value,
+                move |chosen| {
+                    {
+                        let shell_ref = shell_spin.borrow();
+                        let mut state = shell_ref.state.borrow_mut();
+                        planlogic::set_chosen_credits(
+                            &mut state.data,
+                            planlogic::CreditEdit::ScheduleRow {
+                                plan: schedule_id,
+                                row_id,
+                            },
+                            chosen,
+                        );
+                        persist(&mut state);
+                    }
+                    let later = shell_spin.clone();
+                    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                        refresh(&later);
+                        glib::ControlFlow::Break
+                    });
+                },
+            ));
         }
         row.append(&text);
         let remove = gtk::Button::with_label("Remove");
@@ -2321,6 +2374,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let item = gtk::ListBoxRow::new();
         item.set_child(Some(&row));
         focus::mark(&item, &format!("course-{row_id}"));
+        accessibility::label(&item, &label.text());
+        accessibility::label(&remove, &format!("Remove {} from schedule", course.key));
         let key_menu = course.key.clone();
         attach_context_menu(
             &item,
@@ -2373,6 +2428,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Add a code, like CS 3000")
         .build();
     focus::mark(&add, "schedule-add");
+    accessibility::entry_label(&add, "Add course to schedule");
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -2399,6 +2455,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let list = gtk::ListBox::new();
         list.add_css_class("boxed-list");
         list.set_widget_name("to-list-generated");
+        accessibility::label(&list, "Generated schedules");
         for (i, item) in snapshot.generated.iter().enumerate() {
             let text = format!("{}. {}  ·  {}", i + 1, item.crns, item.reasons);
             let label = gtk::Label::new(Some(&text));
@@ -2411,6 +2468,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             row.set_child(Some(&label));
             list.append(&row);
             focus::mark(&row, &format!("generated-{i}"));
+            accessibility::label(&row, &text);
             if i == snapshot.picked {
                 list.select_row(Some(&row));
             }
@@ -2443,7 +2501,10 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             main.append(&dim_label(text));
         }
     }
-    let drawing = gtk::DrawingArea::new();
+    let drawing = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Img)
+        .build();
+    accessibility::label(&drawing, &accessibility::week_label(&snapshot.blocks));
     drawing.set_content_height(360);
     drawing.set_hexpand(true);
     let blocks = snapshot.blocks.clone();
@@ -2685,6 +2746,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
     list.set_widget_name("to-list-degrees");
+    accessibility::label(&list, "Degree plans");
     for (id, name) in &snap.plans {
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
@@ -2702,6 +2764,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 move || delete_degree_plan_ui(&shell, plan_id)
             })],
         );
+        accessibility::label(&row, name);
         list.append(&row);
         if snap.id == Some(*id) {
             list.select_row(Some(&row));
@@ -2775,7 +2838,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         tools.append(&button);
     }
     main.append(&tools);
-    let plan_title = gtk::Label::new(Some(&snap.title));
+    let plan_title = accessibility::heading(&snap.title, 1);
     plan_title.add_css_class("title-1");
     plan_title.set_xalign(0.0);
     plan_title.set_wrap(true);
@@ -2794,7 +2857,8 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ));
     let path = adw::EntryRow::new();
     focus::mark(&path, "catalog-path");
-    path.set_title("Path");
+    path.set_title("Catalog path");
+    accessibility::entry_label(&path, "Catalog path");
     path.set_text(&snap.catalog_path);
     path.connect_changed({
         let shell = shell.clone();
@@ -2821,6 +2885,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Add CS 3000 to the last semester")
         .build();
     focus::mark(&add, "degree-add");
+    accessibility::entry_label(&add, "Add course to last semester");
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -2963,26 +3028,12 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
 }
 
 fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let rows = {
+    let (rows, missing) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let now = now_secs();
-        state
-            .data
-            .watchlist
-            .iter()
-            .map(|w| {
-                let missing = state.missing_watch.contains(&w.id());
-                (
-                    w.crn.clone(),
-                    w.course_key.clone(),
-                    format!("{} · {}", w.course_key, w.course_title),
-                    watchlist::row_line(w, missing, now),
-                    w.notify_on_waitlist,
-                )
-            })
-            .collect::<Vec<_>>()
+        (state.data.watchlist.clone(), state.missing_watch.clone())
     };
+    let now = now_secs();
     let root = page_column("Watchlist", "Seat alerts run while Term Organize is open, and termorganize --seat-watch can run from a timer.");
     let check = gtk::Button::with_label("Check seats");
     focus::mark(&check, "check-seats");
@@ -3006,12 +3057,15 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
-    let watched: Rc<Vec<(String, CourseKey)>> = Rc::new(
-        rows.iter()
-            .map(|(crn, key, _, _, _)| (crn.clone(), key.clone()))
-            .collect(),
-    );
-    for (crn, key, title, seats, wait) in rows {
+    list.set_widget_name("to-list-watched");
+    accessibility::label(&list, "Watched sections");
+    let watched = Rc::new(rows);
+    for watch in watched.iter() {
+        let id = watch.id();
+        let label = accessibility::watch_label(watch);
+        let is_missing = missing.contains(&id);
+        let seats = watchlist::row_line(watch, is_missing, now);
+        let spoken = watchlist::WatchStatus::of(watch, is_missing).spoken_detail(watch);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(8);
         row.set_margin_bottom(8);
@@ -3021,41 +3075,50 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         text.set_hexpand(true);
         text.append(
             &gtk::Label::builder()
-                .label(format!("CRN {crn} · {title}"))
+                .label(format!("{label} · {}", watch.course_title))
+                .wrap(true)
                 .xalign(0.0)
                 .build(),
         );
         text.append(&dim_label(&seats));
         row.append(&text);
         let toggle = gtk::CheckButton::with_label("Waitlist");
-        toggle.set_active(wait);
+        focus::mark(&toggle, &format!("waitlist-{id}"));
+        accessibility::label(&toggle, &format!("Waitlist alerts for {label}"));
+        toggle.set_active(watch.notify_on_waitlist);
         let shell_t = shell.clone();
-        let crn_t = crn.clone();
-        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &crn_t, b.is_active()));
+        let waitlist_id = id.clone();
+        toggle.connect_toggled(move |b| {
+            change_watch(&shell_t, &waitlist_id, WatchChange::Waitlist(b.is_active()))
+        });
         let remove = gtk::Button::with_label("Remove");
         let shell_r = shell.clone();
-        let crn_r = crn.clone();
-        remove.connect_clicked(move |_| remove_watch(&shell_r, &crn_r));
+        focus::mark(&remove, &format!("remove-watch-{id}"));
+        accessibility::label(&remove, &format!("Remove {label}"));
+        let remove_id = id.clone();
+        remove.connect_clicked(move |_| change_watch(&shell_r, &remove_id, WatchChange::Remove));
         row.append(&toggle);
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
+        focus::mark(&item, &format!("watch-{id}"));
+        accessibility::label(&item, &format!("{label}, {spoken}"));
         item.set_child(Some(&row));
         attach_context_menu(
             &item,
             vec![
                 menu_action("Open", {
                     let shell = shell.clone();
-                    let key = key.clone();
+                    let key = watch.course_key.clone();
                     move || gap::open_course_window(&shell, &key)
                 }),
                 menu_action("Copy CRN", {
                     let shell = shell.clone();
-                    let crn = crn.clone();
+                    let crn = watch.crn.clone();
                     move || copy_text(&shell, &crn, "CRN copied")
                 }),
                 menu_action("Remove", {
                     let shell = shell.clone();
-                    move || remove_watch(&shell, &crn)
+                    move || change_watch(&shell, &id, WatchChange::Remove)
                 }),
             ],
         );
@@ -3065,16 +3128,16 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let shell = shell.clone();
         let watched = watched.clone();
         move |_, row| {
-            if let Some((_, key)) = watched.get(row.index() as usize) {
-                gap::open_course_window(&shell, key);
+            if let Some(watch) = watched.get(row.index() as usize) {
+                gap::open_course_window(&shell, &watch.course_key);
             }
         }
     });
     attach_delete_key(&list, {
         let shell = shell.clone();
         Rc::new(move |index| {
-            if let Some((crn, _)) = watched.get(index as usize) {
-                remove_watch(&shell, crn);
+            if let Some(watch) = watched.get(index as usize) {
+                change_watch(&shell, &watch.id(), WatchChange::Remove);
             }
         })
     });
@@ -3549,6 +3612,7 @@ fn column_headers(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let button = gtk::Button::with_label(label);
         button.add_css_class("flat");
         focus::mark(&button, &format!("sort-{label}"));
+        accessibility::label(&button, &format!("Sort by {label}"));
         button.set_tooltip_text(Some("Sort this column"));
         button.connect_clicked({
             let shell = shell.clone();
@@ -4380,25 +4444,39 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
     toast(shell, "Watching that section");
 }
 
-fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) {
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
-            item.notify_on_waitlist = on;
+#[derive(Clone, Copy)]
+enum WatchChange {
+    Waitlist(bool),
+    Remove,
+}
+
+impl WatchChange {
+    fn apply(self, watches: &mut Vec<WatchItem>, id: &str) -> bool {
+        let Some(index) = watches.iter().position(|item| item.id() == id) else {
+            return false;
+        };
+        match self {
+            Self::Waitlist(on) => watches[index].notify_on_waitlist = on,
+            Self::Remove => {
+                watches.remove(index);
+            }
         }
-        persist(&mut state);
+        true
     }
 }
 
-fn remove_watch(shell: &Rc<RefCell<Shell>>, crn: &str) {
+fn change_watch(shell: &Rc<RefCell<Shell>>, id: &str, change: WatchChange) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data.watchlist.retain(|w| w.crn != crn);
+        if !change.apply(&mut state.data.watchlist, id) {
+            return;
+        }
         persist(&mut state);
     }
-    refresh(shell);
+    if matches!(change, WatchChange::Remove) {
+        refresh(shell);
+    }
 }
 
 fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
@@ -4635,7 +4713,8 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     });
     data_group.add(&sync_on);
     let path_row = adw::EntryRow::new();
-    path_row.set_title("Folder");
+    path_row.set_title("Sync folder path");
+    accessibility::entry_label(&path_row, "Sync folder path");
     path_row.set_text(
         &shell
             .borrow()
@@ -5112,7 +5191,7 @@ fn page_column(title: &str, subtitle: &str) -> gtk::Box {
     root.set_margin_bottom(18);
     root.set_margin_start(18);
     root.set_margin_end(18);
-    let heading = gtk::Label::new(Some(title));
+    let heading = accessibility::heading(title, 1);
     heading.add_css_class("title-2");
     heading.set_xalign(0.0);
     heading.set_wrap(true);
@@ -5134,7 +5213,7 @@ fn wrapping_box() -> gtk::FlowBox {
 }
 
 fn heading_label(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
+    let label = accessibility::heading(text, 2);
     label.add_css_class("heading");
     label.set_xalign(0.0);
     label.set_wrap(true);
@@ -5220,6 +5299,14 @@ fn level_filter(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk::Wid
         (grad, search::CourseLevel::Grad),
     ] {
         focus::mark(&button, &format!("level-{level:?}"));
+        accessibility::label(
+            &button,
+            match level {
+                search::CourseLevel::All => "All course levels",
+                search::CourseLevel::Undergrad => "Undergraduate courses",
+                search::CourseLevel::Grad => "Graduate courses",
+            },
+        );
         button.connect_toggled({
             let shell = shell.clone();
             move |button| {
@@ -5259,6 +5346,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
             .unwrap_or(0) as u32,
     );
     focus::mark(&campus, "campus");
+    accessibility::label(&campus, "Campus");
     campus.connect_selected_notify({
         let shell = shell.clone();
         let campuses = campuses.clone();
@@ -5282,6 +5370,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         search::InstructionFilter::Online => 2,
     });
     focus::mark(&instruction, "instruction");
+    accessibility::label(&instruction, "Instruction format");
     instruction.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -5308,6 +5397,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .width_chars(12)
         .build();
     focus::mark(&nupath, "nupath");
+    accessibility::entry_label(&nupath, "NUpath codes");
     nupath.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5335,6 +5425,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .width_chars(6)
         .build();
     focus::mark(&level, "level");
+    accessibility::entry_label(&level, "Course number level");
     level.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5357,6 +5448,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .width_chars(8)
         .build();
     focus::mark(&credits, "credits");
+    accessibility::entry_label(&credits, "Credits, exact or minimum with +");
     credits.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5380,6 +5472,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .text(filters.starts_after.map(clock_label).unwrap_or_default())
         .build();
     focus::mark(&after, "after");
+    accessibility::entry_label(&after, "Classes starting after");
     after.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5395,6 +5488,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .text(filters.ends_before.map(clock_label).unwrap_or_default())
         .build();
     focus::mark(&before, "before");
+    accessibility::entry_label(&before, "Classes ending before");
     before.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5415,6 +5509,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
     ] {
         let button = gtk::ToggleButton::with_label(day);
         focus::mark(&button, day);
+        accessibility::label(&button, &accessibility::day_label("Allowed days", bit));
         button.add_css_class("day-toggle");
         button.set_active(filters.allowed_days.is_some_and(|set| set.contains(bit)));
         button.connect_toggled({
@@ -5461,6 +5556,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
     class_type.set_tooltip_text(Some("Class type"));
     class_type.set_hexpand(true);
     focus::mark(&class_type, "class_type");
+    accessibility::label(&class_type, "Class type");
     class_type.connect_selected_notify({
         let shell = shell.clone();
         let class_types = class_types.clone();
