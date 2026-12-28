@@ -5800,6 +5800,45 @@ mod degree_tests {
     }
 
     #[test]
+    fn petition_card_and_summary_count_the_same_experience_credit() {
+        let course = CourseKey::parse("CS 4535").unwrap();
+        let plan = DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(course.clone(), "Practicum", 4.0)],
+            substitutions: vec![serde_json::from_value(serde_json::json!({
+                "ruleID": "target", "ruleTitle": "Elective",
+                "change": {"replace": {"likeRuleID": "source", "count": 1}}
+            }))
+            .unwrap()],
+            ..DegreePlan::default()
+        };
+        let id = plan.id;
+        let mut state = state_with_plan(plan);
+        state.requirements.get_mut(&id).unwrap().sections[0].groups =
+            serde_json::from_value(serde_json::json!([{
+                "id": "courses",
+                "rules": [
+                    {"id": "target", "label": "Elective", "kind": {"generalElectives": {"hours": 4.0}}},
+                    {"id": "source", "label": "Advanced", "kind": {"choose": {
+                        "count": 1, "options": [],
+                        "ranges": [{"subject": "CS", "lowest": 5000, "label": "CS 5000 or higher"}]
+                    }}}
+                ]
+            }])).unwrap();
+        let snap = degree_snapshot(&state).audit;
+        assert!(snap.lines[0].starts_with("1/4 requirements met"));
+        assert_eq!(snap.questions.len(), 1);
+        let question = &snap.questions[0];
+        assert_eq!(question.courses, [course]);
+        assert_eq!(question.total, 4);
+        assert_eq!(question.satisfied, 1);
+        assert_eq!(question.satisfied_without_minimum, 2);
+        assert!(snap
+            .misses
+            .iter()
+            .any(|line| line.contains("CS 4535 · Below CS 5000")));
+    }
+
+    #[test]
     fn displayed_audit_uses_resolved_equivalents_and_keeps_known_empty_answers() {
         let old = CourseKey::parse("CS 4100").unwrap();
         let new = CourseKey::parse("CS 4200").unwrap();

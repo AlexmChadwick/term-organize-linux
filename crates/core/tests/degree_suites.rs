@@ -4596,6 +4596,24 @@ fn only_an_absent_generic_elective_source_can_accept_any_course() {
         true,
     );
     check("stale", "GENERAL ELECTIVES", AuditStatus::Complete, false);
+
+    // Even the literal legacy label cannot override two active restricted groups.
+    for group in &mut requirements.sections[0].groups[1..] {
+        group.title = Some("General Electives".into());
+    }
+    let plan = DegreePlan {
+        completed: vec![course("MATH 1341", 4.0, "")],
+        substitutions: vec![sub(
+            "target",
+            "target",
+            replace(Some(1), None, "General Electives", None),
+            "",
+        )],
+        ..DegreePlan::default()
+    };
+    let audit = run(&plan, &requirements);
+    assert_eq!(status_of(&audit, "target"), Some(AuditStatus::Missing));
+    assert_eq!(audit.unmatched_substitutions, plan.substitutions);
 }
 
 #[test]
