@@ -307,3 +307,110 @@ fn pipelined_catalog_responses_are_complete_lines_and_keep_distinct_ids() {
     assert_eq!(client.result(-7), json!({}));
     client.finish();
 }
+
+fn expect_error(client: &Client, id: Value, code: i32) {
+    let response = client.receive();
+    assert_eq!(response["id"], id);
+    assert_eq!(response["error"]["code"], code);
+    assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+    assert!(!response.to_string().contains("PRIVATE_MARKER"));
+}
+
+#[test]
+fn malformed_lines_are_recoverable_before_and_after_initialization() {
+    let mut client = Client::start(&[]);
+    client.write(b"\n \t\r\n{\"PRIVATE_MARKER\":\n");
+    expect_error(&client, Value::Null, -32700);
+    client.send(json!({"jsonrpc":"2.0", "method":"notifications/initialized"}));
+    client.send(json!({"jsonrpc":"2.0", "id":"bad-init", "method":"initialize", "params":{}}));
+    expect_error(&client, json!("bad-init"), -32602);
+    client.send(tool_request(0, "create_plan", json!({"name":"Too early"})));
+    expect_error(&client, json!(0), -32600);
+    client.initialize();
+
+    client.write(b"\xff\n");
+    expect_error(&client, Value::Null, -32700);
+    for value in [
+        json!(null),
+        json!(true),
+        json!([]),
+        json!([tool_request(8, "create_plan", json!({"name":"Batch"}))]),
+        json!({"jsonrpc":"2.0","method":"ping","id":null}),
+        json!({"jsonrpc":"2.0","method":"ping","id":1.5}),
+        json!({"jsonrpc":"2.0","method":"ping","id":{"PRIVATE_MARKER":1}}),
+    ] {
+        client.send(value);
+        expect_error(&client, Value::Null, -32600);
+    }
+    for value in [
+        json!({"jsonrpc":"1.0","method":"ping","id":"x"}),
+        json!({"jsonrpc":"2.0","method":5,"id":"x"}),
+        json!({"jsonrpc":"2.0","id":"x"}),
+        json!({"jsonrpc":"2.0","id":"x","method":"ping","result":{}}),
+        json!({"jsonrpc":"2.0","id":"x","method":"initialize","params":{}}),
+    ] {
+        client.send(value);
+        expect_error(&client, json!("x"), -32600);
+    }
+    client.send(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}));
+    client.send(json!({"jsonrpc":"2.0","method":"unknown/notification"}));
+    client.send(json!({"jsonrpc":"2.0","method":"tools/call",
+        "params":{"name":"create_plan","arguments":{"name":"No request ID"}}}));
+    client.send(json!({"jsonrpc":"2.0","method":"PRIVATE_MARKER","id":-5}));
+    expect_error(&client, json!(-5), -32601);
+    for (index, params) in [
+        json!({}),
+        json!(null),
+        json!([]),
+        json!({"name":5}),
+        json!({"name":"create_plan","arguments":["PRIVATE_MARKER"]}),
+        json!({"name":"list_terms","arguments":null}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("call-{index}");
+        client.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}));
+        expect_error(&client, json!(id), -32602);
+    }
+    client.send(json!({"jsonrpc":"2.0","id":99,"method":"tools/list","params":{"cursor":false}}));
+    expect_error(&client, json!(99), -32602);
+    assert_eq!(
+        client.call(100, "list_plans", json!({})),
+        json!({"plans":[]})
+    );
+    assert!(!client.dir.join("user.json").exists());
+    client.finish();
+}
+
+#[test]
+fn oversized_input_discards_the_whole_line_and_recovers() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let padding = vec![b' '; rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH];
+    client.write(&padding);
+    client.send(tool_request(2, "create_plan", json!({"name":"Discarded"})));
+    expect_error(&client, Value::Null, -32600);
+    client.send(json!({"jsonrpc":"2.0","method":"ping","id":"next"}));
+    assert_eq!(client.result("next"), json!({}));
+    assert!(!client.dir.join("user.json").exists());
+    client.finish();
+}
+
+#[test]
+fn eof_does_not_dispatch_an_unterminated_write() {
+    Client::start(&[]).finish();
+    let mut client = Client::start(&[]);
+    client.send(json!({"jsonrpc":"2.0","id":"early","method":"ping"}));
+    assert_eq!(client.result("early"), json!({}));
+    client.initialize();
+    let write = tool_request(2, "create_plan", json!({"name":"Incomplete"}));
+    client.write(write.to_string().as_bytes());
+    drop(client.child.stdin.take());
+    assert!(matches!(
+        client.lines.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert!(!client.dir.join("user.json").exists());
+    client.finish();
+}

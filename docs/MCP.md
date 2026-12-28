@@ -21,6 +21,14 @@ The server does not use the network, does not log in, and does not return studen
 
 Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
 
+## Stdio errors
+
+The server accepts LF and CRLF, skips blank lines and discards an unfinished line at EOF. Each input line can be up to 16 MiB including the newline. A longer line is discarded through its newline and gets one invalid request error. A bad line leaves the session open for the next request.
+
+JSON-RPC errors use `-32700` for invalid JSON, `-32600` for an invalid request (including a batch), `-32601` for an unknown method and `-32602` for invalid method parameters. The reply carries the request ID when available, otherwise `null`. Only `ping` and `initialize` requests are accepted before initialization. Notifications receive no reply.
+
+For `tools/call`, pass a string `name` and an optional `arguments` object. A value of the wrong type inside that object is a tool error with code `invalid_argument`. The text block and `structuredContent` contain the same JSON for both tool errors and successes.
+
 ## Run
 
 ```bash
