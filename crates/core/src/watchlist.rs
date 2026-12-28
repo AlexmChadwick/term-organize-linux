@@ -37,6 +37,10 @@ impl WatchlistAlert {
     pub fn notification_title(&self) -> String {
         format!("{} · {}", self.title(), self.term_code)
     }
+    /// Preserve the timer's original three fields for existing consumers.
+    pub fn timer_record(&self) -> String {
+        format!("alert\t{}\t{}\t{}", self.crn, self.body(), self.term_code)
+    }
     pub fn body(&self) -> String {
         match self.kind {
             AlertKind::Seats => {
@@ -575,6 +579,20 @@ mod tests {
             );
             items = outcome.items;
         }
+    }
+
+    #[test]
+    fn timer_records_distinguish_a_reused_crn_after_the_original_fields() {
+        let first = item(0, 42, Some(1.));
+        let mut second = first.clone();
+        second.term_code = "202730".into();
+        let items = [first, second];
+        let result = fetch(&items, "", &[], |_, _| Ok(vec![live_seat(0)]));
+        let alerts = compare(&items, &result.live, 2.).alerts;
+        assert_eq!(alerts.len(), 2);
+        let prefix = format!("alert\t12726\t{}", alerts[0].body());
+        assert_eq!(alerts[0].timer_record(), format!("{prefix}\t202710"));
+        assert_eq!(alerts[1].timer_record(), format!("{prefix}\t202730"));
     }
 
     #[test]

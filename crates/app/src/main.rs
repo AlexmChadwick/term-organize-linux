@@ -127,7 +127,7 @@ fn seat_watch() -> i32 {
                 &alert.body(),
             ])
             .status();
-        println!("alert\t{}\t{}", alert.crn, alert.body());
+        println!("{}", alert.timer_record());
     }
     if alerts.is_empty() && result.errors.is_empty() {
         println!("ok\t{} watched", data.watchlist.len());
