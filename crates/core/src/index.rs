@@ -143,12 +143,12 @@ pub struct CatalogIndex {
 
 impl CatalogIndex {
     pub fn build(catalog: TermCatalog) -> Self {
-        let mut courses_by_key = HashMap::new();
+        let mut courses_by_key = HashMap::with_capacity(catalog.courses.len());
         for course in &catalog.courses {
             courses_by_key.insert(course.key(), course.clone());
         }
         let mut sections_by_course: HashMap<CourseKey, Vec<CourseSection>> = HashMap::new();
-        let mut sections_by_crn = HashMap::new();
+        let mut sections_by_crn = HashMap::with_capacity(catalog.sections.len());
         for section in &catalog.sections {
             sections_by_course
                 .entry(section.course_key())
@@ -156,7 +156,7 @@ impl CatalogIndex {
                 .push(section.clone());
             sections_by_crn.insert(section.crn.clone(), section.clone());
         }
-        let mut stats = HashMap::new();
+        let mut stats = HashMap::with_capacity(sections_by_course.len());
         for (key, sections) in &sections_by_course {
             stats.insert(key.clone(), make_stats(sections));
         }
@@ -178,71 +178,76 @@ impl CatalogIndex {
                     })
             })
             .collect();
-        let mut instructor_map: BTreeMap<String, InstructorSummary> = BTreeMap::new();
+        let mut instructor_map: BTreeMap<&str, InstructorSummary> = BTreeMap::new();
         for section in &catalog.sections {
             if let Some(list) = &section.instructors {
                 for ins in list {
-                    let entry = instructor_map.entry(ins.name.clone()).or_insert_with(|| {
-                        InstructorSummary {
-                            name: ins.name.clone(),
-                            display_name: ins.display_name(),
-                            email: ins.email.clone(),
-                            crns: vec![],
-                            course_keys: vec![],
-                        }
-                    });
+                    let entry =
+                        instructor_map
+                            .entry(&ins.name)
+                            .or_insert_with(|| InstructorSummary {
+                                name: ins.name.clone(),
+                                display_name: ins.display_name(),
+                                email: ins.email.clone(),
+                                crns: vec![],
+                                course_keys: vec![],
+                            });
                     if entry.email.is_none() {
                         entry.email.clone_from(&ins.email);
                     }
                     entry.crns.push(section.crn.clone());
-                    let key = section.course_key();
-                    if !entry.course_keys.contains(&key) {
-                        entry.course_keys.push(key);
-                    }
+                    entry.course_keys.push(section.course_key());
                 }
             }
         }
         let mut instructors: Vec<_> = instructor_map.into_values().collect();
         for instructor in &mut instructors {
-            instructor.course_keys.sort();
+            instructor.course_keys.sort_unstable();
+            instructor.course_keys.dedup();
         }
         // Search takes the first eight matches from this directory.
         instructors.sort_by(|a, b| natural_cmp(&a.display_name, &b.display_name));
-        let mut campus_count: HashMap<String, i32> = HashMap::new();
-        let mut type_count: HashMap<String, i32> = HashMap::new();
+        let mut campus_count: HashMap<&str, i32> = HashMap::new();
+        let mut type_count: HashMap<&str, i32> = HashMap::new();
         for section in &catalog.sections {
             if !section.campus.is_empty() {
-                *campus_count.entry(section.campus.clone()).or_default() += 1;
+                *campus_count.entry(&section.campus).or_default() += 1;
             }
             if !section.class_type.is_empty() {
-                *type_count.entry(section.class_type.clone()).or_default() += 1;
+                *type_count.entry(&section.class_type).or_default() += 1;
             }
         }
-        let mut campus_names: Vec<_> = campus_count.into_iter().collect();
-        campus_names.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut class_types: Vec<_> = type_count.into_iter().collect();
-        class_types.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let by_frequency = |counts: HashMap<&str, i32>| {
+            let mut names: Vec<_> = counts.into_iter().collect();
+            names.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            names.into_iter().map(|(name, _)| name.to_owned()).collect()
+        };
+        let campus_names = by_frequency(campus_count);
+        let class_types = by_frequency(type_count);
         let buildings = build_buildings(&catalog.sections);
         let mut documents = Vec::with_capacity(catalog.courses.len());
         for course in &catalog.courses {
+            let key = course.key();
             let subject_name = subjects_by_code
                 .get(&course.subject)
-                .map(|s| s.name.clone())
+                .map(|s| s.name.as_str())
                 .unwrap_or_default();
-            let sections = sections_by_course.get(&course.key());
             let names = stats
-                .get(&course.key())
-                .map(|s| s.instructor_names.clone())
+                .get(&key)
+                .map(|s| s.instructor_names.as_slice())
                 .unwrap_or_default();
-            let titles: Vec<String> = sections
+            let titles = sections_by_course
+                .get(&key)
                 .filter(|_| course.special_topics)
-                .map(|ss| ss.iter().map(|s| s.title.clone()).collect())
-                .unwrap_or_default();
-            documents.push(SearchDocument::build(
+                .into_iter()
+                .flatten()
+                .map(|s| s.title.as_str());
+            documents.push(SearchDocument::from_titles(
+                key,
                 course,
-                &subject_name,
-                &names,
-                &titles,
+                subject_name,
+                names,
+                titles,
             ));
         }
         let courses = catalog.courses.clone();
@@ -258,8 +263,8 @@ impl CatalogIndex {
             instructors,
             buildings,
             documents,
-            campus_names: campus_names.into_iter().map(|(n, _)| n).collect(),
-            class_types: class_types.into_iter().map(|(n, _)| n).collect(),
+            campus_names,
+            class_types,
         }
     }
     pub fn course(&self, key: &CourseKey) -> Option<&Course> {
@@ -284,8 +289,7 @@ impl CatalogIndex {
             .retain(|section| &section.course_key() != key);
         catalog.sections.extend(sections);
         catalog.sections.sort_by(|a, b| {
-            a.course_key()
-                .cmp(&b.course_key())
+            compare_course_codes((&a.subject, &a.number), (&b.subject, &b.number))
                 .then(a.section_number.cmp(&b.section_number))
         });
         if let Some(course) = update
@@ -320,27 +324,29 @@ impl CatalogIndex {
 }
 
 fn build_buildings(sections: &[CourseSection]) -> Vec<BuildingSummary> {
-    let mut rooms: BTreeMap<(String, String), RoomSchedule> = BTreeMap::new();
+    let mut rooms: BTreeMap<(&str, &str), RoomSchedule> = BTreeMap::new();
     for section in sections {
-        for meeting in section.weekly_meetings() {
-            let Some(code) = meeting.building_code.clone().or(meeting.building.clone()) else {
+        for meeting in section.iter_weekly_meetings() {
+            let Some(code) = meeting
+                .building_code
+                .as_deref()
+                .or(meeting.building.as_deref())
+            else {
                 continue;
             };
             if code.is_empty() || meeting.is_online() {
                 continue;
             }
-            let room = meeting.room.clone().unwrap_or_default();
+            let room = meeting.room.as_deref().unwrap_or_default();
             if room.is_empty() {
                 continue;
             }
-            let entry = rooms
-                .entry((code.clone(), room.clone()))
-                .or_insert_with(|| RoomSchedule {
-                    building_code: code.clone(),
-                    building_name: meeting.building.clone().unwrap_or_else(|| code.clone()),
-                    room: room.clone(),
-                    bookings: vec![],
-                });
+            let entry = rooms.entry((code, room)).or_insert_with(|| RoomSchedule {
+                building_code: code.to_owned(),
+                building_name: meeting.building.as_deref().unwrap_or(code).to_owned(),
+                room: room.to_owned(),
+                bookings: vec![],
+            });
             entry.bookings.push(RoomBooking {
                 crn: section.crn.clone(),
                 course: section.course_key(),
@@ -352,16 +358,14 @@ fn build_buildings(sections: &[CourseSection]) -> Vec<BuildingSummary> {
             });
         }
     }
-    let mut by_building: BTreeMap<String, BuildingSummary> = BTreeMap::new();
+    let mut by_building: BTreeMap<&str, BuildingSummary> = BTreeMap::new();
     for ((code, _), room) in rooms {
-        let building = by_building
-            .entry(code.clone())
-            .or_insert_with(|| BuildingSummary {
-                code: code.clone(),
-                name: room.building_name.clone(),
-                campus_code: None,
-                rooms: vec![],
-            });
+        let building = by_building.entry(code).or_insert_with(|| BuildingSummary {
+            code: code.to_owned(),
+            name: room.building_name.clone(),
+            campus_code: None,
+            rooms: vec![],
+        });
         building.rooms.push(room);
     }
     by_building.into_values().collect()

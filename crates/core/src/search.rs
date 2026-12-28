@@ -173,11 +173,10 @@ impl SearchFilters {
         true
     }
     pub fn matches_level(&self, course: &Course) -> bool {
-        let number = course.key().numeric_value();
         match self.course_level {
             CourseLevel::All => true,
-            CourseLevel::Undergrad => number < 5000,
-            CourseLevel::Grad => number >= 5000,
+            CourseLevel::Undergrad => numeric_course_number(&course.number) < 5000,
+            CourseLevel::Grad => numeric_course_number(&course.number) >= 5000,
         }
     }
     pub fn matches_section(&self, s: &CourseSection) -> bool {
@@ -199,23 +198,19 @@ impl SearchFilters {
             InstructionFilter::InPerson if s.is_online() => return false,
             _ => {}
         }
-        let weekly = s.weekly_meetings();
-        if let Some(allowed) = self.allowed_days {
-            if weekly.iter().any(|m| !m.days.is_subset(allowed)) {
-                return false;
-            }
+        if self.allowed_days.is_none() && self.starts_after.is_none() && self.ends_before.is_none()
+        {
+            return true;
         }
-        if let Some(after) = self.starts_after {
-            if weekly.iter().any(|m| m.start.unwrap_or(0) < after) {
-                return false;
-            }
-        }
-        if let Some(before) = self.ends_before {
-            if weekly.iter().any(|m| m.end.unwrap_or(0) > before) {
-                return false;
-            }
-        }
-        true
+        s.iter_weekly_meetings().all(|m| {
+            self.allowed_days.is_none_or(|days| m.days.is_subset(days))
+                && self
+                    .starts_after
+                    .is_none_or(|after| m.start.unwrap_or(0) >= after)
+                && self
+                    .ends_before
+                    .is_none_or(|before| m.end.unwrap_or(0) <= before)
+        })
     }
 }
 
@@ -274,20 +269,41 @@ impl SearchDocument {
         instructor_names: &[String],
         section_titles: &[String],
     ) -> Self {
+        Self::from_titles(
+            course.key(),
+            course,
+            subject_name,
+            instructor_names,
+            section_titles.iter().map(String::as_str),
+        )
+    }
+
+    pub(crate) fn from_titles<'a>(
+        key: CourseKey,
+        course: &Course,
+        subject_name: &str,
+        instructor_names: &[String],
+        section_titles: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let title_normalized = normalize(&course.title);
         Self {
-            key: course.key(),
+            key,
             subject_lower: course.subject.to_lowercase(),
             number_lower: course.number.to_lowercase(),
-            title_normalized: normalize(&course.title),
-            title_words: words(&course.title),
+            title_words: title_normalized
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            title_normalized,
             subject_words: words(subject_name),
             instructor_names: instructor_names.to_vec(),
             instructor_words: instructor_names.iter().flat_map(|n| words(n)).collect(),
-            description_words: words(&course.description)
-                .into_iter()
-                .filter(|w| grapheme_count(w) >= 3)
+            description_words: normalize(&course.description)
+                .split_whitespace()
+                .filter(|w| w.graphemes(true).nth(2).is_some())
+                .map(str::to_owned)
                 .collect(),
-            topic_words: section_titles.iter().flat_map(|t| words(t)).collect(),
+            topic_words: section_titles.flat_map(words).collect(),
             nupath_shorts: course
                 .nupaths()
                 .into_iter()
@@ -315,7 +331,7 @@ pub fn normalize(s: &str) -> String {
         });
         nfc.normalize_iter(letters).collect()
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(folded.len());
     let mut last_space = true;
     for ch in folded.graphemes(true) {
         if ch.starts_with(char::is_alphanumeric) {
@@ -332,7 +348,8 @@ pub fn normalize(s: &str) -> String {
             last_space = true;
         }
     }
-    out.trim().to_string()
+    out.truncate(out.trim_end().len());
+    out
 }
 
 const STOP: &[&str] = &[
@@ -467,30 +484,17 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
     let mut response = SearchResponse::default();
     let text = query.text.trim();
     let filters = &query.filters;
-    let passes = |course: &Course| {
+    let filter_sections = filters.has_section_filters();
+    let matching_stats = |course: &Course, key: &CourseKey| {
         if !filters.matches_course(course) {
-            return false;
+            return None;
         }
-        if !filters.has_section_filters() {
-            return true;
+        if !filter_sections {
+            return Some(index.stats_for(key));
         }
-        index
-            .sections_for(&course.key())
-            .iter()
-            .any(|s| filters.matches_section(s))
-    };
-    let stats_for = |course: &Course| {
-        if !filters.has_section_filters() {
-            return index.stats_for(&course.key());
-        }
-        make_stats(
-            &index
-                .sections_for(&course.key())
-                .iter()
-                .filter(|s| filters.matches_section(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+        let sections = index.sections_by_course.get(key)?;
+        let stats = stats_from(sections.iter().filter(|s| filters.matches_section(s)));
+        (stats.section_count > 0).then_some(stats)
     };
     if grapheme_count(text) == 5 && all_numbers(text) {
         response.crn_match = index.section_crn(text).cloned();
@@ -498,10 +502,10 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
     if text.is_empty() {
         let mut scored = vec![];
         for course in &index.courses {
-            if passes(course) {
+            if let Some(stats) = matching_stats(course, &course.key()) {
                 scored.push(SearchResult {
                     course: course.clone(),
-                    stats: stats_for(course),
+                    stats,
                     score: 0.0,
                     match_note: None,
                 });
@@ -582,12 +586,12 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
         } else {
             continue;
         };
-        if !passes(course) {
+        let Some(stats) = matching_stats(course, &doc.key) else {
             continue;
-        }
+        };
         scored.push(SearchResult {
             course: course.clone(),
-            stats: stats_for(course),
+            stats,
             score,
             match_note: note,
         });
@@ -753,14 +757,20 @@ fn score_tokens(
 }
 
 pub fn sort_results(mut results: Vec<SearchResult>, sort: SearchSort) -> Vec<SearchResult> {
+    let by_code = |a: &SearchResult, b: &SearchResult| {
+        compare_course_codes(
+            (&a.course.subject, &a.course.number),
+            (&b.course.subject, &b.course.number),
+        )
+    };
     match sort {
         SearchSort::Relevance => results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.course.key().cmp(&b.course.key()))
+                .then_with(|| by_code(a, b))
         }),
-        SearchSort::CourseNumber => results.sort_by_key(|result| result.course.key()),
+        SearchSort::CourseNumber => results.sort_by(by_code),
         SearchSort::Title => {
             results.sort_by(|a, b| crate::model::natural_cmp(&a.course.title, &b.course.title))
         }
@@ -768,13 +778,17 @@ pub fn sort_results(mut results: Vec<SearchResult>, sort: SearchSort) -> Vec<Sea
             b.stats
                 .seats_remaining
                 .cmp(&a.stats.seats_remaining)
-                .then(a.course.key().cmp(&b.course.key()))
+                .then_with(|| by_code(a, b))
         }),
     }
     results
 }
 
 pub fn make_stats(sections: &[CourseSection]) -> CourseStats {
+    stats_from(sections.iter())
+}
+
+fn stats_from<'a>(sections: impl Iterator<Item = &'a CourseSection>) -> CourseStats {
     let mut stats = CourseStats::default();
     let mut names = Vec::new();
     for s in sections {
@@ -803,9 +817,12 @@ pub fn make_stats(sections: &[CourseSection]) -> CourseStats {
         }
         stats.meeting_days = stats.meeting_days.union(s.meeting_days());
         if let Some(instructors) = &s.instructors {
-            let mut list = instructors.clone();
-            list.sort_by_key(|instructor| std::cmp::Reverse(instructor.primary));
-            for i in list {
+            // Preserve catalog order within each group, with primary instructors first.
+            for i in instructors
+                .iter()
+                .filter(|i| i.primary)
+                .chain(instructors.iter().filter(|i| !i.primary))
+            {
                 let name = i.display_name();
                 if !names.contains(&name) {
                     names.push(name);

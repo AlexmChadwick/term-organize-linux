@@ -34,13 +34,21 @@ impl CourseKey {
     }
 
     pub fn numeric_value(&self) -> i32 {
-        self.number
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0)
+        numeric_course_number(&self.number)
     }
+}
+
+pub(crate) fn numeric_course_number(number: &str) -> i32 {
+    let end = number
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(number.len());
+    number[..end].parse().unwrap_or(0)
+}
+
+pub(crate) fn compare_course_codes(a: (&str, &str), b: (&str, &str)) -> std::cmp::Ordering {
+    a.0.cmp(b.0)
+        .then_with(|| numeric_course_number(a.1).cmp(&numeric_course_number(b.1)))
+        .then_with(|| a.1.cmp(b.1))
 }
 
 impl fmt::Display for CourseKey {
@@ -57,10 +65,10 @@ impl PartialOrd for CourseKey {
 
 impl Ord for CourseKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.subject
-            .cmp(&other.subject)
-            .then(self.numeric_value().cmp(&other.numeric_value()))
-            .then(self.number.cmp(&other.number))
+        compare_course_codes(
+            (&self.subject, &self.number),
+            (&other.subject, &other.number),
+        )
     }
 }
 
@@ -348,9 +356,11 @@ impl Instructor {
 }
 
 pub fn display_name(raw: &str) -> String {
-    let parts: Vec<&str> = raw.splitn(2, ',').map(str::trim).collect();
-    if parts.len() == 2 && !parts[1].is_empty() {
-        format!("{} {}", parts[1], parts[0])
+    if let Some((last, first)) = raw
+        .split_once(',')
+        .filter(|(_, first)| !first.trim().is_empty())
+    {
+        format!("{} {}", first.trim(), last.trim())
     } else {
         raw.trim().to_string()
     }
@@ -457,17 +467,18 @@ impl CourseSection {
                 .contains("online")
     }
     pub fn weekly_meetings(&self) -> Vec<&Meeting> {
+        self.iter_weekly_meetings().collect()
+    }
+    pub(crate) fn iter_weekly_meetings(&self) -> impl Iterator<Item = &Meeting> {
         self.meetings
             .iter()
-            .filter(|m| !m.is_final_exam() && m.has_time())
-            .collect()
+            .filter(|m| m.has_time() && !m.is_final_exam())
     }
     pub fn final_exam(&self) -> Option<&Meeting> {
         self.meetings.iter().find(|m| m.is_final_exam())
     }
     pub fn meeting_days(&self) -> DaySet {
-        self.weekly_meetings()
-            .iter()
+        self.iter_weekly_meetings()
             .fold(DaySet(0), |a, m| a.union(m.days))
     }
     pub fn instructor_label(&self) -> String {
