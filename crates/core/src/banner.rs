@@ -480,7 +480,11 @@ fn coerce_section_ints(value: &mut serde_json::Value) {
         "crossListAvailable",
     ] {
         if let Some(number) = obj.get(key).and_then(|v| v.as_f64()) {
-            obj.insert(key.to_string(), serde_json::json!(number.round() as i64));
+            // Banner also sends whole counts as 2.0. Leave fractions for
+            // deserialization to reject instead of rounding away a queue.
+            if number.fract() == 0.0 {
+                obj.insert(key.to_string(), serde_json::json!(number as i64));
+            }
         }
     }
 }
@@ -1618,29 +1622,37 @@ pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<L
     live_counts(course_sections(&value, &key)?)
 }
 
+/// A count alone establishes whether seats are held. Available places alone
+/// do not tell us how many people are waiting.
+fn waitlist_counts(row: &BannerSection) -> Result<(i32, i32), String> {
+    let (capacity, count, left) = (row.wait_capacity, row.wait_count, row.wait_available);
+    if [capacity, count, left].into_iter().flatten().any(|n| n < 0) {
+        return Err("Banner returned negative waitlist counts".into());
+    }
+    match (capacity, count, left) {
+        (None | Some(0), None, None) => Ok((0, 0)),
+        (None, Some(count), left) => Ok((count, left.unwrap_or(0))),
+        (Some(cap), Some(count), left) if count <= cap && left.is_none_or(|n| n == cap - count) => {
+            Ok((count, cap - count))
+        }
+        (Some(cap), None, Some(left)) if left <= cap => Ok((cap - left, left)),
+        _ => Err("Banner returned incomplete or inconsistent waitlist counts".into()),
+    }
+}
+
 fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
     rows.into_iter()
         .map(|row| {
-            let waitlist_capacity = row.wait_capacity.unwrap_or(0);
-            let waitlist_count = match (row.wait_count, row.wait_available) {
-                (Some(count), _) => count,
-                (None, Some(left)) => waitlist_capacity.saturating_sub(left).max(0),
-                (None, None) if waitlist_capacity > 0 => {
-                    return Err("Banner omitted waitlist counts".into())
-                }
-                _ => 0,
-            };
+            let (waitlist_count, waitlist_remaining) = waitlist_counts(&row)?;
             Ok(LiveSeat {
                 crn: row.course_reference_number,
                 seats_remaining: row
                     .cross_list_available
                     .or(row.seats_available)
                     .ok_or("Banner omitted available seats")?,
-                waitlist_remaining: row
-                    .wait_available
-                    .unwrap_or_else(|| waitlist_capacity.saturating_sub(waitlist_count).max(0)),
+                waitlist_remaining,
                 waitlist_count,
-                waitlist_capacity,
+                waitlist_capacity: row.wait_capacity.unwrap_or(0),
                 seat_capacity: row
                     .cross_list_capacity
                     .or(row.maximum_enrollment)
@@ -2217,7 +2229,7 @@ mod tests {
     #[test]
     fn live_seat_json_keeps_exact_course() {
         let json = r#"{"success":true,"totalCount":2,"data":[
-            {"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","seatsAvailable":3,"waitAvailable":1,"maximumEnrollment":40},
+            {"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","seatsAvailable":3,"waitCapacity":1,"waitAvailable":1,"maximumEnrollment":40},
             {"courseReferenceNumber":"99999","subject":"CS","courseNumber":"3001","seatsAvailable":8,"waitAvailable":0,"maximumEnrollment":30}
         ]}"#;
         let seats = parse_live_seats(json, "CS", "3000").unwrap();
@@ -2226,6 +2238,53 @@ mod tests {
         assert_eq!(seats[0].seats_remaining, 3);
         assert_eq!(seats[0].waitlist_remaining, 1);
         assert_eq!(seats[0].seat_capacity, 40);
+    }
+
+    #[test]
+    fn invalid_queue_data_preserves_the_check_until_one_verified_opening() {
+        let seats = |fields: &str| {
+            let body = format!(
+                r#"{{"success":true,"data":[{{
+                "courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+                "seatsAvailable":2,{fields}
+            }}]}}"#
+            );
+            parse_live_seats(&body, "CS", "3000")
+        };
+        for fields in [
+            r#""waitCapacity":10,"waitAvailable":7,"waitCount":0"#,
+            r#""waitCapacity":10,"waitAvailable":10,"waitCount":2"#,
+            r#""waitCount":-1"#,
+            r#""waitCount":-0.1"#,
+            r#""waitCapacity":-1,"waitCount":0"#,
+            r#""waitCapacity":10,"waitAvailable":-1"#,
+            r#""waitCapacity":10,"waitCount":11"#,
+            r#""waitCapacity":10,"waitAvailable":11"#,
+            r#""waitCapacity":10"#,
+            r#""waitAvailable":7"#,
+            r#""waitAvailable":0"#,
+        ] {
+            assert_check_failed(seats(fields));
+        }
+        let mut watch = present_watch();
+        for fields in [
+            r#""waitCount":3"#,
+            r#""waitCapacity":10,"waitAvailable":7"#,
+            r#""waitCapacity":10,"waitCount":3"#,
+        ] {
+            let report = check_response(&watch, seats(fields));
+            assert_eq!(report.checked_term_codes, ["202710"]);
+            assert!(report.alerts.is_empty());
+            watch = report.items[0].clone();
+            assert_eq!(watch.last_seats_remaining, 0);
+        }
+        let open = r#""waitCapacity":10,"waitAvailable":10,"waitCount":0"#;
+        let report = check_response(&watch, seats(open));
+        assert_eq!(report.alerts.len(), 1);
+        assert_eq!(report.alerts[0].kind, watchlist::AlertKind::Seats);
+        assert!(check_response(&report.items[0], seats(open))
+            .alerts
+            .is_empty());
     }
 
     #[test]
