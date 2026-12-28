@@ -2,7 +2,7 @@
 
 Term Organize for Linux is unofficial and is not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox. The software is licensed under [AGPL-3.0-only](LICENSE). See [NOTICE.md](NOTICE.md) for attribution and course data terms.
 
-This table describes the Linux implementation. The spec is the Swift app in [Northeastern-Term-Organize](https://github.com/AlexmChadwick/Northeastern-Term-Organize), especially the README section “On the Mac”. Shortcuts use Ctrl where the Mac app uses Command.
+These tables compare Linux with the [Swift app's features](https://github.com/AlexmChadwick/Northeastern-Term-Organize/blob/c699cf3811d5537a7f979ba54026fdfe92f04cb1/README.md#features) and the window behavior in [`NEUClassSearchMac`](https://github.com/AlexmChadwick/Northeastern-Term-Organize/tree/c699cf3811d5537a7f979ba54026fdfe92f04cb1/NEUClassSearchMac). Shortcuts use Ctrl where the Mac app uses Command.
 
 Status words: **ported** (same behavior, covered by tests or the window), **substituted** (a Linux stand-in for an Apple-only API), **partial** (the core is there and the window does not expose all of it), **gap** (not in this build).
 
@@ -12,7 +12,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | Sidebar of Search, Subjects, Saved, Professors, Free Rooms, schedules, degree plans, watchlist | `crates/app/src/ui.rs` areas, `adw::NavigationSplitView`. The split and each page expand so the page fills the window (`--smoke` checks the height) | ported |
 | Term menu in the toolbar | Header `DropDown`. Bundled and cached terms open immediately. The menu also lists Banner’s terms (`classSearch/getTerms`) and downloads a missing term with the Banner client, then caches `term-{code}.catalog` | ported |
-| Resizable panes; small window floats the sidebar | Subjects, Schedules, and Degree Plans use `gtk::Paned` with both children resizing, so the divider keeps a share of the width (0.28, 0.26, 0.24). Dragging it under 80px hides that pane. Double-click restores the share. The sidebar collapses under 860px | ported |
+| Resizable panes | The left pane of each `gtk::Paned` starts at a share of 0.32 in Subjects, 0.26 in Schedules and 0.24 in Degree Plans. Dragging it below 80 pixels hides it. Double-clicking the divider restores the default share | ported |
+| Floating sidebar in a narrow window | The navigation sidebar collapses below 860 pixels | substituted |
 | Course and professor windows side by side | Clicking a course or professor opens an `adw::Window`. Search stays put, so several courses can be open at once | ported |
 | Tables, context menus, Return to open, Delete to remove | Right-click menus on courses, professors, sections, schedule courses, degree-plan courses, the watchlist, and plan lists. Return opens a course or professor (a section row copies its CRN). Delete removes a saved course, a schedule or degree-plan course, a watched section, or a plan. Column buttons sort by code, title, and open seats | ported |
 | Drag a degree-audit PDF onto the window | `gtk::DropTarget` on the window, plus File → Import and Ctrl+O | ported |
@@ -28,7 +29,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | `Services/SearchEngine.swift`: codes over titles, prefixes, typos, aliases, CRN, every token | `crates/core/src/search.rs` | ported |
 | Filters: subjects, NUpath (all must match), level, credits, campus, class type, honors, open seats, instruction, allowed days, starts after, ends before | Same struct. The window exposes each of those, including a class-type dropdown (one type at a time) | ported |
-| Course level and restrictions | Undergrad covers numbers below 5000 and Grad covers 5000 and above. The level band combines with prerequisite and corequisite filters. Loaded restrictions distinguish all known sections limited to CPS from a mix (`cps_level.rs`) | ported |
+| Course level and restrictions | Undergrad covers numbers below 5000 and Grad covers 5000 and above. The level band combines with prerequisite and corequisite filters. A course is CPS-only when every section is confirmed CPS-only. A CPS-only section alongside an unrestricted or unknown section gives a partial restriction (`cps_level.rs`) | ported |
 | Empty query lists courses that pass the filters | Same | ported |
 | Sort relevance, number, title, open seats | Header dropdown | ported |
 
@@ -40,7 +41,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | Prerequisite and corequisite trees | `outline.rs` `RequisiteLayout`, drawn as chips (done, grey if the term does not list the course, click opens that course). Spoken description underneath | ported |
 | Live sections and cross-lists | Refresh sections queries Banner by term and course and updates the shared index and cached catalog. Empty, wrong-term or failed searches preserve cached sections. Cross-list seat totals take precedence. A queue on a sibling CRN is not included | ported |
 | Seats and waitlists | `model/section.rs` formats open seats and waitlist count/capacity. A positive waitlist count makes `open_seats` zero even without a known capacity. Search, scheduling, plan warnings, seat alerts and MCP use this count. MCP exposes `seats_remaining`, `waitlist_count` and `waitlist_capacity` | ported |
-| `BannerClient.swift` full session pool and term scrape | `fetch_all_sections` probes `totalCount`, then uses up to four search sessions. Each session fetches the pages `page % sessions`, one request at a time. `perform` retries HTTP 429, 5xx, and transport errors four times: delay starts at 1s, doubles, and stops at 20s, plus 0-0.5s of jitter. Sections merge through `catalog::merge`. The app ships `data/catalog/term-202710.catalog` and `data/catalog/term-202730.catalog`. A fresh launch opens the newest bundled term | ported |
+| `BannerClient.swift` full session pool and term scrape | `fetch_all_sections` probes `totalCount`, then uses up to four search sessions. Each session fetches the pages `page % sessions`, one request at a time. For HTTP 429, 5xx and transport errors, `perform` makes up to four attempts in total. The three retries wait 1, 2 and 4 seconds, each plus 0 to 0.5 seconds of jitter. The base delay never reaches the general 20-second cap. Sections merge through `catalog::merge`. The app ships `data/catalog/term-202710.catalog` and `data/catalog/term-202730.catalog`. A fresh launch opens the newest bundled term | ported |
 | Course page for a course the loaded term does not list | A course found in another bundled term shows from that list ("Not offered in {term}; last listed {term}", never "No longer offered" because retirement is unknown there). Otherwise one worker asks Banner's catalog, one course at a time with 300 ms between requests, and drops courses whose window was closed or whose term changed. The page shows a spinner while loading, then title, credits, description, prerequisites, corequisites and a catalog link. Mutual exclusions, attributes, restrictions and fees are separate sections: each lists its values, is left out when empty, or says "Couldn't load this section" alone. A failed description only adds "Description unavailable". After the first failed request no more are made and the remaining sections say "Not checked". A failed required request shows "{key} · Couldn't check {term}" with the Windows connection message and a "Try again" button; reopening the course also retries. A course the catalog does not list shows "{key} · Not listed in {term}". Course, subject, number and term are percent-encoded. Instructor emails are not part of this page. Covered by core tests (`course_page_lookup.rs`, `course_page.rs`); the GTK page itself is verified by CI build only | ported |
 | Save, recents, watch a section, copy CRN | Those actions | ported |
 
@@ -75,7 +76,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `DegreeAudit.swift` greedy fill, substitutions, petitions, waivers, rebalance, NUpath, minimums | `degree_audit.rs` and `nupath.rs`. Petition questions (`petition.rs`) are a section on the degree plan: same-as-requirement, any number, or a different minimum, plus near misses | ported |
 | Equivalences, renumbered courses, title match | `equivalences.rs` groups, `titles_alike`, `cross_list_equivalent`. Degree Plans asks “Does CS 2510 count as CS 2100?” for a plan course the term does not list (`suggestions.rs`). Yes declares an equivalence. No is remembered in `dismissed-equivalences.txt` | ported |
 | Older-term offering history and catalog entries | `offering.rs` and `course_info.rs`. Degree Plans → Check older terms asks Banner, caches the answers, shows offering summaries, and suggests semester moves (`reorder.rs`) | ported |
-| Student name and ID | The local plan keeps imported fields. The export setting controls PDF and JSON exports. Folder writes always omit both fields | ported |
+| Student name and ID | The Mac import sheet lets you discard both fields before saving. Linux saves the imported plan immediately with both fields. PDF and JSON exports omit them unless you enable the export setting. Folder sync always omits them | partial |
 
 ## Seats, rooms, professors, Up Next
 
@@ -103,5 +104,4 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 
 - The iPhone and iPad apps, widgets, and App Intents.
 - CloudKit entitlements and code-signature checks.
-- A split pane that floats over the other view when the window is too narrow for both. The sidebar collapses under 860px instead.
 - Every Mac table column. Header buttons sort by code, title, and open seats.

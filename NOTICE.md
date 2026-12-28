@@ -27,31 +27,34 @@ SearchNEU is copyright (C) Sandbox at Northeastern University and the SearchNEU 
 and is licensed under the GNU Affero General Public License v3. Upstream revision consulted:
 `3ffa0f2402054ffe1115178b92bb3b99da1bdcba` (2026-09-30).
 
-The table records the Swift project paths and upstream sources for the Linux port.
+The table traces the Linux port through the
+[Swift project at `c699cf3`](https://github.com/AlexmChadwick/Northeastern-Term-Organize/tree/c699cf3811d5537a7f979ba54026fdfe92f04cb1)
+to SearchNEU.
 The following parts were ported from SearchNEU's TypeScript sources to Swift and modified
 on 2026-10-02 to 2026-10-05. Each file carries a notice naming its upstream source files, the upstream
 copyright holder, the license, and the date and nature of the modification.
 
-| This project | Derived from (SearchNEU) | Modifications |
+| Swift source | Derived from (SearchNEU) | Modifications |
 | --- | --- | --- |
-| `NEUClassSearch/Core/Banner/BannerParsers.swift` | `packages/scraper/src/generate/steps/reqs.ts` (`parsePrereqs`, `parseCoreqs`), `packages/scraper/src/generate/steps/courseNames.ts` | Ported to Swift; tolerant of unknown subjects and score-less tests; college/department parsing added |
-| `NEUClassSearch/Core/Banner/CatalogBuilder.swift` | `packages/scraper/src/generate/marshall.ts` (`arrangeCourses`) | Ported to Swift; merge logic for on-device refreshes added |
-| `NEUClassSearch/Core/Banner/BannerClient.swift` | `packages/scraper/src/generate/endpoints.ts`, `packages/scraper/src/generate/fetch.ts`, `packages/scraper/src/generate/steps/sections.ts`, `packages/scraper/src/generate/steps/terms.ts`, `packages/scraper/src/generate/steps/campuses.ts` | Endpoint usage, cookie-pool and retry approach re-implemented with URLSession (smaller session pool); per-course live refresh, attribute lookups and course-detail merging added |
-| `NEUClassSearch/Core/Banner/BannerModels.swift` | `packages/scraper/src/schemas/banner/*.ts`, `packages/scraper/src/generate/marshall.ts` (`parseMeetingTimes`) | Lenient Decodable models; meeting times converted to minutes after midnight and dates to ISO format |
-| `NEUClassSearch/Core/Models/Requisite.swift` | `packages/scraper/src/types.ts`, `packages/scraper/src/generate/steps/reqs.ts` (`getAllPrereqsForSingleCourse`, `mergeSameConditionTypes`) | Requisite tree as a Swift enum; satisfaction checks, summary and compact Codable encoding added |
-| `NEUClassSearch/Core/Models/TermCatalog.swift` | `packages/scraper/src/generate/steps/reqs.ts` (`populatePostReqs`) | `recomputePostreqs()` ported to Swift; postrequisites stored as a sorted course list |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Core/Banner/BannerParsers.swift` | `packages/scraper/src/generate/steps/reqs.ts` (`parsePrereqs`, `parseCoreqs`), `packages/scraper/src/generate/steps/courseNames.ts` | Ported to Swift; tolerant of unknown subjects and score-less tests; college/department parsing added |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Core/Banner/CatalogBuilder.swift` | `packages/scraper/src/generate/marshall.ts` (`arrangeCourses`) | Ported to Swift; merge logic for on-device refreshes added |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Core/Banner/BannerClient.swift` | `packages/scraper/src/generate/endpoints.ts`, `packages/scraper/src/generate/fetch.ts`, `packages/scraper/src/generate/steps/sections.ts`, `packages/scraper/src/generate/steps/terms.ts`, `packages/scraper/src/generate/steps/campuses.ts` | Endpoint usage, cookie-pool and retry approach re-implemented with URLSession (smaller session pool); per-course live refresh, attribute lookups and course-detail merging added |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Core/Banner/BannerModels.swift` | `packages/scraper/src/schemas/banner/*.ts`, `packages/scraper/src/generate/marshall.ts` (`parseMeetingTimes`) | Lenient Decodable models; meeting times converted to minutes after midnight and dates to ISO format |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Core/Models/Requisite.swift` | `packages/scraper/src/types.ts`, `packages/scraper/src/generate/steps/reqs.ts` (`getAllPrereqsForSingleCourse`, `mergeSameConditionTypes`) | Requisite tree as a Swift enum; satisfaction checks, summary and compact Codable encoding added |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Core/Models/TermCatalog.swift` | `packages/scraper/src/generate/steps/reqs.ts` (`populatePostReqs`) | `recomputePostreqs()` ported to Swift; postrequisites stored as a sorted course list |
 | `Tools/CatalogSnapshot/main.swift` | `packages/scraper/src/generate/main.ts` | Same scrape flow, lower request concurrency, writes the app's catalog format |
 | `NEUClassSearchiOS/Features/Course/RequisiteTreeView.swift` | `apps/searchneu/components/catalog/Requisites.tsx` | Reimplemented natively in SwiftUI |
 | `NEUClassSearchMac/Catalog/MacRequisiteTreeView.swift` | `apps/searchneu/components/catalog/Requisites.tsx` | Reimplemented natively in SwiftUI for the Mac: courses are buttons that open course windows, with hover states and context menus |
-| `NEUClassSearch/Logic/Schedule/ScheduleScoring.swift` | `apps/searchneu/lib/scheduler/binaryMeetingTime.ts`, `apps/searchneu/lib/scheduler/filters.ts` | Interval and measurement code ported to Swift (split out of the generator); scores weighted by the student's preferences added |
-| `NEUClassSearch/Logic/Schedule/ScheduleGenerator.swift` | `apps/searchneu/lib/scheduler/generateSchedules.ts`, `apps/searchneu/lib/scheduler/binaryMeetingTime.ts`, `apps/searchneu/lib/scheduler/filters.ts` | Ported to Swift; odometer replaced by a depth-first search with forward checking, maximal optional-course combinations, scoring and sort options, sampling of very large search spaces |
-| `NEUClassSearch/Logic/Watchlist/WatchlistComparison.swift` | `packages/scraper/src/update/main.ts` (seat-change rules) | Reimplemented as a pure function feeding on-device notifications instead of SMS |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Logic/Schedule/ScheduleScoring.swift` | `apps/searchneu/lib/scheduler/binaryMeetingTime.ts`, `apps/searchneu/lib/scheduler/filters.ts` | Interval and measurement code ported to Swift (split out of the generator); scores weighted by the student's preferences added |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Logic/Schedule/ScheduleGenerator.swift` | `apps/searchneu/lib/scheduler/generateSchedules.ts`, `apps/searchneu/lib/scheduler/binaryMeetingTime.ts`, `apps/searchneu/lib/scheduler/filters.ts` | Ported to Swift; odometer replaced by a depth-first search with forward checking, maximal optional-course combinations, scoring and sort options, sampling of very large search spaces |
+| `TermOrganizeKit/Sources/TermOrganizeKit/Logic/Watchlist/WatchlistComparison.swift` | `packages/scraper/src/update/main.ts` (seat-change rules) | Reimplemented as a pure function feeding on-device notifications instead of SMS |
 
-The rest of the app (SwiftUI interface, widgets, storage, notifications, rooms, calendar
-export) is original work released under the same license. Some of it was designed after
-SearchNEU's features: the on-device search in `NEUClassSearch/Services/SearchEngine.swift`
-(compare `apps/searchneu/lib/catalog/use-catalog-search.ts`), the course page and the
-rooms page. These are independent implementations, not translations of SearchNEU's code.
+**Swift provenance.** The SwiftUI interface, widgets, storage, notifications, rooms
+and calendar export in the Swift project are original work under the same license.
+SearchNEU inspired the course and rooms pages and the on-device search in
+`TermOrganizeKit/Sources/TermOrganizeKit/Services/SearchEngine.swift`
+(compare `apps/searchneu/lib/catalog/use-catalog-search.ts`). The Swift authors
+implemented those features independently.
 
 "SearchNEU" and "Sandbox" are names of their respective owners. This project is **not
 affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University**.
