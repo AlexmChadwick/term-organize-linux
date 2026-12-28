@@ -113,9 +113,14 @@ fn redact_email_node(value: &mut Value, scan: &mut AddressRedaction) {
 pub fn redact_instructor_name(name: &str) -> String {
     let mut scan = AddressRedaction::default();
     let redacted = redact_text(name, &mut scan);
-    // Each verified address accounts for one at sign. Suppress the name if
-    // any others remain, for example with a bracketed IP address as the domain.
-    if redacted.matches('@').count() != scan.kept {
+    // Closing a gap before ".org" can extend a previously valid domain.
+    // Each remaining @ must belong to a verified address before and after cleanup.
+    let at_signs = redacted.matches('@').count();
+    let verified = prose_addresses_in(&redacted)
+        .into_iter()
+        .filter(|address| is_northeastern_address(address))
+        .count();
+    if at_signs != scan.kept || at_signs != verified {
         return String::new();
     }
     redacted
@@ -349,6 +354,24 @@ mod tests {
         assert_eq!(scan.kept, 2);
         assert_eq!(scan.removed_by_domain.get("gmail.com"), Some(&1));
         assert_eq!(scan.removed_by_domain.get("yahoo.com"), Some(&1));
+    }
+
+    #[test]
+    fn instructor_name_rechecks_addresses_after_cleanup() {
+        assert_eq!(
+            redact_instructor_name(
+                "Ada first@NEU.EDU work@northeastern.edu private@example.org .org"
+            ),
+            ""
+        );
+        assert_eq!(
+            redact_instructor_name("Ada work@neu private@example.org .edu"),
+            ""
+        );
+        assert_eq!(
+            redact_instructor_name("Ada work@NEU.EDU private@example.org ."),
+            "Ada work@NEU.EDU."
+        );
     }
 
     #[test]

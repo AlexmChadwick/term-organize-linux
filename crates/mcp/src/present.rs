@@ -275,6 +275,22 @@ mod tests {
     }
 
     #[test]
+    fn section_json_suppresses_only_the_name_when_cleanup_extends_a_domain() {
+        let section: CourseSection = serde_json::from_value(json!({
+            "crn": "1", "subject": "CS", "number": "1",
+            "instructors": [{
+                "name": "Ada work@neu.edu private@example.org .org",
+                "email": "faculty@northeastern.edu"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            section_json(&section)["instructors"],
+            json!([{"name": "", "email": "faculty@northeastern.edu"}])
+        );
+    }
+
+    #[test]
     fn instructor_output_suppresses_names_with_unverified_addresses() {
         let mut instructor = Instructor {
             name: r#"Ada work@neu.edu "private box"@[192.0.2.1]"#.into(),
