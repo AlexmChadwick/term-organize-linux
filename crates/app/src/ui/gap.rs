@@ -1940,7 +1940,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     );
     earliest.connect_entry_activated({
         let shell = shell.clone();
-        move |row| apply_clock(&shell, &row.text(), true)
+        move |row| apply_clock(&shell, row, true)
     });
     limits.add(&earliest);
     limits.add(&switch_row(
@@ -1974,7 +1974,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     );
     latest.connect_entry_activated({
         let shell = shell.clone();
-        move |row| apply_clock(&shell, &row.text(), false)
+        move |row| apply_clock(&shell, row, false)
     });
     limits.add(&latest);
     limits.add(&switch_row(
@@ -2080,9 +2080,9 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     );
     max_classes.connect_entry_activated({
         let shell = shell.clone();
-        move |row| {
-            let value = row.text().trim().parse::<i32>().ok();
-            update_prefs(&shell, |prefs| prefs.max_classes_per_day = value);
+        move |row| match validation::optional_number(&row.text(), 1..=8) {
+            Ok(value) => update_prefs(&shell, |prefs| prefs.max_classes_per_day = value),
+            Err(message) => feedback::invalid(&shell, row, &message),
         }
     });
     shape.add(&max_classes);
@@ -2095,9 +2095,9 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     );
     max_minutes.connect_entry_activated({
         let shell = shell.clone();
-        move |row| {
-            let value = row.text().trim().parse::<i32>().ok();
-            update_prefs(&shell, |prefs| prefs.max_minutes_per_day = value);
+        move |row| match validation::optional_number(&row.text(), 60..=720) {
+            Ok(value) => update_prefs(&shell, |prefs| prefs.max_minutes_per_day = value),
+            Err(message) => feedback::invalid(&shell, row, &message),
         }
     });
     shape.add(&max_minutes);
@@ -2107,10 +2107,9 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     );
     minimum_break.connect_entry_activated({
         let shell = shell.clone();
-        move |row| {
-            if let Ok(value) = row.text().trim().parse::<i32>() {
-                update_prefs(&shell, |prefs| prefs.minimum_break_minutes = value);
-            }
+        move |row| match validation::optional_number(&row.text(), 5..=90) {
+            Ok(Some(value)) => update_prefs(&shell, |prefs| prefs.minimum_break_minutes = value),
+            _ => feedback::invalid(&shell, row, "Enter a break of 5 to 90 minutes."),
         }
     });
     shape.add(&minimum_break);
@@ -2200,11 +2199,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 }
             }
             let Some(start_m) = parse_clock(&start.text()) else {
-                error_notice(&shell, "Enter a start time, like 9:00.");
+                feedback::invalid(&shell, &start, "Enter a start time, like 9:00.");
                 return;
             };
             let Some(end_m) = parse_clock(&end.text()) else {
-                error_notice(&shell, "Enter an end time, like 12:00.");
+                feedback::invalid(&shell, &end, "Enter an end time, like 12:00.");
                 return;
             };
             let name = label.text().trim().to_string();
@@ -2374,8 +2373,27 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let lower = lower.clone();
         let upper = upper.clone();
         move || {
-            let lo = lower.text().trim().parse::<i32>().ok();
-            let hi = upper.text().trim().parse::<i32>().ok();
+            let Ok(lo) = validation::optional_number(&lower.text(), 0..=i32::MAX) else {
+                return feedback::invalid(
+                    &shell,
+                    &lower,
+                    "Enter a nonnegative whole number of credits.",
+                );
+            };
+            let Ok(hi) = validation::optional_number(&upper.text(), 0..=i32::MAX) else {
+                return feedback::invalid(
+                    &shell,
+                    &upper,
+                    "Enter a nonnegative whole number of credits.",
+                );
+            };
+            if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
+                return feedback::invalid(
+                    &shell,
+                    &upper,
+                    "Maximum credits must be at least the minimum.",
+                );
+            }
             update_prefs(&shell, |prefs| {
                 prefs.credit_target = match (lo, hi) {
                     (Some(lo), Some(hi)) => Some(CreditTarget::new(lo, hi)),
@@ -2479,8 +2497,11 @@ fn entry_row(title: &str, text: impl AsRef<str>) -> adw::EntryRow {
     row
 }
 
-fn apply_clock(shell: &Rc<RefCell<Shell>>, text: &str, earliest: bool) {
-    let minutes = parse_clock(text);
+fn apply_clock(shell: &Rc<RefCell<Shell>>, row: &adw::EntryRow, earliest: bool) {
+    let minutes = match validation::optional_clock(&row.text()) {
+        Ok(value) => value,
+        Err(message) => return feedback::invalid(shell, row, message),
+    };
     update_prefs(shell, |prefs| {
         let limit = minutes.map(|minutes| TimeLimit {
             minutes,

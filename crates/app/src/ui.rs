@@ -35,8 +35,10 @@ mod accessibility;
 mod feedback;
 mod focus;
 mod gap;
+mod validation;
 use feedback::{chosen_path, error_notice, toast};
 pub(crate) use gap::index_for_code;
+use validation::{parse_clock, Filter};
 
 const AREAS: &[(&str, &str)] = &[
     ("system-search-symbolic", "Search"),
@@ -2436,9 +2438,11 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
-            if let Some(key) = CourseKey::parse(&entry.text()) {
-                add_course_to_plan(&shell, &key);
-                entry.set_text("");
+            let Some(key) = CourseKey::parse(entry.text().trim()) else {
+                return feedback::invalid(&shell, entry, "Use a course code like CS 3000.");
+            };
+            if add_pinned_course(&shell, &key, None) {
+                refresh(&shell);
             }
         }
     });
@@ -2893,8 +2897,10 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
-            add_degree_course(&shell, &entry.text());
-            entry.set_text("");
+            let Some(key) = CourseKey::parse(entry.text().trim()) else {
+                return feedback::invalid(&shell, entry, "Use a course code like CS 3000.");
+            };
+            add_degree_course(&shell, key);
         }
     });
     main.append(&add);
@@ -3739,7 +3745,7 @@ fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     add_pinned_course(shell, key, None);
 }
 
-fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) {
+fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) -> bool {
     let known = shell.borrow().state.borrow().index.course(key).is_some();
     let chosen_credits = shell
         .borrow()
@@ -3754,7 +3760,7 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
         });
     if !known {
         error_notice(shell, "That course isn’t in this term");
-        return;
+        return false;
     }
     {
         let shell = shell.borrow();
@@ -3804,12 +3810,18 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                     }
                 }
                 plan.updated_at = now_secs();
+            } else {
+                shell.error("That course is already in this schedule.");
+                return false;
             }
         }
         state.generated.clear();
-        shell.persist(&mut state);
+        if !shell.persist(&mut state) {
+            return false;
+        }
     }
     toast(shell, &format!("Added {key}"));
+    true
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -3987,7 +3999,7 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                 note
             }
         }
-        Err(error) => error.message().to_string(),
+        Err(error) => return error_notice(shell, error.message()),
     };
     toast(shell, &message);
     refresh(shell);
@@ -4122,11 +4134,7 @@ fn add_semester(shell: &Rc<RefCell<Shell>>) {
     refresh(shell);
 }
 
-fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
-    let Some(key) = CourseKey::parse(text) else {
-        error_notice(shell, "Use a course code like CS 3000");
-        return;
-    };
+fn add_degree_course(shell: &Rc<RefCell<Shell>>, key: CourseKey) {
     let repeat = {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
@@ -5426,20 +5434,6 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .build();
     focus::mark(&nupath, "nupath");
     accessibility::entry_label(&nupath, "NUpath codes");
-    nupath.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.nupaths.clear();
-            for part in entry.text().split(|c: char| c == ',' || c.is_whitespace()) {
-                if let Some(path) = NuPath::from_short(part) {
-                    filters.nupaths.insert(path);
-                }
-            }
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
     let level = gtk::Entry::builder()
         .placeholder_text("Level")
         .text(
@@ -5454,18 +5448,6 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .build();
     focus::mark(&level, "level");
     accessibility::entry_label(&level, "Course number level");
-    level.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.levels.clear();
-            if let Ok(n) = entry.text().trim().parse::<i32>() {
-                filters.levels.insert(n);
-            }
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
     let credits = gtk::Entry::builder()
         .placeholder_text("Credits")
         .text(&match (filters.min_credits, filters.max_credits) {
@@ -5477,23 +5459,6 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .build();
     focus::mark(&credits, "credits");
     accessibility::entry_label(&credits, "Credits, exact or minimum with +");
-    credits.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            let text = entry.text().trim().to_string();
-            filters.min_credits = None;
-            filters.max_credits = None;
-            if let Some(min) = text.strip_suffix('+').and_then(|s| s.parse().ok()) {
-                filters.min_credits = Some(min);
-            } else if let Ok(n) = text.parse::<f64>() {
-                filters.min_credits = Some(n);
-                filters.max_credits = Some(n);
-            }
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
     let after = gtk::Entry::builder()
         .placeholder_text("After 10:00")
         .width_chars(10)
@@ -5501,15 +5466,6 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .build();
     focus::mark(&after, "after");
     accessibility::entry_label(&after, "Classes starting after");
-    after.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.starts_after = parse_clock(&entry.text());
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
     let before = gtk::Entry::builder()
         .placeholder_text("Before 17:00")
         .width_chars(10)
@@ -5517,15 +5473,25 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .build();
     focus::mark(&before, "before");
     accessibility::entry_label(&before, "Classes ending before");
-    before.connect_activate({
+    for (entry, filter) in [
+        (&nupath, Filter::Paths),
+        (&level, Filter::Level),
+        (&credits, Filter::Credits),
+        (&after, Filter::After),
+        (&before, Filter::Before),
+    ] {
         let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.ends_before = parse_clock(&entry.text());
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
+        entry.connect_activate(move |entry| {
+            let result = filter.apply(
+                &mut shell.borrow().state.borrow_mut().filters,
+                &entry.text(),
+            );
+            match result {
+                Ok(()) => refresh(&shell),
+                Err(message) => feedback::invalid(&shell, entry, &message),
+            }
+        });
+    }
     let days = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     days.add_css_class("linked");
     for (day, bit) in [
@@ -5808,24 +5774,6 @@ fn request_background() -> bool {
         gio::Cancellable::NONE,
     );
     true
-}
-
-fn parse_clock(text: &str) -> Option<i32> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if let Some((h, m)) = text.split_once(':') {
-        let hour: i32 = h.parse().ok()?;
-        let minute: i32 = m.parse().ok()?;
-        return Some(hour * 60 + minute);
-    }
-    let n: i32 = text.parse().ok()?;
-    if n <= 24 {
-        Some(n * 60)
-    } else {
-        Some(minutes_from_hhmm(n))
-    }
 }
 
 fn clock_label(minutes: i32) -> String {

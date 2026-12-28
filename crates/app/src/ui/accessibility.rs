@@ -11,6 +11,15 @@ pub(super) fn entry_label(entry: &impl IsA<gtk::Editable>, text: &str) {
     if let Some(delegate) = entry.delegate() {
         label(&delegate, text);
     }
+    entry.as_ref().connect_changed(|field| {
+        if field.has_css_class("error") {
+            field.remove_css_class("error");
+            for target in std::iter::once(field.clone()).chain(field.delegate()) {
+                target.reset_state(gtk::AccessibleState::Invalid);
+                target.reset_property(gtk::AccessibleProperty::Description);
+            }
+        }
+    });
 }
 
 pub(super) fn heading(text: &str, level: i32) -> gtk::Label {

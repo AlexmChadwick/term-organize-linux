@@ -44,7 +44,7 @@ Shortcuts:
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+F | Focus search |
+| Ctrl+F | Go to Search and select the current query |
 | Ctrl+1 through Ctrl+8 | Switch sidebar areas, in sidebar order |
 | Ctrl+N | New schedule |
 | Shift+Ctrl+N | New degree plan |
@@ -52,12 +52,15 @@ Shortcuts:
 | Ctrl+E | Export the local user file as JSON |
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
-| Ctrl+, | Settings |
+| Ctrl+, | Open Preferences |
+| F6 | Move between the plan list and details in Schedules or Degree Plans |
 | Ctrl+C | Copy selected text |
 | Ctrl+Shift+C | Copy CRNs from the generated schedule |
 | Shift+F10 or Menu | Open the focused row’s context menu |
 | Ctrl+Q | Quit |
 | F9 or Ctrl+Alt+0 | Show or hide the sidebar |
+
+Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove the limit. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
 ## Build, test, and run
 

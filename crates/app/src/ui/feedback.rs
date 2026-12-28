@@ -79,6 +79,18 @@ pub(super) fn error_notice(shell: &Rc<RefCell<Shell>>, text: &str) {
     shell.borrow().error(text);
 }
 
+pub(super) fn invalid(shell: &Rc<RefCell<Shell>>, field: &impl IsA<gtk::Editable>, message: &str) {
+    let field = field.as_ref();
+    field.add_css_class("error");
+    for target in std::iter::once(field.clone()).chain(field.delegate()) {
+        target.update_state(&[gtk::accessible::State::Invalid(
+            gtk::AccessibleInvalidState::True,
+        )]);
+        target.update_property(&[gtk::accessible::Property::Description(message)]);
+    }
+    error_notice(shell, message);
+}
+
 pub(super) fn chosen_path(
     shell: &Rc<RefCell<Shell>>,
     result: Result<gio::File, glib::Error>,
