@@ -1,99 +1,182 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use term_organize_mcp::catalogs::catalogs;
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+struct Client {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    stderr: Option<thread::JoinHandle<String>>,
+    dir: PathBuf,
+}
+
+impl Client {
+    fn start(args: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!("termorganize-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_term-organize-mcp"))
+            .env_remove("TERM_ORGANIZE_MCP_READONLY")
+            .env_remove("TERMORGANIZE_DATA")
+            .args(args)
+            .arg("--data-dir")
+            .arg(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn term-organize-mcp");
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        let stderr = thread::spawn(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).unwrap();
+            text
+        });
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || loop {
+            let mut line = String::new();
+            if stdout.read_line(&mut line).unwrap() == 0 || tx.send(line).is_err() {
+                break;
+            }
+        });
+        Self {
+            child,
+            lines,
+            stderr: Some(stderr),
+            dir,
+        }
+    }
+
+    fn initialize(&mut self) {
+        self.send(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "term-organize-test", "version": "0.0.0" }
+            }
+        }));
+        let result = self.result(1);
+        assert_eq!(result["protocolVersion"], "2025-06-18");
+        assert!(result["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Not affiliated"));
+        self.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(bytes).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, message: Value) {
+        self.write(format!("{message}\n").as_bytes());
+    }
+
+    // Consume exactly one line. Skipping output until an ID matches can hide
+    // stray notifications, duplicate replies and non-JSON diagnostics.
+    fn receive(&self) -> Value {
+        let line = self.lines.recv_timeout(TIMEOUT).expect("missing response");
+        assert!(line.ends_with('\n'));
+        let response: Value = serde_json::from_str(&line).expect("JSON-RPC stdout");
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert!(response.get("id").is_some());
+        assert_ne!(
+            response.get("result").is_some(),
+            response.get("error").is_some()
+        );
+        response
+    }
+
+    fn result(&self, id: impl Into<Value>) -> Value {
+        let mut response = self.receive();
+        assert_eq!(response["id"], id.into());
+        assert!(response.get("error").is_none(), "{}", response["error"]);
+        response["result"].take()
+    }
+
+    fn list_tools(&mut self) -> Vec<String> {
+        self.send(json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}));
+        self.result("list")["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn call(&mut self, id: i32, name: &str, arguments: Value) -> Value {
+        self.send(tool_request(id, name, arguments));
+        structured(self.result(id))
+    }
+
+    fn finish(mut self) {
+        drop(self.child.stdin.take());
+        let start = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < TIMEOUT, "server did not exit at EOF");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let diagnostics = self.stderr.take().unwrap().join().unwrap();
+        assert!(self.child.wait().unwrap().success(), "{diagnostics}");
+        assert!(diagnostics.is_empty(), "{diagnostics}");
+        assert!(
+            matches!(
+                self.lines.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "unexpected extra output"
+        );
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tool_request(id: impl Into<Value>, name: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": id.into(), "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    })
+}
+
+fn structured(mut result: Value) -> Value {
+    let body = result["structuredContent"].take();
+    let blocks = result["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], "text");
+    let text: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, body);
+    assert_eq!(result["isError"], body.get("error").is_some());
+    if let Some(error) = body.get("error") {
+        assert!(!error["message"].as_str().unwrap().trim().is_empty());
+    }
+    body
+}
 
 #[test]
 fn stdio_initialize_lists_tools_and_creates_a_plan() {
-    let dir = temp_dir();
-    let bin = std::env::var("CARGO_BIN_EXE_term_organize_mcp")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_term-organize-mcp"))
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/term-organize-mcp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    let mut child = Command::new(bin)
-        .arg("--data-dir")
-        .arg(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn term-organize-mcp");
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut send = |message: Value| {
-        writeln!(stdin, "{message}").unwrap();
-        stdin.flush().unwrap();
-    };
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "term-organize-test", "version": "0.0.0" }
-        }
-    }));
-    let initialized = wait_id(&rx, 1);
-    assert_eq!(
-        initialized["result"]["protocolVersion"], "2025-06-18",
-        "{initialized}"
-    );
-    assert!(initialized["result"]["instructions"]
-        .as_str()
-        .unwrap()
-        .contains("Not affiliated"));
-
-    send(json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized",
-        "params": {}
-    }));
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list"
-    }));
-    let listed = wait_id(&rx, 2);
-    let names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"list_terms"));
-    assert!(names.contains(&"create_plan"));
-    assert!(names.contains(&"delete_plan"));
-
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": { "name": "list_terms", "arguments": {} }
-    }));
-    let terms = wait_id(&rx, 3);
-    let body = structured(&terms);
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let names = client.list_tools();
+    for name in ["list_terms", "create_plan", "delete_plan"] {
+        assert!(names.iter().any(|s| s == name));
+    }
+    let body = client.call(2, "list_terms", json!({}));
     let codes: Vec<&str> = body["terms"]
         .as_array()
         .unwrap()
@@ -102,216 +185,125 @@ fn stdio_initialize_lists_tools_and_creates_a_plan() {
         .collect();
     assert_eq!(codes, ["202730", "202710"]);
 
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "tools/call",
-        "params": {
-            "name": "create_plan",
-            "arguments": { "name": "From stdio", "terms": ["Fall 2026"] }
-        }
-    }));
-    let created = wait_id(&rx, 4);
-    let plan = structured(&created);
+    let plan = client.call(
+        3,
+        "create_plan",
+        json!({ "name": "From stdio", "terms": ["Fall 2026"] }),
+    );
     assert_eq!(plan["name"], "From stdio");
     assert_eq!(plan["revision"], 1);
     assert!(plan["id"].as_str().unwrap().len() > 8);
-
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&dir);
+    client.finish();
 }
 
 #[test]
 fn read_only_call_returns_read_only_and_hides_writes() {
-    let dir = temp_dir();
-    let bin = std::env::var("CARGO_BIN_EXE_term_organize_mcp")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_term-organize-mcp"))
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/term-organize-mcp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    let mut child = Command::new(bin)
-        .args(["--read-only", "--data-dir"])
-        .arg(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn term-organize-mcp");
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    let mut send = |message: Value| {
-        writeln!(stdin, "{message}").unwrap();
-        stdin.flush().unwrap();
-    };
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "term-organize-test", "version": "0.0.0" }
-        }
-    }));
-    let _initialized = wait_id(&rx, 1);
-    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-    send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
-    let listed = wait_id(&rx, 2);
-    let names: Vec<&str> = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"list_plans"));
-    assert!(!names.contains(&"create_plan"));
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": { "name": "create_plan", "arguments": { "name": "Nope" } }
-    }));
-    let called = wait_id(&rx, 3);
-    assert_eq!(called["result"]["isError"], true);
-    let body = structured(&called);
-    assert_eq!(body["error"]["code"], "read_only");
-    assert!(!body["error"]["message"].as_str().unwrap().is_empty());
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut client = Client::start(&["--read-only"]);
+    client.initialize();
+    let names = client.list_tools();
+    assert!(names.iter().any(|s| s == "list_plans"));
+    for (i, name) in [
+        "create_plan",
+        "rename_plan",
+        "add_course",
+        "remove_course",
+        "move_course",
+        "set_section",
+        "set_credits",
+        "apply_reorganize",
+        "delete_plan",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!names.iter().any(|s| s == name));
+        let body = client.call(i as i32 + 2, name, json!({ "name": "Nope" }));
+        assert_eq!(body["error"]["code"], "read_only");
+    }
+    assert!(!client.dir.join("user.json").exists());
+    client.finish();
 }
 
 #[test]
 fn argument_errors_use_the_invalid_argument_object() {
-    let dir = temp_dir();
-    let bin = std::env::var("CARGO_BIN_EXE_term_organize_mcp")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_term-organize-mcp"))
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/term-organize-mcp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    let mut child = Command::new(bin)
-        .arg("--data-dir")
-        .arg(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn term-organize-mcp");
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(line) => {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    let mut send = |message: Value| {
-        writeln!(stdin, "{message}").unwrap();
-        stdin.flush().unwrap();
-    };
-    send(json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "term-organize-test", "version": "0.0.0" }
-        }
-    }));
-    let _initialized = wait_id(&rx, 1);
-    send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-
+    let mut client = Client::start(&[]);
+    client.initialize();
     let cases = [
-        json!({ "name": "get_plan", "arguments": {} }),
-        json!({ "name": "create_plan", "arguments": { "name": "Bad terms", "terms": [{ "term": "Fall 2026" }] } }),
-        json!({ "name": "rename_plan", "arguments": { "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled" } }),
-        json!({ "name": "rename_plan", "arguments": { "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled", "expected_revision": "1" } }),
+        ("get_plan", json!({})),
+        (
+            "create_plan",
+            json!({ "name": "Bad terms", "terms": [{ "term": "Fall 2026" }] }),
+        ),
+        (
+            "rename_plan",
+            json!({ "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled" }),
+        ),
+        (
+            "rename_plan",
+            json!({ "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled", "expected_revision": "1" }),
+        ),
     ];
-    for (index, arguments) in cases.into_iter().enumerate() {
-        let id = (index + 2) as u64;
-        send(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": arguments,
-        }));
-        let called = wait_id(&rx, id);
-        assert_eq!(called["result"]["isError"], true, "{called}");
-        let body = structured(&called);
-        assert_eq!(body["error"]["code"], "invalid_argument", "{called}");
-        assert!(
-            !body["error"]["message"].as_str().unwrap().is_empty(),
-            "{called}"
-        );
+    for (index, (name, arguments)) in cases.into_iter().enumerate() {
+        let body = client.call(index as i32 + 2, name, arguments);
+        assert_eq!(body["error"]["code"], "invalid_argument");
     }
-
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        client.call(6, "missing", json!({}))["error"]["code"],
+        "unknown_tool"
+    );
+    assert!(!client.dir.join("user.json").exists());
+    client.finish();
 }
 
-fn structured(message: &Value) -> Value {
-    message["result"]["structuredContent"].clone()
-}
-
-fn wait_id(rx: &mpsc::Receiver<String>, id: u64) -> Value {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(30) {
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(line) => {
-                let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                if value.get("id").and_then(|value| value.as_u64()) == Some(id) {
-                    assert!(value.get("error").is_none(), "{line}");
-                    return value;
-                }
+#[test]
+fn pipelined_catalog_responses_are_complete_lines_and_keep_distinct_ids() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let index = &catalogs()[0];
+    let (course, sections) = index
+        .sections_by_course
+        .iter()
+        .max_by_key(|(_, sections)| sections.len())
+        .unwrap();
+    let term = &index.catalog.term.code;
+    let search = tool_request(
+        0,
+        "search_courses",
+        json!({"term": term, "limit": u32::MAX}),
+    );
+    let get = tool_request(
+        "0",
+        "get_course",
+        json!({
+            "term": term, "subject": course.subject, "number": course.number
+        }),
+    );
+    client.write(format!("\r\n{search}\r\n{get}\n").as_bytes());
+    // Leave the next line unfinished while the server sends both large replies.
+    client.write(br#"{"jsonrpc":"2.0","id":-7,"method":"pi"#);
+    let mut seen = [false; 2];
+    for _ in 0..2 {
+        let mut response = client.receive();
+        let body = structured(response["result"].take());
+        if response["id"] == 0 {
+            assert_eq!(body["courses"].as_array().unwrap().len(), 100);
+            seen[0] = true;
+        } else {
+            assert_eq!(response["id"], "0");
+            let rows = body["sections"].as_array().unwrap();
+            assert_eq!(rows.len(), sections.len());
+            for (row, section) in rows.iter().zip(sections) {
+                assert_eq!(row["crn"], section.crn);
+                assert_eq!(row["seats_remaining"], section.open_seats());
+                assert_eq!(row["seat_capacity"], section.seat_capacity);
+                assert_eq!(row["waitlist_count"], section.waitlist_count);
+                assert_eq!(row["waitlist_capacity"], section.waitlist_capacity);
             }
-            Err(_) => break,
+            seen[1] = true;
         }
     }
-    panic!("timed out waiting for response {id}");
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "termorganize-mcp-stdio-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    assert_eq!(seen, [true, true]);
+    client.write(b"ng\"}\r\n");
+    assert_eq!(client.result(-7), json!({}));
+    client.finish();
 }
