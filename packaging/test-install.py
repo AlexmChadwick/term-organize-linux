@@ -43,14 +43,14 @@ def check_notices(data, expected):
         assert (data / filename).read_bytes() == Path(source).read_bytes(), filename
 
     text = (data / "RUST-NOTICES.txt").read_text(encoding="utf-8")
-    entries = re.split(r"^Crate: ", text, flags=re.M)[1:]
+    entries = re.split(r"^Crate: ", text, flags=re.MULTILINE)[1:]
     crates = dict(entry.split("\n", 1) for entry in entries)
     assert len(entries) == len(crates), "Duplicate Rust notice"
     assert crates.keys() == expected, crates.keys() ^ expected
     for crate, notice in crates.items():
         assert notice.startswith("License: "), crate
         assert "Authors: " in notice or "Source: " in notice, crate
-        assert re.search(r"^--- (LICEN[CS]E|COPYING)", notice, re.M), crate
+        assert re.search(r"^--- (LICEN[CS]E|COPYING)", notice, re.MULTILINE), crate
     return crates
 
 

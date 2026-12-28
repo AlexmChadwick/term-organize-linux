@@ -70,7 +70,7 @@ def crate_notice(manifest):
         for path in files:
             if path.suffix in {".rs", ".c", ".h", ".S", ".pl"}:
                 text = path.read_text(encoding="utf-8")
-                copyrights.update(re.findall(r"^[/*# ]+(Copyright .+)", text, re.M))
+                copyrights.update(re.findall(r"^[/*# ]+(Copyright .+)", text, re.MULTILINE))
         lines.extend(sorted(copyrights))
 
     credits = {p for p in files if p.name.upper().startswith(("NOTICE", "COPYRIGHT", "AUTHORS"))}
