@@ -187,6 +187,8 @@ fn weekday_limits_do_not_change_global_limits_or_days_off() {
     let base = existing_survey();
     for text in [
         "No classes on Mondays before 10",
+        "Mondays: no classes before 10",
+        "Tuesdays:nothing after 4pm",
         "No classes on Mondays and Wednesdays after 5pm",
         "On Tuesdays, nothing before 9",
         "No classes before 10 on Thursdays",
@@ -205,6 +207,52 @@ fn weekday_limits_do_not_change_global_limits_or_days_off() {
     assert_eq!(p.days_off, DaySet::FRIDAY);
     assert_eq!(p.days_off_strength, PreferenceStrength::Preferred);
     assert_eq!(p.latest_end.unwrap().minutes, 1020);
+}
+
+#[test]
+fn a_weekday_limit_stops_before_a_separate_day_off() {
+    let mut base = existing_survey();
+    base.days_off = DaySet::SATURDAY;
+    let mut expected = base.clone();
+    expected.days_off = DaySet::FRIDAY;
+    expected.days_off_strength = PreferenceStrength::Preferred;
+    for text in [
+        "No classes before 10 on Mondays and Fridays off",
+        "No classes before 10 on Mondays, Wednesdays and Fridays off",
+        "Mondays: no classes before 10, Fridays free",
+        "Done by 5 on Tuesdays, Fridays off",
+    ] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.days_off, Some(vec![DraftWeekday::Friday]), "{text}");
+        assert_eq!(draft.filled_count(), 1, "{text}");
+        assert_eq!(draft.applied(&base), expected, "{text}");
+    }
+}
+
+#[test]
+fn days_off_and_commitments_do_not_claim_the_same_weekday_list() {
+    let base = existing_survey();
+    for text in [
+        "No classes on Monday, Tuesday 6-8pm",
+        "No classes on Monday and Tuesday: from 6 to 8 PM",
+    ] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.days_off, Some(vec![DraftWeekday::Monday]), "{text}");
+        let p = draft.applied(&base);
+        assert_eq!(p.days_off, DaySet::MONDAY);
+        assert_eq!(p.days_off_strength, PreferenceStrength::Required);
+        assert_eq!(p.blocked_times.len(), 2);
+        assert_eq!(p.blocked_times[0], base.blocked_times[0]);
+        let block = &p.blocked_times[1];
+        assert_eq!(block.label, "Blocked time");
+        assert_eq!(block.days, DaySet::TUESDAY);
+        assert_eq!((block.start, block.end), (1080, 1200));
+    }
+    let both = DaySet::MONDAY.union(DaySet::TUESDAY);
+    let draft = interpret("Work Monday, Tuesday 6-8pm").unwrap();
+    assert_eq!(draft.applied(&base).blocked_times[1].days, both);
+    let draft = interpret("No classes on Monday, Tuesday").unwrap();
+    assert_eq!(draft.applied(&base).days_off, both);
 }
 
 #[test]

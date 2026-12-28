@@ -613,7 +613,7 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     if description.graphemes(true).nth(MAX_DESCRIPTION).is_some() {
         return Err(InterpretError::TooLong);
     }
-    let wishes = without_weekday_limits(description);
+    let wishes = weekday_clauses(description);
     let draft = extract(&wishes).grounded(&wishes);
     if draft.is_empty() {
         return Err(InterpretError::NothingFound);
@@ -800,28 +800,44 @@ const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\
 // A word boundary alone can end a match inside a malformed clock such as 5:30:10.
 const CLOCK_END: &str = r"(?:$|[^\w:.]|\.(?:$|[^\w:]))";
 const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
+const DAY_JOIN: &str = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*)";
+const DAY_TIME_SEP: &str = r"(?:\s+|\s*[,:]\s*)";
+const OFF_PREFIX: &str = r"(?:no class(?:es)?(?: on)?|nothing on|skip|no|free)";
+const OFF_SUFFIX: &str = r"(?:off|free|without classes|(?:so )?i (?:need|want) (?:them )?off)\b";
 const END_CUE: &str =
     "done by|out by|end by|finish by|before the end|no classes after|nothing after|no later than";
 const START_CUE: &str = "before|no earlier than|start after";
 
 fn day_list() -> String {
-    format!(r"{DAY}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*){DAY})*")
+    format!(r"{DAY}(?:{DAY_JOIN}{DAY})*")
 }
 
-// The survey's start and finish limits apply to every day. Skip a weekday-specific
-// limit as a unit so it cannot also turn into a whole day off or affect firmness.
-fn without_weekday_limits(text: &str) -> std::borrow::Cow<'_, str> {
+fn weekday_clauses(text: &str) -> String {
+    static LIMIT: LazyLock<String> = LazyLock::new(|| {
+        format!(r"(?:no class(?:es)?\s+|nothing\s+)?(?:{START_CUE}|{END_CUE}|after)\s+{CLOCK}")
+    });
+    // A predicate on each side of a day list starts a new clause at the last
+    // day. Split before extracting either wish so the two cannot share days.
+    // "Work Monday, Tuesday 6-8pm" has only one predicate and stays together.
+    static DISTINCT: LazyLock<Regex> = LazyLock::new(|| {
+        let days = day_list();
+        let limit = LIMIT.as_str();
+        let interval = format!(r"{DAY_TIME_SEP}(?:from\s+)?{CLOCK}\.?\s*(?:{DASH_CLASS}|to)");
+        let first = format!(r"(?:{OFF_PREFIX}|{limit}(?:\.?\s+on)?)\s+{days}");
+        let second = format!(r"{DAY}(?:\s+{OFF_SUFFIX}|{interval})");
+        Regex::new(&format!(r"(?i)\b({first}){DAY_JOIN}({second})")).unwrap()
+    });
+    // Survey time limits apply to every day. Remove each weekday-specific
+    // limit as a unit, including its firmness cues, before grounding.
     static SCOPED: LazyLock<Regex> = LazyLock::new(|| {
         let days = day_list();
-        let limit = format!(
-            r"(?:no class(?:es)?\s+|nothing\s+)?(?:{START_CUE}|{END_CUE}|after)\s+{CLOCK}\.?"
-        );
-        Regex::new(&format!(
-            r"(?i)\b(?:(?:(?:no class(?:es)?(?: on)?|nothing on|no|free|skip|on)\s+)?{days},?\s+{limit}|{limit}\s+(?:on\s+)?{days})"
-        ))
-        .unwrap()
+        let limit = LIMIT.as_str();
+        let day_first = format!(r"(?:(?:{OFF_PREFIX}|on)\s+)?{days}{DAY_TIME_SEP}{limit}");
+        let time_first = format!(r"{limit}(?:\.?\s+on)?\s+{days}");
+        Regex::new(&format!(r"(?i)\b(?:{day_first}|{time_first})")).unwrap()
     });
-    SCOPED.replace_all(text, " ")
+    let clauses = DISTINCT.replace_all(text, "$1; $2");
+    SCOPED.replace_all(&clauses, " ").into_owned()
 }
 
 fn weekdays(text: &str) -> Vec<DraftWeekday> {
@@ -839,10 +855,8 @@ fn weekdays(text: &str) -> Vec<DraftWeekday> {
 fn days_off(text: &str) -> Option<Vec<DraftWeekday>> {
     static OFF: LazyLock<Regex> = LazyLock::new(|| {
         let days = day_list();
-        Regex::new(&format!(
-            r"\b(?:no class(?:es)?(?: on)?|nothing on|skip|no|free)\s+({days})|({days})\s+(?:off|free|without classes|(?:so )?i (?:need|want) (?:them )?off)\b"
-        ))
-        .unwrap()
+        let pattern = format!(r"\b{OFF_PREFIX}\s+({days})|({days})\s+{OFF_SUFFIX}");
+        Regex::new(&pattern).unwrap()
     });
     let mut days = Vec::new();
     for m in OFF.captures_iter(text) {
@@ -903,7 +917,7 @@ fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
 fn find_blocks(text: &str, lower: &str) -> Vec<DraftBlock> {
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"({})(?:\s+|\s*[,:]\s*)(?:from\s+)?({CLOCK})\.?\s*(?:{DASH_CLASS}|to)\s*({CLOCK}){CLOCK_END}",
+            r"({}){DAY_TIME_SEP}(?:from\s+)?({CLOCK})\.?\s*(?:{DASH_CLASS}|to)\s*({CLOCK}){CLOCK_END}",
             day_list()
         ))
         .unwrap()
