@@ -80,7 +80,7 @@ fn print_search(text: &str) {
 
 fn seat_watch() -> i32 {
     let dir = store::data_dir();
-    let (mut data, stamp) = store::load_stamped(&dir);
+    let (mut data, mut stamp) = store::load_stamped(&dir);
     if data.watchlist.is_empty() {
         println!("ok\t0 watched");
         return 0;
@@ -91,7 +91,8 @@ fn seat_watch() -> i32 {
         .as_ref()
         .map(|i| (i.catalog.term.code.as_str(), i.catalog.sections.as_slice()))
         .unwrap_or_default();
-    let result = watchlist::fetch(&data.watchlist, term, sections, |term, keys| {
+    let watched = data.watchlist.clone();
+    let result = watchlist::fetch(&watched, term, sections, |term, keys| {
         client.live_seats_for_keys(term, keys)
     });
     for error in &result.errors {
@@ -104,13 +105,21 @@ fn seat_watch() -> i32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let report = watchlist::compare(&data.watchlist, &result.live, now);
-    data.watchlist = report.items;
-    if let Err(error) = store::save_merging(&dir, &data, &stamp) {
-        eprintln!("termorganize: could not save seat check ({error})");
-        return 1;
-    }
-    for alert in &report.alerts {
+    let alerts = match result.commit(
+        &dir,
+        &watched,
+        now,
+        &mut data,
+        &mut stamp,
+        &mut Default::default(),
+    ) {
+        Ok(alerts) => alerts,
+        Err(error) => {
+            eprintln!("termorganize: could not save seat check ({error})");
+            return 1;
+        }
+    };
+    for alert in &alerts {
         let _ = std::process::Command::new("notify-send")
             .args([
                 "--app-name=Term Organize",
@@ -120,7 +129,7 @@ fn seat_watch() -> i32 {
             .status();
         println!("alert\t{}\t{}", alert.crn, alert.body());
     }
-    if report.alerts.is_empty() && result.errors.is_empty() {
+    if alerts.is_empty() && result.errors.is_empty() {
         println!("ok\t{} watched", data.watchlist.len());
     }
     i32::from(!result.errors.is_empty())

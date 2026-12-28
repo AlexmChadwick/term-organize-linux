@@ -206,6 +206,37 @@ fn install_actions(app: &adw::Application) {
     app.set_menubar(Some(&menu));
 }
 
+fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -> State {
+    State {
+        index,
+        data,
+        area: 0,
+        query: String::new(),
+        filters: SearchFilters::default(),
+        sort: SearchSort::Relevance,
+        course: None,
+        professor: None,
+        subject: None,
+        plan: None,
+        degree: None,
+        generated: vec![],
+        picked: 0,
+        nl: String::new(),
+        room_day: 3,
+        room_query: String::new(),
+        room_date: "2026-09-16".into(),
+        requirements: HashMap::new(),
+        catalog_path: termorganize_core::banner::DEFAULT_CATALOG_PATH.into(),
+        offering: OfferingHistory::empty(),
+        course_notes: HashMap::new(),
+        term_codes: vec![],
+        term_labels: vec![],
+        dismissed_pairs: Vec::new(),
+        missing_watch: HashSet::new(),
+        stamp,
+    }
+}
+
 fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let Some(index) = load_index() else {
         let window = adw::ApplicationWindow::builder()
@@ -247,34 +278,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
-    let state = Rc::new(RefCell::new(State {
-        index,
-        data,
-        area: 0,
-        query: String::new(),
-        filters: SearchFilters::default(),
-        sort: SearchSort::Relevance,
-        course: None,
-        professor: None,
-        subject: None,
-        plan: None,
-        degree: None,
-        generated: vec![],
-        picked: 0,
-        nl: String::new(),
-        room_day: 3,
-        room_query: String::new(),
-        room_date: "2026-09-16".into(),
-        requirements: HashMap::new(),
-        catalog_path: termorganize_core::banner::DEFAULT_CATALOG_PATH.into(),
-        offering: OfferingHistory::empty(),
-        course_notes: HashMap::new(),
-        term_codes: vec![],
-        term_labels: vec![],
-        dismissed_pairs: gap::load_dismissed(),
-        missing_watch: HashSet::new(),
-        stamp,
-    }));
+    let mut state = initial_state(index, data, stamp);
+    state.dismissed_pairs = gap::load_dismissed();
+    let state = Rc::new(RefCell::new(state));
     load_saved_requirements(&state);
 
     let sidebar = gtk::ListBox::new();
@@ -4763,20 +4769,22 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 );
                 return glib::ControlFlow::Break;
             }
-            let alerts = {
+            let saved = {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
-                let state = &mut *state;
-                let report = watchlist::apply(
-                    &state.data.watchlist,
-                    &watched,
-                    &result.live,
-                    now_secs(),
-                    &mut state.missing_watch,
-                );
-                state.data.watchlist = report.items;
-                persist(state);
-                report.alerts
+                commit_seat_check(&store::data_dir(), &mut state, &watched, &result)
+            };
+            let alerts = match saved {
+                Ok(alerts) => alerts,
+                Err(error) => {
+                    toast(
+                        &shell,
+                        &format!(
+                            "Could not save the seat check ({error}). Check seats again to retry."
+                        ),
+                    );
+                    return glib::ControlFlow::Break;
+                }
             };
             if !result.errors.is_empty() {
                 toast(
@@ -4828,16 +4836,38 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
     });
 }
 
+fn commit_seat_check(
+    dir: &std::path::Path,
+    state: &mut State,
+    watched: &[WatchItem],
+    result: &watchlist::Refresh,
+) -> Result<Vec<watchlist::WatchlistAlert>, String> {
+    let alerts = result.commit(
+        dir,
+        watched,
+        now_secs(),
+        &mut state.data,
+        &mut state.stamp,
+        &mut state.missing_watch,
+    )?;
+    sync_folder(&state.data);
+    Ok(alerts)
+}
+
 fn persist(state: &mut State) {
     if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
         state.data = data;
         state.stamp = stamp;
+        sync_folder(&state.data);
     }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
+}
+
+fn sync_folder(data: &UserData) {
+    if data.preferences.folder_sync_enabled {
+        if let Some(dir) = &data.preferences.folder_sync_path {
             let dir = PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
+            let text = store::export_json(data, false);
             let _ = std::fs::write(dir.join("user.json"), text);
         }
     }
@@ -5627,6 +5657,91 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    pub(super) fn index(term: &str, seats: i32) -> CatalogIndex {
+        CatalogIndex::build(
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "term": {"code":term, "bannerDescription":term},
+                "courses":[{"subject":"CS","number":"3000","title":"Example","detailsLoaded":true}],
+                "sections":[{
+                    "subject":"CS","number":"3000","crn":"1","seatsRemaining":seats,
+                    "instructors":[],"restrictions":[]
+                }],
+                "subjects":[], "attributes":[], "campuses":[]
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn failed_seat_write_keeps_the_baseline_flags_and_folder_until_retry() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        let index = index("202710", 0);
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        let first = WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&index.catalog.sections[0])
+        };
+        let second = WatchItem {
+            crn: "2".into(),
+            ..first.clone()
+        };
+        data.watchlist = vec![first.clone(), second.clone()];
+        store::save_user(&dir, &data).unwrap();
+        sync_folder(&data);
+        let (original, stamp) = store::load_stamped(&dir);
+        let mut state = initial_state(index, original.clone(), stamp.clone());
+        state.missing_watch.insert(first.id());
+        let mut open = state.index.catalog.sections[0].clone();
+        open.seats_remaining = 2;
+        let result = watchlist::Refresh {
+            live: HashMap::from([(first.term_code.clone(), vec![open])]),
+            errors: vec![],
+        };
+        // Block the atomic write without changing the readable baseline.
+        let temp = dir.join("user.json.tmp");
+        std::fs::create_dir(&temp).unwrap();
+        assert!(commit_seat_check(&dir, &mut state, &original.watchlist, &result).is_err());
+        assert_eq!(state.data, original);
+        assert_eq!(state.stamp.hash, stamp.hash);
+        assert_eq!(state.missing_watch, HashSet::from([first.id()]));
+        assert_eq!(store::load_user_checked(&dir).unwrap(), original);
+        assert_eq!(
+            store::load_user_checked(&folder).unwrap().watchlist,
+            original.watchlist
+        );
+
+        std::fs::remove_dir(temp).unwrap();
+        let alerts = commit_seat_check(&dir, &mut state, &original.watchlist, &result).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].crn, first.crn);
+        assert_eq!(state.missing_watch, HashSet::from([second.id()]));
+        let (saved, stamp) = store::load_stamped(&dir);
+        assert_eq!(saved.watchlist[0].last_seats_remaining, 2);
+        assert_eq!(
+            store::load_user_checked(&folder).unwrap().watchlist,
+            saved.watchlist
+        );
+        let requested = saved.watchlist.clone();
+        let mut restarted = initial_state(state.index, saved, stamp);
+        assert!(commit_seat_check(&dir, &mut restarted, &requested, &result)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            restarted.data.watchlist[0].last_notified_at,
+            requested[0].last_notified_at
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
