@@ -32,12 +32,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus xdg-desktop-portal xdg-desktop-portal-gtk
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Check all targets
+        run: cargo check --locked --workspace --all-targets
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Release build
-        run: cargo build --release
+        run: cargo build --locked --release
+      - name: Check staged licenses, catalogs and per-user reinstall
+        run: python3 packaging/test-install.py
       - name: Layout smoke
         run: |
           mkdir -p /tmp/termorganize-smoke
@@ -46,4 +50,4 @@ jobs:
       - name: D-Bus session regression
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
-            cargo test -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
+            cargo test --locked -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
