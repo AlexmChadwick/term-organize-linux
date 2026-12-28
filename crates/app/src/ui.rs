@@ -87,6 +87,7 @@ struct Shell {
     state: Rc<RefCell<State>>,
     content: gtk::Box,
     toast: adw::ToastOverlay,
+    last_error: glib::WeakRef<adw::Toast>,
     preferences: glib::WeakRef<adw::PreferencesWindow>,
     window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
@@ -346,6 +347,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         state,
         content,
         toast: toast.clone(),
+        last_error: glib::WeakRef::new(),
         preferences: glib::WeakRef::new(),
         window: window.clone(),
         split: split.clone(),
@@ -952,13 +954,13 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             refresh(&shell);
         }
     });
-    filters_box.append(&level_filter(shell, &filters));
-    filters_box.append(&open_only);
-    filters_box.append(&honors);
-    filters_box.append(&no_prereqs);
-    filters_box.append(&no_coreqs);
-    filters_box.append(&subject);
-    filters_box.append(&sort_box);
+    append_control(&filters_box, &level_filter(shell, &filters));
+    append_control(&filters_box, &open_only);
+    append_control(&filters_box, &honors);
+    append_control(&filters_box, &no_prereqs);
+    append_control(&filters_box, &no_coreqs);
+    append_control(&filters_box, &subject);
+    append_control(&filters_box, &sort_box);
     root.append(&filters_box);
     root.append(&search_filter_row(shell, &filters));
     root.append(&column_headers(shell));
@@ -1342,9 +1344,9 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
         let key = key.clone();
         move |_| add_course_to_plan(&shell, &key)
     });
-    bar.append(&save);
-    bar.append(&add);
-    bar.append(&refresh_sections);
+    append_control(&bar, &save);
+    append_control(&bar, &add);
+    append_control(&bar, &refresh_sections);
     root.append(&bar);
     let heading = accessibility::heading(&format!("{}  {}", course.code(), course.title), 1);
     heading.add_css_class("title-1");
@@ -2154,9 +2156,9 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             refresh(&shell);
         }
     });
-    controls.append(&days);
-    controls.append(&date_entry);
-    controls.append(&search);
+    append_control(&controls, &days);
+    append_control(&controls, &date_entry);
+    append_control(&controls, &search);
     root.append(&controls);
     if bars.is_empty() {
         root.append(&dim_label("No rooms match. Try another building code."));
@@ -2227,7 +2229,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         if snapshot.plan.as_ref().map(|p| p.id) == Some(*id) {
             plans.select_row(Some(&row));
         }
-        accessibility::label(&row, &format!("{}, {count} courses", label.text()));
+        accessibility::label(&row, &accessibility::schedule_label(&label.text(), *count));
     }
     {
         let ids: Rc<Vec<Uuid>> = Rc::new(snapshot.plans.iter().map(|(id, _, _, _)| *id).collect());
@@ -2299,7 +2301,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             _ => autofill_schedule(&shell),
         });
         focus::mark(&button, &format!("schedule-action-{action}"));
-        toolbar.append(&button);
+        append_control(&toolbar, &button);
     }
     main.append(&toolbar);
     main.append(&heading_label("Courses"));
@@ -2843,7 +2845,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             _ => load_requirements(&shell),
         });
         focus::mark(&button, &format!("degree-action-{which}"));
-        tools.append(&button);
+        append_control(&tools, &button);
     }
     main.append(&tools);
     let plan_title = accessibility::heading(&snap.title, 1);
@@ -5244,9 +5246,26 @@ fn page_column(title: &str, subtitle: &str) -> gtk::Box {
     root
 }
 
+fn control_group() -> gtk::FlowBox {
+    gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build()
+}
+
+// The automatic FlowBoxChild is a focusable grid cell. These groups only
+// wrap controls, so let Tab and assistive technology reach the control once.
+fn append_control(group: &gtk::FlowBox, widget: &impl IsA<gtk::Widget>) {
+    let cell = gtk::FlowBoxChild::builder()
+        .focusable(false)
+        .accessible_role(gtk::AccessibleRole::Generic)
+        .child(widget)
+        .build();
+    group.append(&cell);
+}
+
 fn wrapping_box() -> gtk::FlowBox {
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
+    let flow = control_group();
     flow.set_column_spacing(8);
     flow.set_row_spacing(8);
     flow.set_min_children_per_line(1);
@@ -5523,7 +5542,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         });
         days.append(&button);
     }
-    row.append(&days);
+    append_control(&row, &days);
     campus.set_hexpand(true);
     instruction.set_hexpand(true);
     nupath.set_hexpand(true);
@@ -5567,14 +5586,14 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
             refresh(&shell);
         }
     });
-    row.append(&campus);
-    row.append(&class_type);
-    row.append(&instruction);
-    row.append(&nupath);
-    row.append(&level);
-    row.append(&credits);
-    row.append(&after);
-    row.append(&before);
+    append_control(&row, &campus);
+    append_control(&row, &class_type);
+    append_control(&row, &instruction);
+    append_control(&row, &nupath);
+    append_control(&row, &level);
+    append_control(&row, &credits);
+    append_control(&row, &after);
+    append_control(&row, &before);
     row.upcast()
 }
 

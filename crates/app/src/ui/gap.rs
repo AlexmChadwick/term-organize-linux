@@ -791,7 +791,7 @@ fn render_missing_course(
         let key = key.clone();
         move |_| save_course(&shell, &key)
     });
-    bar.append(&save);
+    append_control(&bar, &save);
 
     let (term_code, term_name) = {
         let shell_ref = shell.borrow();
@@ -802,7 +802,7 @@ fn render_missing_course(
         )
     };
 
-    bar.append(&catalog_link_button(key, &term_code));
+    append_control(&bar, &catalog_link_button(key, &term_code));
     root.append(&bar);
 
     root.append(&page_title(&format!("{}  {}", key, info.title)));
@@ -1025,8 +1025,7 @@ fn draw_part(shell: &Rc<RefCell<Shell>>, part: &RequisitePart) -> gtk::Widget {
 }
 
 fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind) -> gtk::Widget {
-    let row = gtk::FlowBox::new();
-    row.set_selection_mode(gtk::SelectionMode::None);
+    let row = control_group();
     row.set_column_spacing(6);
     row.set_row_spacing(6);
     row.set_max_children_per_line(8);
@@ -1036,9 +1035,9 @@ fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind
     };
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            row.insert(&dim_label(word), -1);
+            append_control(&row, &dim_label(word));
         }
-        row.insert(&chip(shell, item), -1);
+        append_control(&row, &chip(shell, item));
     }
     row.upcast()
 }
@@ -2545,8 +2544,7 @@ fn day_picker(
     label.set_xalign(0.0);
     label.set_wrap(true);
     inner.append(&label);
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
+    let flow = control_group();
     flow.set_homogeneous(true);
     flow.set_column_spacing(6);
     flow.set_row_spacing(6);
@@ -2565,7 +2563,7 @@ fn day_picker(
         let toggle = toggle.clone();
         button.connect_toggled(move |button| toggle(bit, button.is_active()));
         buttons.push((button.clone(), bit));
-        flow.append(&button);
+        append_control(&flow, &button);
     }
     inner.append(&flow);
     row.set_child(Some(&inner));

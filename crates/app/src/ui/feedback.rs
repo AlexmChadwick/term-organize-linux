@@ -22,6 +22,12 @@ impl Shell {
         }
         let toast = adw::Toast::builder().title(text).use_markup(false).build();
         if error {
+            // A high priority toast otherwise interrupts the old error and
+            // replays its now stale announcement after the new one expires.
+            if let Some(previous) = self.last_error.upgrade() {
+                previous.dismiss();
+            }
+            self.last_error.set(Some(&toast));
             toast.set_priority(adw::ToastPriority::High);
             toast.set_timeout(6);
         }

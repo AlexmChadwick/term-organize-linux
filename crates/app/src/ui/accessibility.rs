@@ -2,6 +2,11 @@
 use super::*;
 
 pub(super) fn label(widget: &impl IsA<gtk::Accessible>, text: &str) {
+    // GtkButton's implicit label relation takes precedence over the explicit
+    // name. A day toggle would otherwise be announced as just "M" or "R".
+    if widget.is::<gtk::Button>() {
+        widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
+    }
     widget.update_property(&[gtk::accessible::Property::Label(text)]);
 }
 
@@ -54,6 +59,11 @@ pub(super) fn course_label(code: &str, row: &CourseRowText) -> String {
     .join(", ")
 }
 
+pub(super) fn schedule_label(name: &str, count: usize) -> String {
+    let unit = if count == 1 { "course" } else { "courses" };
+    format!("{name}, {count} {unit}")
+}
+
 pub(super) fn week_label(blocks: &[WeekBlock]) -> String {
     if blocks.is_empty() {
         return "Week view. No timed classes to display.".into();
@@ -80,6 +90,13 @@ pub(super) fn watch_label(item: &WatchItem) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_labels_include_the_current_course_count() {
+        assert_eq!(schedule_label("Fall", 0), "Fall, 0 courses");
+        assert_eq!(schedule_label("Fall", 1), "Fall, 1 course");
+        assert_eq!(schedule_label("Fall", 2), "Fall, 2 courses");
+    }
 
     #[test]
     fn abbreviated_days_include_the_full_day_and_filter() {
