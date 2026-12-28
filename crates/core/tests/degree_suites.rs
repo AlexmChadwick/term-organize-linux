@@ -4523,3 +4523,63 @@ fn canonically_equivalent_rule_titles_require_an_exact_id() {
     assert_eq!(status_of(&audit, "first"), Some(AuditStatus::Missing));
     assert_eq!(status_of(&audit, "second"), Some(AuditStatus::Waived));
 }
+
+#[test]
+fn only_an_absent_generic_elective_source_can_accept_any_course() {
+    let restricted = |id| {
+        simple_rule(
+            id,
+            RuleKind::Required(CourseOption {
+                alternatives: vec![vec![key("CS 4000")]],
+            }),
+        )
+    };
+    let mut requirements = requirements_of(vec![
+        restricted("target"),
+        restricted("first"),
+        restricted("second"),
+    ]);
+    let groups = &mut requirements.sections[0].groups;
+    groups[1].title = Some("General Electives Études".into());
+    groups[2].title = Some("General Electives E\u{301}tudes".into());
+    let check = |id, title: &str, expected, unmatched| {
+        let plan = DegreePlan {
+            completed: vec![course("MATH 1341", 4.0, "")],
+            substitutions: vec![sub(
+                "target",
+                "target",
+                replace(Some(1), Some(id), title, None),
+                "",
+            )],
+            ..DegreePlan::default()
+        };
+        let audit = run(&plan, &requirements);
+        let target = audit.result_for("target").unwrap();
+        assert_eq!(target.status, expected, "{id} / {title}");
+        if unmatched {
+            assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+        } else {
+            assert!(audit.unmatched_substitutions.is_empty());
+        }
+        let Some(RuleKind::Choose { options, .. }) = &target.effective_kind else {
+            panic!("expected a replacement");
+        };
+        options
+            .iter()
+            .flat_map(CourseOption::all_courses)
+            .collect::<Vec<_>>()
+    };
+
+    let title = "General Electives Études";
+    let ambiguous = check("stale", title, AuditStatus::Missing, true);
+    assert!(ambiguous.is_empty());
+    let exact = check("second", title, AuditStatus::Missing, false);
+    assert_eq!(exact, [key("CS 4000")]);
+    check(
+        "stale",
+        "General Electives Arts",
+        AuditStatus::Missing,
+        true,
+    );
+    check("stale", "GENERAL ELECTIVES", AuditStatus::Complete, false);
+}

@@ -366,6 +366,13 @@ enum Effective {
     Kind { kind: RuleKind, any_course: bool },
 }
 
+enum ReplacementSource<'a> {
+    Rule(&'a RuleKind),
+    GeneralElectives,
+    ExplicitCoursesOnly,
+    Unresolved,
+}
+
 #[derive(Clone)]
 struct AuditEngine {
     requirements: ProgramRequirements,
@@ -687,12 +694,19 @@ impl AuditEngine {
                 .any(|s| matches!(s.change, SubstitutionChange::Waive))
             {
                 self.effective.insert(rule.id.clone(), Effective::Waived);
-            } else if let Some(replacement) = subs.iter().rev().find_map(|s| match &s.change {
-                SubstitutionChange::Replace(r) => Some(r.clone()),
-                _ => None,
-            }) {
-                self.effective
-                    .insert(rule.id.clone(), self.replacement_kind(&replacement));
+            } else if let Some((sub, replacement)) =
+                subs.iter().rev().find_map(|s| match &s.change {
+                    SubstitutionChange::Replace(r) => Some((s, r)),
+                    _ => None,
+                })
+            {
+                let source = self.replacement_source(replacement);
+                let unresolved = matches!(source, ReplacementSource::Unresolved);
+                let kind = Self::replacement_kind(replacement, source);
+                if unresolved {
+                    self.unmatched.push(sub.clone());
+                }
+                self.effective.insert(rule.id.clone(), kind);
             } else {
                 self.effective.insert(
                     rule.id.clone(),
@@ -720,7 +734,39 @@ impl AuditEngine {
         }
     }
 
-    fn replacement_kind(&self, replacement: &RequirementReplacement) -> Effective {
+    fn replacement_source(&self, replacement: &RequirementReplacement) -> ReplacementSource<'_> {
+        if let Some(rule) = replacement
+            .like_rule_id
+            .as_deref()
+            .and_then(|id| self.requirements.rule(id))
+        {
+            return ReplacementSource::Rule(&rule.kind);
+        }
+        let Some(title) = replacement.like_rule_title.as_deref().map(rule_title_key) else {
+            return if replacement.like_rule_id.is_none() {
+                ReplacementSource::ExplicitCoursesOnly
+            } else {
+                ReplacementSource::Unresolved
+            };
+        };
+        match self.rules_by_name.get(&title) {
+            Some(ids) if ids.len() == 1 => ids
+                .iter()
+                .next()
+                .and_then(|id| self.requirements.rule(id))
+                .map_or(ReplacementSource::Unresolved, |rule| {
+                    ReplacementSource::Rule(&rule.kind)
+                }),
+            // A legacy generic label can stand alone. A collision is never generic.
+            None if title == "general electives" => ReplacementSource::GeneralElectives,
+            _ => ReplacementSource::Unresolved,
+        }
+    }
+
+    fn replacement_kind(
+        replacement: &RequirementReplacement,
+        source: ReplacementSource<'_>,
+    ) -> Effective {
         let mut options: Vec<CourseOption> = replacement
             .courses
             .iter()
@@ -730,46 +776,24 @@ impl AuditEngine {
             .collect();
         let mut ranges = vec![];
         let mut any_course = false;
-        let like_title = replacement.like_rule_title.as_deref().map(rule_title_key);
-        let named = like_title
-            .as_ref()
-            .and_then(|t| self.rules_by_name.get(t))
-            .filter(|s| s.len() == 1)
-            .and_then(|s| s.iter().next().cloned());
-        let like_by_id = replacement
-            .like_rule_id
-            .as_ref()
-            .and_then(|id| self.requirements.rule(id).cloned());
-        if like_by_id.is_none()
-            && named.is_none()
-            && like_title
-                .as_ref()
-                .is_some_and(|t| t.starts_with("general electives"))
-        {
-            any_course = true;
-        }
-        if let Some(like) = like_by_id.or_else(|| {
-            named
-                .as_ref()
-                .and_then(|id| self.requirements.rule(id).cloned())
-        }) {
-            match like.kind {
-                RuleKind::Required(option) => options.insert(0, option),
-                RuleKind::Choose {
-                    options: like_options,
-                    ranges: like_ranges,
-                    ..
-                } => {
-                    let mut combined = like_options;
-                    combined.extend(options);
-                    options = combined;
-                    ranges = like_ranges
-                        .iter()
-                        .map(|r| apply_number_limit(r, replacement.course_numbers.as_ref()))
-                        .collect();
-                }
-                RuleKind::GeneralElectives { .. } => any_course = true,
+        match source {
+            ReplacementSource::Rule(RuleKind::Required(option)) => {
+                options.insert(0, option.clone())
             }
+            ReplacementSource::Rule(RuleKind::Choose {
+                options: like_options,
+                ranges: like_ranges,
+                ..
+            }) => {
+                options.splice(..0, like_options.iter().cloned());
+                ranges = like_ranges
+                    .iter()
+                    .map(|r| apply_number_limit(r, replacement.course_numbers.as_ref()))
+                    .collect();
+            }
+            ReplacementSource::Rule(RuleKind::GeneralElectives { .. })
+            | ReplacementSource::GeneralElectives => any_course = true,
+            ReplacementSource::ExplicitCoursesOnly | ReplacementSource::Unresolved => {}
         }
         let count = replacement.count.or(if replacement.hours.is_none() {
             Some(1)
@@ -1117,7 +1141,7 @@ impl AuditEngine {
                 }
             }
         }
-        if use_.credits <= 0.0 || (count.is_some() && use_.credits < 2.0) {
+        if count.is_some() && use_.credits < 2.0 {
             return None;
         }
         if *any_course {
