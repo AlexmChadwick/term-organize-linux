@@ -22,7 +22,7 @@ pub fn is_northeastern_address(address: &str) -> bool {
         return false;
     };
     !local.is_empty()
-        && local.bytes().all(is_local_byte)
+        && local.chars().all(is_local_char)
         && domain.is_ascii()
         && (domain.eq_ignore_ascii_case("northeastern.edu")
             || domain.eq_ignore_ascii_case("neu.edu"))
@@ -82,7 +82,7 @@ fn walk(value: &mut Value, scan: &mut AddressRedaction) {
                 walk(item, scan);
             }
         }
-        Value::String(text) => {
+        Value::String(text) if text.contains(AT_SIGNS) => {
             let next = redact_text(text, scan);
             if next != *text {
                 *text = next;
@@ -150,7 +150,7 @@ fn note(scan: &mut AddressRedaction, address: &str) {
 }
 
 fn domain_of(address: &str) -> Option<String> {
-    let (_, domain) = address.split_once('@')?;
+    let (_, domain) = address.split_once(AT_SIGNS)?;
     if domain.is_empty() {
         None
     } else {
@@ -178,80 +178,50 @@ fn tidy_gap(text: &str) -> String {
     out
 }
 
-/// Candidates are the full run of local bytes before an `@` and the full run of
-/// non-delimiter bytes after it. The domain is never trimmed, so validation
-/// sees exactly what follows the `@`. With `prose`, a single trailing period
-/// is dropped from the candidate first.
+// Recognize lookalike separators when finding text to remove. Only the
+// original ASCII @ and original ASCII domain can pass the allow check.
+const AT_SIGNS: [char; 3] = ['@', '＠', '﹫'];
+
 fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let fullwidth_comma = "，".as_bytes();
     let mut spans = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'@' {
-            let mut start = index;
-            while start > 0
-                && is_local_byte(bytes[start - 1])
-                && !bytes[..start].ends_with(fullwidth_comma)
-            {
-                start -= 1;
-            }
-            let mut end = index + 1;
-            while end < bytes.len()
-                && !is_domain_delimiter(bytes[end])
-                && !bytes[end..].starts_with(fullwidth_comma)
-            {
-                end += 1;
-            }
-            if prose && end > index + 1 && bytes[end - 1] == b'.' {
-                end -= 1;
-            }
-            if start < index && end > index + 1 && text[index + 1..end].contains('.') {
-                spans.push((start, end));
-                index = end;
-                continue;
-            }
+    let mut offset = 0;
+    for chunk in text.split_inclusive(is_domain_delimiter) {
+        let start = offset;
+        offset += chunk.len();
+        let token = chunk.trim_end_matches(is_domain_delimiter);
+        let token = if prose {
+            token.strip_suffix('.').unwrap_or(token)
+        } else {
+            token
+        };
+        let Some((before, domain)) = token.split_once(AT_SIGNS) else {
+            continue;
+        };
+        // Keep the whole domain, including any second @. Taking just the last
+        // address-shaped suffix could turn a malformed field into a valid one.
+        let local = before.rsplit(|ch| !is_local_char(ch)).next().unwrap_or("");
+        if (!local.is_empty() || domain.contains(AT_SIGNS))
+            && domain.contains(['.', '．', '。', '｡', '\u{2024}'])
+        {
+            spans.push((start + before.len() - local.len(), start + token.len()));
         }
-        index += 1;
     }
     spans
 }
 
-/// RFC 5322 atext plus dot, and any non-ASCII byte so a local part is never cut
-/// short at a UTF-8 sequence.
-fn is_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || byte >= 0x80
-        || matches!(
-            byte,
-            b'.' | b'!'
-                | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'/'
-                | b'='
-                | b'?'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-        )
+/// RFC 5322 atext plus dot and non-ASCII local parts.
+fn is_local_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || ".!#$%&'*+-/=?^_`{|}~".contains(ch)
+        || (!ch.is_ascii() && !is_domain_delimiter(ch) && !AT_SIGNS.contains(&ch))
 }
 
-fn is_domain_delimiter(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || byte.is_ascii_control()
+fn is_domain_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
         || matches!(
-            byte,
-            b',' | b';' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'"'
+            ch,
+            ',' | '，' | ';' | '；' | '<' | '>' | '(' | ')' | '[' | ']' | '"'
         )
 }
 
@@ -295,6 +265,29 @@ mod tests {
             retain_northeastern_addresses(field).as_deref(),
             Some("ada@neu.edu turing@northeastern.edu")
         );
+    }
+
+    #[test]
+    fn unicode_boundaries_preserve_separate_addresses_without_folding_domains() {
+        let field = "Faculty\u{a0}first@NEU.edu\u{2003}drop@elsewhere.test；last@northeastern.edu";
+        assert_eq!(
+            retain_northeastern_addresses(field).as_deref(),
+            Some("first@NEU.edu last@northeastern.edu")
+        );
+        for invalid in [
+            "Name\u{a0}part@neu.edu",
+            "a＠example.org@neu.edu",
+            "x﹫neu.edu",
+            "a@neu．edu",
+            "x@neu.edu\u{200b}",
+            "a@elsewhere.test@neu.edu",
+        ] {
+            assert!(!is_northeastern_address(invalid));
+        }
+        let mut prose =
+            serde_json::json!({"note": "a＠example.org first@neu.edu b@neu．edu @c@example.org"});
+        redact_json_emails(&mut prose);
+        assert_eq!(prose["note"].as_str().unwrap().trim(), "first@neu.edu");
     }
 
     #[test]
