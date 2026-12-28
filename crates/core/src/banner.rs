@@ -1608,7 +1608,11 @@ pub fn sections_with_live_seats(
         };
         let mut section = snapshot
             .iter()
-            .find(|section| &section.crn == crn)
+            .find(|section| {
+                &section.crn == crn
+                    && section.subject == key.subject
+                    && section.number == key.number
+            })
             .cloned()
             .unwrap_or_else(|| section_from_seat(crn, key, seat));
         section.seats_remaining = seat.seats_remaining;
@@ -1733,8 +1737,8 @@ mod tests {
         body: String,
     }
 
-    fn tcp_fixture(
-        responses: impl IntoIterator<Item = (&'static str, &'static str, &'static str)> + Send + 'static,
+    fn tcp_fixture<'a>(
+        responses: impl IntoIterator<Item = (&'static str, &'static str, &'a str)>,
     ) -> (BannerClient, std::thread::JoinHandle<Vec<FixtureRequest>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -1743,6 +1747,10 @@ mod tests {
         let client = BannerClient {
             base: format!("http://{}", listener.local_addr().unwrap()),
         };
+        let responses: Vec<_> = responses
+            .into_iter()
+            .map(|(status, headers, body)| (status, headers, body.to_owned()))
+            .collect();
         let server = std::thread::spawn(move || {
             let mut recorded = Vec::new();
             for (status, headers, body) in responses {
@@ -1933,6 +1941,51 @@ mod tests {
             assert!(pair[1].headers.contains("cookie: jsessionid=spring"));
             assert!(pair[1].line.contains("txt_term=202730&"));
         }
+    }
+
+    #[test]
+    fn live_seats_page_past_prefix_matches_and_keep_the_first_copy_of_each_crn() {
+        let mut rows = vec![
+            serde_json::json!({
+                "subject":"CS","courseNumber":"3000A","courseReferenceNumber":"99999"
+            });
+            499
+        ];
+        rows.push(serde_json::json!({
+            "subject":"CS","courseNumber":"3000","courseReferenceNumber":"10001","seatsAvailable":3
+        }));
+        let first = serde_json::json!({"totalCount":502, "data":rows}).to_string();
+        let last = r#"{"totalCount":502,"data":[
+            {"subject":"CS","courseNumber":"3000","courseReferenceNumber":"10001","seatsAvailable":5},
+            {"subject":"CS","courseNumber":"3000","courseReferenceNumber":"10002","seatsAvailable":1}
+        ]}"#;
+        let (client, server) = tcp_fixture([OPEN, ("200 OK", "", &first), ("200 OK", "", last)]);
+        let seats = client.live_seats("202710", "CS", "3000").unwrap();
+        assert_eq!(seats.len(), 2);
+        assert_eq!(
+            (seats[0].crn.as_str(), seats[0].seats_remaining),
+            ("10001", 3)
+        );
+        assert_eq!(
+            (seats[1].crn.as_str(), seats[1].seats_remaining),
+            ("10002", 1)
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[1].line.contains("pageOffset=0&"));
+        assert!(requests[2].line.contains("pageOffset=500&"));
+        assert!(requests[2].headers.contains("cookie: jsessionid=fixture"));
+
+        let (client, server) = tcp_fixture([
+            OPEN,
+            ("200 OK", "", &first),
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"totalCount":502,"data":null}"#,
+            ),
+        ]);
+        assert!(client.live_seats("202710", "CS", "3000").is_err());
+        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]
@@ -2529,6 +2582,16 @@ mod tests {
         assert_eq!(updated[0].waitlist_capacity, 10);
         assert!(!updated[0].is_open());
         assert_eq!(updated[0].subject, "CS");
+        assert_eq!(updated[0].section_number, "01");
+
+        let mut unrelated = snapshot;
+        unrelated[0].subject = "MATH".into();
+        for rows in [&unrelated[..], &[]] {
+            let updated = super::sections_with_live_seats(rows, &watched, &seats);
+            assert_eq!(updated[0].subject, "CS");
+            assert!(updated[0].section_number.is_empty());
+            assert_eq!(updated[0].seats_remaining, 4);
+        }
     }
 
     #[test]

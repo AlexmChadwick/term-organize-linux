@@ -958,37 +958,38 @@ pub fn set_chosen_credits(data: &mut UserData, edit: CreditEdit, credits: f64) {
     }
 }
 
-/// Fills a missing variable-credit choice with the default, and clamps a saved
-/// choice into a new range. A chosen value is not replaced with the default.
-/// Fixed-credit rows are left as they were saved.
-pub fn clamp_saved_credits(data: &mut UserData, courses: &[Course]) {
-    let find = |key: &CourseKey| courses.iter().find(|course| course.key() == *key);
+/// Reconcile saved variable-credit choices only for the loaded term. Completed
+/// courses have no term, and an unset schedule choice uses the default at read time.
+pub fn clamp_saved_credits(data: &mut UserData, index: &CatalogIndex) {
+    let code = &index.catalog.term.code;
+    let clamp = |key: &CourseKey, credits: &mut f64| {
+        if let Some(course) = index
+            .course(key)
+            .filter(|course| course.is_variable_credit())
+        {
+            *credits = course.clamp_credits(*credits);
+        }
+    };
     for plan in &mut data.degree_plans {
-        let rows = plan.completed.iter_mut().chain(
-            plan.terms
-                .iter_mut()
-                .flat_map(|term| term.courses.iter_mut()),
-        );
-        for row in rows {
-            let Some(key) = row.key.clone() else { continue };
-            let Some(listed) = find(&key) else { continue };
-            if listed.is_variable_credit() {
-                row.credits = listed.clamp_credits(row.credits);
+        for term in &mut plan.terms {
+            if banner_code(term) != *code {
+                continue;
+            }
+            for row in &mut term.courses {
+                if let Some(key) = &row.key {
+                    clamp(key, &mut row.credits);
+                }
             }
         }
     }
     for schedule in &mut data.plans {
+        if &schedule.term_code != code {
+            continue;
+        }
         for row in &mut schedule.courses {
-            let Some(listed) = find(&row.key) else {
-                continue;
-            };
-            if !listed.is_variable_credit() {
-                continue;
+            if let Some(credits) = &mut row.credits {
+                clamp(&row.key, credits);
             }
-            row.credits = Some(match row.credits {
-                Some(value) => listed.clamp_credits(value),
-                None => listed.default_credits(),
-            });
         }
     }
 }

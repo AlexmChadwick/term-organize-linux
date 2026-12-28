@@ -50,9 +50,9 @@ pub fn load_index() -> Option<CatalogIndex> {
             return Some(index);
         }
     }
-    let available = archive::bundled_term_codes();
-    let code = archive::launch_term_code(None, &available)?;
-    crate::ui::index_for_code(code)
+    archive::bundled_term_codes()
+        .iter()
+        .find_map(|code| crate::ui::index_for_code(code))
 }
 
 fn print_search(text: &str) {
@@ -117,9 +117,14 @@ fn seat_watch() -> i32 {
             .collect();
         match client.live_seats_for_keys(term_code, &keys) {
             Ok(seats) => {
+                let snapshot = if term_code == &index.catalog.term.code {
+                    index.catalog.sections.as_slice()
+                } else {
+                    &[]
+                };
                 live.insert(
                     term_code.clone(),
-                    banner::sections_with_live_seats(&index.catalog.sections, &pairs, &seats),
+                    banner::sections_with_live_seats(snapshot, &pairs, &seats),
                 );
             }
             Err(error) => {

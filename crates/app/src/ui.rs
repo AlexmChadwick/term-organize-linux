@@ -110,6 +110,8 @@ struct Shell {
     guard: Cell<bool>,
     windows: RefCell<Vec<adw::Window>>,
     term_menu: gtk::DropDown,
+    /// Poll only the download requested by the latest term selection.
+    term_download: Option<glib::SourceId>,
     keep_focus: Cell<Option<KeepFocus>>,
     /// Divider share captured before an external reload, consumed by the rebuilt page.
     reload_pane_share: Cell<Option<f64>>,
@@ -229,7 +231,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
     let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
+    planlogic::clamp_saved_credits(&mut data, &index);
     if data != loaded {
         if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
             data = saved;
@@ -238,7 +240,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     pull_folder(&mut data);
     let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
+    planlogic::clamp_saved_credits(&mut data, &index);
     if serde_json::to_string(&data).unwrap_or_default() != before {
         if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
             data = saved;
@@ -358,6 +360,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         guard: Cell::new(false),
         windows: RefCell::new(Vec::new()),
         term_menu: term.clone(),
+        term_download: None,
         keep_focus: Cell::new(None),
         reload_pane_share: Cell::new(None),
         user_monitor: None,
@@ -4715,7 +4718,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    let (watched, snapshot, terms) = {
+    let (watched, snapshot_term, snapshot, terms) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let watched = state.data.watchlist.clone();
@@ -4730,7 +4733,12 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
         let mut terms: Vec<String> = watched.iter().map(|item| item.term_code.clone()).collect();
         terms.sort();
         terms.dedup();
-        (watched, snapshot, terms)
+        (
+            watched,
+            state.index.catalog.term.code.clone(),
+            snapshot,
+            terms,
+        )
     };
     toast(shell, "Checking watched sections with Banner…");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -4761,9 +4769,14 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 .collect();
             match client.live_seats_for_keys(term, &keys) {
                 Ok(seats) => {
+                    let sections = if term == &snapshot_term {
+                        snapshot.as_slice()
+                    } else {
+                        &[]
+                    };
                     live.insert(
                         term.clone(),
-                        banner::sections_with_live_seats(&snapshot, &pairs, &seats),
+                        banner::sections_with_live_seats(sections, &pairs, &seats),
                     );
                 }
                 Err(message) => error = Some(message),
