@@ -16,6 +16,7 @@ icu_collator = "2"
 icu_locale_core = "2"
 icu_normalizer = "2"
 icu_properties = "2"
+unicode-segmentation = "1"
 flate2 = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
 sha2 = "0.10"

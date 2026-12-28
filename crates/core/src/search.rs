@@ -4,6 +4,7 @@
 use crate::index::{CatalogIndex, CourseStats, InstructorSummary};
 use crate::model::*;
 use std::collections::HashSet;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchSort {
@@ -273,8 +274,8 @@ impl SearchDocument {
     ) -> Self {
         Self {
             key: course.key(),
-            subject_lower: course.subject.to_ascii_lowercase(),
-            number_lower: course.number.to_ascii_lowercase(),
+            subject_lower: course.subject.to_lowercase(),
+            number_lower: course.number.to_lowercase(),
             title_normalized: normalize(&course.title),
             title_words: words(&course.title),
             subject_words: words(subject_name),
@@ -282,7 +283,7 @@ impl SearchDocument {
             instructor_words: instructor_names.iter().flat_map(|n| words(n)).collect(),
             description_words: words(&course.description)
                 .into_iter()
-                .filter(|w| w.chars().count() >= 3)
+                .filter(|w| grapheme_count(w) >= 3)
                 .collect(),
             topic_words: section_titles.iter().flat_map(|t| words(t)).collect(),
             nupath_shorts: course
@@ -310,11 +311,11 @@ pub fn normalize(s: &str) -> String {
     };
     let mut out = String::new();
     let mut last_space = true;
-    for ch in folded.chars() {
-        if ch.is_alphanumeric() {
-            out.push(ch);
+    for ch in folded.graphemes(true) {
+        if ch.starts_with(char::is_alphanumeric) {
+            out.push_str(ch);
             last_space = false;
-        } else if ch == '&' {
+        } else if ch == "&" {
             if !last_space {
                 out.push(' ');
             }
@@ -383,7 +384,7 @@ pub fn expand_aliases(normalized: &str, subjects: &HashSet<String>) -> String {
     normalized
         .split_whitespace()
         .map(|w| {
-            if subjects.contains(&w.to_ascii_uppercase()) {
+            if subjects.contains(&w.to_uppercase()) {
                 w.to_string()
             } else {
                 alias(w).unwrap_or(w).to_string()
@@ -393,11 +394,29 @@ pub fn expand_aliases(normalized: &str, subjects: &HashSet<String>) -> String {
         .join(" ")
 }
 
-fn char_prefix(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
+// Swift String counts extended grapheme clusters, including a letter's vowel signs.
+fn grapheme_count(text: &str) -> usize {
+    text.graphemes(true).count()
+}
+
+fn all_numbers(text: &str) -> bool {
+    text.graphemes(true)
+        .all(|ch| ch.starts_with(char::is_numeric))
+}
+
+fn is_boundary(text: &str, offset: usize) -> bool {
+    GraphemeCursor::new(offset, text.len(), true).is_boundary(text, 0) == Ok(true)
+}
+
+fn has_prefix(text: &str, prefix: &str) -> bool {
+    text.starts_with(prefix) && is_boundary(text, prefix.len())
+}
+
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(start, _)| {
+        let end = start + phrase.len();
+        is_boundary(text, start) && is_boundary(text, end)
+    })
 }
 
 pub fn words(s: &str) -> Vec<String> {
@@ -408,8 +427,12 @@ pub fn words(s: &str) -> Vec<String> {
 }
 
 pub fn edit_distance(a: &str, b: &str, limit: usize) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
+    let a: Vec<_> = a.graphemes(true).collect();
+    let b: Vec<_> = b.graphemes(true).collect();
+    grapheme_distance(&a, &b, limit)
+}
+
+fn grapheme_distance(a: &[&str], b: &[&str], limit: usize) -> usize {
     if a.is_empty() || b.is_empty() {
         return a.len().max(b.len());
     }
@@ -463,7 +486,7 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
                 .collect::<Vec<_>>(),
         )
     };
-    if text.chars().count() == 5 && text.chars().all(char::is_numeric) {
+    if grapheme_count(text) == 5 && all_numbers(text) {
         response.crn_match = index.section_crn(text).cloned();
     }
     if text.is_empty() {
@@ -496,21 +519,22 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
     if tokens.is_empty() {
         return response;
     }
+    let allow_subject_prefix = grapheme_count(&raw) >= 4;
     response.subjects = index
         .active_subjects
         .iter()
         .filter(|subject| {
             let name = normalize(&subject.name);
-            subject.code.to_ascii_lowercase() == raw
+            subject.code.to_lowercase() == raw
                 || name == raw
                 || name == normalized
-                || (raw.chars().count() >= 4 && name.starts_with(&raw))
+                || (allow_subject_prefix && has_prefix(&name, &raw))
         })
         .cloned()
         .collect();
     let raw_tokens: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
-    if raw_tokens.iter().all(|t| t.chars().count() >= 2)
-        && !raw_tokens.iter().all(|t| t.chars().all(char::is_numeric))
+    if raw_tokens.iter().all(|t| grapheme_count(t) >= 2)
+        && !raw_tokens.iter().all(|t| all_numbers(t))
     {
         response.instructors = index
             .instructors
@@ -519,7 +543,7 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
                 let words = words(&ins.display_name);
                 raw_tokens
                     .iter()
-                    .all(|t| words.iter().any(|w| w.starts_with(t)))
+                    .all(|t| words.iter().any(|w| has_prefix(w, t)))
             })
             .take(8)
             .cloned()
@@ -539,9 +563,9 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
                 (600.0 - doc.key.numeric_value() as f64 / 100.0, None)
             } else if &doc.number_lower == number {
                 (2000.0, None)
-            } else if doc.number_lower.starts_with(number) {
+            } else if has_prefix(&doc.number_lower, number) {
                 (
-                    1200.0 - (doc.number_lower.len() - number.len()) as f64,
+                    1200.0 - (grapheme_count(&doc.number_lower) - grapheme_count(number)) as f64,
                     None,
                 )
             } else {
@@ -570,16 +594,22 @@ fn parse_course_code(
     normalized: &str,
     subjects: &std::collections::BTreeMap<String, Subject>,
 ) -> Option<(String, String)> {
-    let compact: String = normalized.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = normalized.replace(' ', "");
     let letters: String = compact
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
+        .graphemes(true)
+        .take_while(|ch| ch.starts_with(char::is_alphabetic))
         .collect();
     let rest = &compact[letters.len()..];
-    if !(2..=5).contains(&letters.len()) || !subjects.contains_key(&letters.to_ascii_uppercase()) {
+    if !(2..=5).contains(&grapheme_count(&letters))
+        || !subjects.contains_key(&letters.to_uppercase())
+    {
         return None;
     }
-    if rest.chars().any(|c| !c.is_ascii_alphanumeric()) || rest.len() > 4 {
+    if grapheme_count(rest) > 4
+        || !rest
+            .graphemes(true)
+            .all(|ch| ch.starts_with(char::is_alphanumeric))
+    {
         return None;
     }
     if rest.is_empty() {
@@ -589,7 +619,7 @@ fn parse_course_code(
             None
         };
     }
-    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    if !rest.starts_with(char::is_numeric) {
         return None;
     }
     Some((letters, rest.to_string()))
@@ -616,7 +646,7 @@ fn score_tokens(
     let mut title_hits = 0;
     let mut note = None;
     for token in used.iter().copied() {
-        let token_len = token.chars().count();
+        let token_len = grapheme_count(token);
         let mut best = 0.0f64;
         let mut best_note = None;
         if token == &doc.subject_lower {
@@ -624,35 +654,35 @@ fn score_tokens(
         }
         if token == &doc.number_lower {
             best = best.max(60.0);
-        } else if token.chars().all(char::is_numeric) && doc.number_lower.starts_with(token) {
+        } else if all_numbers(token) && has_prefix(&doc.number_lower, token) {
             best = best.max(30.0);
         }
         if doc.title_words.iter().any(|w| w == token) {
             best = best.max(40.0);
             title_hits += 1;
-        } else if token_len >= 2 && doc.title_words.iter().any(|w| w.starts_with(token)) {
+        } else if token_len >= 2 && doc.title_words.iter().any(|w| has_prefix(w, token)) {
             best = best.max(28.0);
             title_hits += 1;
         }
-        if doc.subject_words.iter().any(|w| w.starts_with(token)) {
+        if doc.subject_words.iter().any(|w| has_prefix(w, token)) {
             best = best.max(if token_len >= 3 { 20.0 } else { 8.0 });
         }
         if doc.nupath_shorts.contains(token) {
             best = best.max(15.0);
         }
-        if best == 0.0 && token_len >= 2 && doc.topic_words.iter().any(|w| w.starts_with(token)) {
+        if best == 0.0 && token_len >= 2 && doc.topic_words.iter().any(|w| has_prefix(w, token)) {
             best = 24.0;
             best_note = Some("Topic match".to_string());
         }
         if best == 0.0
             && token_len >= 2
-            && doc.instructor_words.iter().any(|w| w.starts_with(token))
+            && doc.instructor_words.iter().any(|w| has_prefix(w, token))
         {
             best = 22.0;
             if let Some(name) = doc
                 .instructor_names
                 .iter()
-                .find(|n| words(n).iter().any(|w| w.starts_with(token)))
+                .find(|n| words(n).iter().any(|w| has_prefix(w, token)))
             {
                 best_note = Some(format!("Taught by {name}"));
             }
@@ -660,17 +690,19 @@ fn score_tokens(
         if best == 0.0
             && token_len >= 3
             && (doc.description_words.contains(token)
-                || (token_len >= 5 && doc.description_words.iter().any(|w| w.starts_with(token))))
+                || (token_len >= 5 && doc.description_words.iter().any(|w| has_prefix(w, token))))
         {
             best = 6.0;
             best_note = Some(format!("Description mentions “{token}”"));
         }
         if best == 0.0 && token_len >= 4 {
             let limit = if token_len >= 7 { 2 } else { 1 };
+            let query: Vec<_> = token.graphemes(true).collect();
             if doc.title_words.iter().any(|w| {
-                edit_distance(w, token, limit) <= limit
-                    || (w.chars().count() > token_len
-                        && edit_distance(char_prefix(w, token_len), token, 1) <= 1)
+                let word: Vec<_> = w.graphemes(true).collect();
+                grapheme_distance(&word, &query, limit) <= limit
+                    || (word.len() > token_len
+                        && grapheme_distance(&word[..token_len], &query, 1) <= 1)
             }) {
                 best = 12.0;
                 title_hits += 1;
@@ -686,9 +718,9 @@ fn score_tokens(
     }
     if doc.title_normalized == phrase {
         total += 150.0;
-    } else if doc.title_normalized.starts_with(phrase) {
+    } else if has_prefix(&doc.title_normalized, phrase) {
         total += 80.0;
-    } else if phrase.chars().count() >= 4 && doc.title_normalized.contains(phrase) {
+    } else if grapheme_count(phrase) >= 4 && contains_phrase(&doc.title_normalized, phrase) {
         total += 50.0;
     }
     let meaningful_count = tokens

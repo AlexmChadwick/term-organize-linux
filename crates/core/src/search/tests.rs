@@ -70,6 +70,66 @@ fn folding_and_fuzzy_limits_count_characters() {
 }
 
 #[test]
+fn search_counts_whole_graphemes_for_prefixes_and_fuzzy_matches() {
+    let index = catalog(
+        json!([
+            {"subject":"CS", "number":"1000", "title":"हिंदी"},
+            {"subject":"CS", "number":"2000", "title":"हिंदीभाषा"},
+            {"subject":"CS", "number":"3000", "title":"हिंदीभाषाविज्ञान"}
+        ]),
+        json!([]),
+    );
+    for text in ["हिंदा", "हिंदी"] {
+        assert_eq!(normalize(text), text);
+        assert_eq!(grapheme_count(text), 2);
+    }
+    // Too short for fuzzy matching, or a prefix that ends inside दी.
+    for text in ["हिंदा", "हिंद", "हिं"] {
+        assert!(find(&index, text).results.is_empty(), "{text}");
+    }
+    assert_eq!(find(&index, "हिंदी").results.len(), 3);
+
+    // Replacing the whole last grapheme costs one edit, even in a longer word's prefix.
+    let query = "हिंदीभाषी";
+    assert_eq!(grapheme_count(query), 4);
+    assert_eq!(edit_distance("हिंदी", "हिंका", 1), 1);
+    assert_eq!(edit_distance("हिंदीभाषा", "हिंदीभूति", 2), 2);
+    let hits = find(&index, query).results;
+    let numbers: Vec<_> = hits.iter().map(|hit| hit.course.number.as_str()).collect();
+    assert_eq!(numbers, ["2000", "3000"]);
+    assert!(find(&index, "हिंदीभूति").results.is_empty());
+}
+
+#[test]
+fn subject_instructor_and_description_limits_use_graphemes() {
+    let index = catalog(
+        json!([
+            {"subject":"CS", "number":"1000", "title":"Seminar"},
+            {"subject":"CS", "number":"2000", "title":"Reading", "description":"हिंदी"}
+        ]),
+        json!([
+            {"subject":"CS", "number":"1000", "crn":"12345", "instructors":[{"name":"Sample, हिंदी"}]}
+        ]),
+    );
+    assert!(find(&index, "हिं").instructors.is_empty());
+    assert!(find(&index, "हिंद").instructors.is_empty());
+    let hits = find(&index, "हिंदी");
+    assert_eq!(hits.instructors.len(), 1);
+    assert_eq!(hits.results.len(), 1);
+    assert_eq!(hits.results[0].course.number, "1000");
+    assert_eq!(
+        hits.results[0].match_note.as_deref(),
+        Some("Taught by हिंदी Sample")
+    );
+
+    let mut term = index.catalog;
+    term.subjects[0].name = "हिंदीभाषाविज्ञान".into();
+    let index = CatalogIndex::build(term);
+    assert!(find(&index, "हिंदी").subjects.is_empty());
+    assert_eq!(find(&index, "हिंदीभाषा").subjects[0].code, "CS");
+}
+
+#[test]
 fn exact_crn_and_raw_professor_hits_are_independent_of_course_filters() {
     let index = catalog(
         json!([
