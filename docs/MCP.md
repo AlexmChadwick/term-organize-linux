@@ -117,6 +117,8 @@ No parameters.
 
 Newest term first.
 
+Use a season with a four-digit year or a six-digit Banner code. A different college's code cannot select a bundled catalog that happens to share its season and year.
+
 ### search_courses
 
 `term` (name or Banner code), optional `query`, `subject`, `number`, `attribute`, `limit` (default 25, at most 100), `no_prerequisites`, `no_corequisites`, and `level`.
@@ -168,6 +170,8 @@ Each course includes `cps_only`: `true` when every section has loaded restrictio
 ### check_schedule
 
 `term`, `crns` (array of CRN strings).
+
+Whitespace around CRNs is ignored. The server checks each distinct CRN once and lists unknown CRNs in first-seen order. Repeated rows on a saved plan can still trigger a duplicate warning.
 
 ```json
 {

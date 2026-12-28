@@ -414,3 +414,108 @@ fn eof_does_not_dispatch_an_unterminated_write() {
     assert!(!client.dir.join("user.json").exists());
     client.finish();
 }
+
+#[test]
+fn invalid_terms_and_times_do_not_alias_real_offerings_or_modify_a_plan() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    for (term, code) in [
+        ("Fall 2147483647", "invalid_argument"),
+        ("Spring -2147483648", "invalid_argument"),
+        ("Fall +2026", "invalid_argument"),
+        ("202714", "not_found"),
+        ("202732", "not_found"),
+    ] {
+        for (name, args) in [
+            (
+                "create_plan",
+                json!({"name":"Invalid", "terms":["Fall 2026",term]}),
+            ),
+            ("reorganize_plan", json!({"plan":{"terms":[{"term":term}]}})),
+            ("search_courses", json!({"term":term})),
+        ] {
+            let response = client.call(2, name, args);
+            assert_eq!(response["error"]["code"], code, "{name} {term}");
+        }
+    }
+    for time in [
+        "1.2pm", "1.7:00", "0008am", "8:00", "24:00", "00am", "12:60pm",
+    ] {
+        let response = client.call(
+            3,
+            "suggest_schedule",
+            json!({
+                "term":"202710", "courses":[{"subject":"CS","number":"2100"}],
+                "constraints":{"no_classes_before":time}
+            }),
+        );
+        assert_eq!(response["error"]["code"], "invalid_argument", "{time}");
+    }
+    assert!(!client.dir.join("user.json").exists());
+    let plan = client.call(
+        4,
+        "create_plan",
+        json!({"name":"Valid","terms":["Fall 2028","202730"]}),
+    );
+    assert_eq!(plan["terms"][0]["term"], "202730");
+    assert_eq!(plan["terms"][1]["term"], "Fall 2028");
+    client.finish();
+}
+
+#[test]
+fn duplicate_crns_report_each_real_overlap_once() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let index = catalogs()
+        .iter()
+        .find(|index| index.catalog.term.code == "202710")
+        .unwrap();
+    let first = index
+        .catalog
+        .sections
+        .iter()
+        .find(|section| {
+            section.subject == "CS" && section.number == "2100" && section.conflicts_with(section)
+        })
+        .unwrap();
+    let second = index
+        .catalog
+        .sections
+        .iter()
+        .find(|section| section.crn != first.crn && section.conflicts_with(first))
+        .unwrap();
+    let checked = client.call(
+        2,
+        "check_schedule",
+        json!({
+            "term":"202710",
+            "crns":[first.crn, format!(" {} ",first.crn), "00000", second.crn, second.crn, "00000"]
+        }),
+    );
+    assert_eq!(checked["unknown_crns"], json!(["00000"]));
+    assert_eq!(checked["clashes"].as_array().unwrap().len(), 1);
+    assert_eq!(checked["clashes"][0]["first"], first.crn);
+    assert_eq!(checked["clashes"][0]["second"], second.crn);
+
+    let mut plan = client.call(
+        3,
+        "create_plan",
+        json!({"name":"Repeat", "terms":["202710"]}),
+    );
+    for id in [4, 5] {
+        plan = client.call(
+            id,
+            "add_course",
+            json!({
+                "plan_id":plan["id"], "expected_revision":plan["revision"], "term":"202710",
+                "subject":first.subject, "number":first.number, "crn":first.crn
+            }),
+        );
+    }
+    assert_eq!(
+        plan["validation"]["duplicates"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(plan["validation"]["clashes"], json!([]));
+    client.finish();
+}

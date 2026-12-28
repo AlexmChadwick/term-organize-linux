@@ -6,6 +6,7 @@ use crate::present::{course_json, section_json};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::model::{
@@ -369,10 +370,14 @@ pub fn check_schedule(args: CheckArgs) -> Result<Value, ToolError> {
     let (index, parsed) = index_for(&args.term)?;
     let mut unknown = Vec::new();
     let mut sections = Vec::new();
-    for crn in &args.crns {
-        match index.section_crn(crn.trim()) {
+    let mut seen = HashSet::new();
+    for crn in args.crns.iter().map(|crn| crn.trim()) {
+        if !seen.insert(crn) {
+            continue;
+        }
+        match index.section_crn(crn) {
             Some(section) => sections.push(section),
-            None => unknown.push(crn.trim().to_string()),
+            None => unknown.push(crn.to_string()),
         }
     }
     let mut clashes = Vec::new();
@@ -446,7 +451,7 @@ pub fn suggest_schedule(args: SuggestArgs) -> Result<Value, ToolError> {
         }
         chosen.push((found.key(), crn));
     }
-    let claimed: std::collections::HashSet<&str> = chosen
+    let claimed: HashSet<&str> = chosen
         .iter()
         .filter_map(|(_, crn)| crn.as_deref())
         .collect();
@@ -521,6 +526,9 @@ pub fn reorganize_plan(dir: &Path, args: ReorganizeArgs) -> Result<Value, ToolEr
     } else {
         return Err(ToolError::invalid("reorganize_plan needs plan_id or plan."));
     };
+    for slot in &slots {
+        parse_label(&slot.term)?;
+    }
     outcome_json(&reorganize::reorganize(&slots, catalogs()))
 }
 
@@ -1052,6 +1060,7 @@ fn validation(plan: &DegreePlan) -> Value {
             continue;
         };
         let mut chosen: Vec<&termorganize_core::model::CourseSection> = Vec::new();
+        let mut seen = HashSet::new();
         for course in &term.courses {
             let Some(key) = &course.key else {
                 continue;
@@ -1072,6 +1081,10 @@ fn validation(plan: &DegreePlan) -> Value {
             else {
                 continue;
             };
+            // A repeated row is reported by duplicates, not a second meeting.
+            if !seen.insert(crn) {
+                continue;
+            }
             for other in &chosen {
                 if section.conflicts_with(other) {
                     clashes.push(json!({
@@ -1111,8 +1124,31 @@ fn index_for(term: &str) -> Result<(&'static CatalogIndex, reorganize::ParsedTer
 }
 
 fn parse_label(term: &str) -> Result<reorganize::ParsedTerm, ToolError> {
-    reorganize::parse_term_label(term)
-        .ok_or_else(|| ToolError::invalid(format!("Unrecognized term \"{}\".", term.trim())))
+    // The plan and reorganization sort keys multiply the year by 12 or 48.
+    let parsed = reorganize::parse_term_label(term)
+        .filter(|parsed| (1000..=9999).contains(&parsed.year))
+        .filter(|parsed| {
+            parsed.code.is_some()
+                || term
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|year| year.len() == 4)
+        })
+        .ok_or_else(|| {
+            ToolError::invalid("Use a term name with a four-digit year or a Banner code.")
+        })?;
+    // A plan stores only season and year. Do not silently substitute a
+    // different college's catalog when given an explicit Banner code.
+    if let Some(code) = &parsed.code {
+        if reorganize::catalog_for_term(catalogs(), parsed.season, parsed.year)
+            .is_some_and(|index| index.catalog.term.code != *code)
+        {
+            return Err(ToolError::not_found(format!(
+                "No bundled catalog for {code}."
+            )));
+        }
+    }
+    Ok(parsed)
 }
 
 fn parse_id(raw: &str) -> Result<Uuid, ToolError> {
@@ -1235,25 +1271,21 @@ fn constraints(
 /// `HH:MM` on a 24-hour clock, or an explicit 12-hour time with `am` or `pm`.
 /// `8am` and `8:00 AM` are 08:00. A bare `8`, or any other shape, is rejected.
 fn parse_clock(raw: &str) -> Result<i32, ToolError> {
-    let invalid = || ToolError::invalid(format!("Unrecognized time \"{raw}\"."));
-    let text = raw.trim().to_ascii_lowercase().replace('.', "");
-    if text.is_empty() {
-        return Err(invalid());
-    }
-    let (clock, afternoon) = if let Some(rest) = text.strip_suffix("am") {
+    let invalid = || ToolError::invalid("Use a time such as 08:00, 8am or 8:00 PM.");
+    let text = raw.trim().to_ascii_lowercase();
+    let (clock, afternoon) = if let Some(rest) = text
+        .strip_suffix("am")
+        .or_else(|| text.strip_suffix("a.m."))
+    {
         (rest.trim(), Some(false))
-    } else if let Some(rest) = text.strip_suffix("pm") {
+    } else if let Some(rest) = text
+        .strip_suffix("pm")
+        .or_else(|| text.strip_suffix("p.m."))
+    {
         (rest.trim(), Some(true))
     } else {
         (text.as_str(), None)
     };
-    if clock.is_empty()
-        || clock
-            .chars()
-            .any(|character| !character.is_ascii_digit() && character != ':')
-    {
-        return Err(invalid());
-    }
     let mut parts = clock.split(':');
     let hour_text = parts.next().unwrap_or("");
     let minute_text = match (parts.next(), afternoon) {
@@ -1263,6 +1295,8 @@ fn parse_clock(raw: &str) -> Result<i32, ToolError> {
     };
     if parts.next().is_some()
         || hour_text.is_empty()
+        || hour_text.len() > 2
+        || (afternoon.is_none() && hour_text.len() != 2)
         || minute_text.len() != 2
         || !minute_text
             .chars()
@@ -1320,6 +1354,9 @@ mod clock_tests {
         assert_eq!(parse_clock("08:00").unwrap(), 8 * 60);
         assert_eq!(parse_clock("17:00").unwrap(), 17 * 60);
         assert_eq!(parse_clock("9:00 PM").unwrap(), 21 * 60);
+        assert_eq!(parse_clock("12 a.m.").unwrap(), 0);
+        assert_eq!(parse_clock("12:30 p.m.").unwrap(), 12 * 60 + 30);
+        assert_eq!(parse_clock("23:59").unwrap(), 23 * 60 + 59);
         for raw in ["8", "eight", "8:00:00", "25:00", ""] {
             let error = parse_clock(raw).unwrap_err();
             assert_eq!(error.error, "invalid_argument");
