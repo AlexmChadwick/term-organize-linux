@@ -263,15 +263,14 @@ pub fn save(data: &UserData) -> Result<(), String> {
 /// whose contents changed since the file on disk.
 pub fn save_user(dir: &Path, data: &UserData) -> Result<(), String> {
     let _lock = UserLock::acquire(dir)?;
-    save_user_locked(dir, data)
+    save_user_locked(dir, &mut data.clone())?.confirm()
 }
 
-pub(crate) fn save_user_locked(dir: &Path, data: &UserData) -> Result<(), String> {
+pub(crate) fn save_user_locked(dir: &Path, data: &mut UserData) -> Result<Published, String> {
     let previous = load_user_checked(dir)?;
-    let mut data = data.clone();
-    keep_one_primary(&mut data);
-    bump_plan_revisions(&mut data, &previous);
-    commit_user(dir, &data)?.1.confirm()
+    keep_one_primary(data);
+    bump_plan_revisions(data, &previous);
+    Ok(commit_user(dir, data)?.1)
 }
 
 /// Save `local` into `dir`. When the file changed since `stamp`, plans edited on
@@ -396,8 +395,8 @@ thread_local! {
 }
 
 #[derive(Debug)]
-struct Published {
-    warning: Option<&'static str>,
+pub(crate) struct Published {
+    pub(crate) warning: Option<&'static str>,
 }
 
 impl Published {
@@ -1976,6 +1975,40 @@ mod tests {
             }
         });
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plan_tools_keep_published_changes_when_directory_sync_fails() {
+        use crate::planfile::{create_plan, delete_plan, update_plan};
+
+        let dir = temp_dir("plan-durability");
+        save_user(&dir, &UserData::default()).unwrap();
+        let initial = fs::read(dir.join("user.json")).unwrap();
+
+        FAIL_PRIMARY_SYNC.set(true);
+        let created = create_plan(&dir, "Only once", vec![]).unwrap();
+        assert!(created.durability_warning.is_some());
+        assert_eq!(created.revision, 1);
+        assert_eq!(names(&load_user_checked(&dir).unwrap()), ["Only once"]);
+        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), initial);
+
+        let id = created.plan.id;
+        FAIL_PRIMARY_SYNC.set(true);
+        let updated = update_plan(&dir, id, 1, |plan| {
+            plan.name = "Updated".into();
+            Ok(())
+        })
+        .unwrap();
+        assert!(updated.durability_warning.is_some());
+        assert_eq!(updated.revision, 2);
+        assert_eq!(names(&load_user_checked(&dir).unwrap()), ["Updated"]);
+        let before_delete = fs::read(dir.join("user.json")).unwrap();
+
+        FAIL_PRIMARY_SYNC.set(true);
+        assert!(delete_plan(&dir, id, 2).unwrap().is_some());
+        assert!(load_user_checked(&dir).unwrap().degree_plans.is_empty());
+        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), before_delete);
         fs::remove_dir_all(dir).unwrap();
     }
 

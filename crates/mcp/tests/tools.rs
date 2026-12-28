@@ -1320,6 +1320,7 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
         updated_at: 0.0,
     });
     store::save_user(&dir, &data).unwrap();
+    let before = fs::read(dir.join("user.json")).unwrap();
 
     let updated = tools::set_credits(
         &dir,
@@ -1339,6 +1340,7 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
     assert_eq!(rows[0]["crn"].as_str().unwrap(), crns[0]);
     assert_eq!(rows[1]["credits"].as_f64().unwrap(), 2.0);
     let linked = store::load_user(&dir);
+    assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), before);
     assert_eq!(linked.plans[0].courses[0].credits, Some(6.0));
     assert!((linked.degree_plans[0].terms[0].courses[0].credits - 6.0).abs() < 1e-9);
     assert!((linked.degree_plans[0].terms[0].courses[1].credits - 2.0).abs() < 1e-9);

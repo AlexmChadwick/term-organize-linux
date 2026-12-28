@@ -3,7 +3,7 @@
 //!
 //! Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.
 
-use crate::model::{DegreePlan, DegreePlanTerm, PlanSeason, UserData};
+use crate::model::{DegreePlan, DegreePlanTerm, PlanSeason, SchedulePlan, UserData};
 use crate::store::{load_user_checked, plan_revision, save_user_locked, UserLock};
 use crate::sync;
 use std::path::Path;
@@ -18,11 +18,34 @@ pub enum PlanFileError {
     Io(String),
 }
 
+#[derive(Debug)]
+pub struct PlanWrite {
+    pub plan: DegreePlan,
+    pub revision: u64,
+    pub durability_warning: Option<&'static str>,
+}
+
+// Build the response from the committed data under the same lock. A second
+// read can fail after publication or report a different writer's revision.
+fn save_plan(dir: &Path, mut data: UserData, id: Uuid) -> Result<PlanWrite, PlanFileError> {
+    let index = data
+        .degree_plans
+        .iter()
+        .position(|plan| plan.id == id)
+        .ok_or(PlanFileError::NotFound)?;
+    let published = save_user_locked(dir, &mut data).map_err(PlanFileError::Io)?;
+    Ok(PlanWrite {
+        revision: plan_revision(&data, id),
+        plan: data.degree_plans.swap_remove(index),
+        durability_warning: published.warning,
+    })
+}
+
 pub fn create_plan(
     dir: &Path,
     name: &str,
     terms: Vec<DegreePlanTerm>,
-) -> Result<(DegreePlan, u64), PlanFileError> {
+) -> Result<PlanWrite, PlanFileError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(PlanFileError::Rejected("A plan needs a name.".into()));
@@ -40,15 +63,7 @@ pub fn create_plan(
     };
     plan.sort_terms();
     let id = data.add_degree_plan(plan);
-    save_user_locked(dir, &data).map_err(PlanFileError::Io)?;
-    let stored = read_user(dir)?;
-    let saved = stored
-        .degree_plans
-        .iter()
-        .find(|plan| plan.id == id)
-        .cloned()
-        .ok_or_else(|| PlanFileError::Io("the new plan was not stored".into()))?;
-    Ok((saved, plan_revision(&stored, id)))
+    save_plan(dir, data, id)
 }
 
 pub fn update_plan(
@@ -56,7 +71,17 @@ pub fn update_plan(
     id: Uuid,
     expected_revision: u64,
     mutate: impl FnOnce(&mut DegreePlan) -> Result<(), String>,
-) -> Result<(DegreePlan, u64), PlanFileError> {
+) -> Result<PlanWrite, PlanFileError> {
+    update_linked_plan(dir, id, expected_revision, |plan, _| mutate(plan))
+}
+
+/// Update any linked schedule rows in the same transaction as the plan.
+pub fn update_linked_plan(
+    dir: &Path,
+    id: Uuid,
+    expected_revision: u64,
+    mutate: impl FnOnce(&mut DegreePlan, &mut [SchedulePlan]) -> Result<(), String>,
+) -> Result<PlanWrite, PlanFileError> {
     let _lock = UserLock::acquire(dir).map_err(PlanFileError::Io)?;
     let mut data = read_user(dir)?;
     if !data.degree_plans.iter().any(|plan| plan.id == id) {
@@ -71,21 +96,17 @@ pub fn update_plan(
         .iter_mut()
         .find(|plan| plan.id == id)
         .ok_or(PlanFileError::NotFound)?;
-    mutate(plan).map_err(PlanFileError::Rejected)?;
+    mutate(plan, &mut data.plans).map_err(PlanFileError::Rejected)?;
     plan.updated_at = Some(now_iso());
     plan.sort_terms();
-    save_user_locked(dir, &data).map_err(PlanFileError::Io)?;
-    let stored = read_user(dir)?;
-    let saved = stored
-        .degree_plans
-        .iter()
-        .find(|plan| plan.id == id)
-        .cloned()
-        .ok_or(PlanFileError::NotFound)?;
-    Ok((saved, plan_revision(&stored, id)))
+    save_plan(dir, data, id)
 }
 
-pub fn delete_plan(dir: &Path, id: Uuid, expected_revision: u64) -> Result<(), PlanFileError> {
+pub fn delete_plan(
+    dir: &Path,
+    id: Uuid,
+    expected_revision: u64,
+) -> Result<Option<&'static str>, PlanFileError> {
     let _lock = UserLock::acquire(dir).map_err(PlanFileError::Io)?;
     let mut data = read_user(dir)?;
     if !data.degree_plans.iter().any(|plan| plan.id == id) {
@@ -96,8 +117,8 @@ pub fn delete_plan(dir: &Path, id: Uuid, expected_revision: u64) -> Result<(), P
         return Err(PlanFileError::RevisionConflict { actual });
     }
     data.delete_degree_plan(id);
-    save_user_locked(dir, &data).map_err(PlanFileError::Io)?;
-    Ok(())
+    let published = save_user_locked(dir, &mut data).map_err(PlanFileError::Io)?;
+    Ok(published.warning)
 }
 
 pub fn read_user(dir: &Path) -> Result<UserData, PlanFileError> {
@@ -145,8 +166,10 @@ mod tests {
     #[test]
     fn create_update_conflict_and_app_loader_round_trip() {
         let dir = temp_dir("round");
-        let (plan, revision) = create_plan(&dir, "Fall load", vec![]).unwrap();
-        assert_eq!(revision, 1);
+        let created = create_plan(&dir, "Fall load", vec![]).unwrap();
+        assert_eq!(created.revision, 1);
+        assert!(created.durability_warning.is_none());
+        let plan = created.plan;
         let loaded = store::load_user(&dir);
         assert_eq!(loaded.degree_plans[0].name, "Fall load");
         assert_eq!(store::plan_revision(&loaded, plan.id), 1);
@@ -154,13 +177,13 @@ mod tests {
         let from_app = UserData::from_json_lossy(&text);
         assert_eq!(from_app.degree_plans[0].id, plan.id);
 
-        let (renamed, next) = update_plan(&dir, plan.id, 1, |plan| {
+        let renamed = update_plan(&dir, plan.id, 1, |plan| {
             plan.name = "Renamed".into();
             Ok(())
         })
         .unwrap();
-        assert_eq!(next, 2);
-        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(renamed.revision, 2);
+        assert_eq!(renamed.plan.name, "Renamed");
         assert!(dir.join("user.json.bak").is_file());
 
         let conflict = update_plan(&dir, plan.id, 1, |plan| {
