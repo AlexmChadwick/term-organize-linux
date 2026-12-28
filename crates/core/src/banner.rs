@@ -674,34 +674,83 @@ fn sections_of(value: &serde_json::Value) -> Result<Vec<crate::catalog::BannerSe
     Ok(sections)
 }
 
+/// Banner's total includes nearby course numbers. Validate the complete search
+/// before filtering it to the exact course that was requested.
+#[derive(Default)]
+struct CoursePages {
+    total: Option<usize>,
+    crns: HashSet<String>,
+}
+
+impl CoursePages {
+    fn read(
+        &mut self,
+        page: &serde_json::Value,
+        term: Option<&str>,
+        key: &CourseKey,
+        page_size: usize,
+    ) -> Result<Vec<BannerSection>, String> {
+        let success = page.get("success");
+        if success.is_some_and(|flag| flag.as_bool() != Some(true)) {
+            return Err("Banner did not return a successful section search".into());
+        }
+        if let Some(value) = page.get("totalCount") {
+            let total = value
+                .as_u64()
+                .filter(|&n| n <= i32::MAX as u64)
+                .ok_or("Banner returned an invalid section total")?
+                as usize;
+            if self.total.is_some_and(|expected| expected != total) {
+                return Err("Banner changed the section total during a search".into());
+            }
+            self.total = Some(total);
+        }
+        let rows = match page.get("data") {
+            Some(serde_json::Value::Array(rows)) => rows.as_slice(),
+            Some(serde_json::Value::Null) if success.is_some() => &[],
+            _ => return Err("Banner did not return a section list".into()),
+        };
+        let complete = match self.total {
+            Some(total) => total
+                .checked_sub(self.crns.len())
+                .is_some_and(|remaining| rows.len() == remaining.min(page_size)),
+            None => rows.len() < page_size,
+        };
+        if !complete {
+            return Err("Banner returned an inconsistent section list".into());
+        }
+        if let Some(term) = term {
+            if rows.iter().any(|row| {
+                row.get("term")
+                    .is_some_and(|value| value.as_str() != Some(term))
+            }) {
+                return Err("Banner returned sections for a different term".into());
+            }
+        }
+        let mut sections = Vec::new();
+        for row in sections_of(page)? {
+            if row.subject.trim().is_empty()
+                || row.course_number.trim().is_empty()
+                || row.course_reference_number.trim().is_empty()
+            {
+                return Err("Banner returned a section without a course or CRN".into());
+            }
+            if !self.crns.insert(row.course_reference_number.clone()) {
+                return Err("Banner repeated a CRN in its section list".into());
+            }
+            if row.subject == key.subject && row.course_number == key.number {
+                sections.push(row);
+            }
+        }
+        Ok(sections)
+    }
+}
+
 fn course_sections(
     page: &serde_json::Value,
     key: &CourseKey,
 ) -> Result<Vec<BannerSection>, String> {
-    if page.get("success").and_then(|value| value.as_bool()) == Some(false) {
-        return Err("Banner did not return a successful section search".into());
-    }
-    match page.get("data") {
-        Some(serde_json::Value::Array(_)) => {}
-        Some(serde_json::Value::Null)
-            if page.get("success").and_then(|value| value.as_bool()) == Some(true) =>
-        {
-            return Ok(Vec::new());
-        }
-        _ => return Err("Banner did not return a section list".into()),
-    }
-    let rows = sections_of(page)?;
-    if rows.iter().any(|row| {
-        row.subject.is_empty()
-            || row.course_number.is_empty()
-            || row.course_reference_number.is_empty()
-    }) {
-        return Err("Banner returned a section without a course or CRN".into());
-    }
-    Ok(rows
-        .into_iter()
-        .filter(|section| section.subject == key.subject && section.course_number == key.number)
-        .collect())
+    CoursePages::default().read(page, None, key, usize::MAX)
 }
 
 fn faculty_instructors(body: &str) -> Result<Vec<Instructor>, String> {
@@ -955,9 +1004,10 @@ impl BannerClient {
         let mut seen = HashSet::new();
         for (subject, number) in keys {
             for seat in self.live_seats(term, subject, number)? {
-                if seen.insert(seat.crn.clone()) {
-                    all.push(seat);
+                if !seen.insert(seat.crn.clone()) {
+                    return Err("Banner returned the same CRN for multiple courses".into());
                 }
+                all.push(seat);
             }
         }
         Ok(all)
@@ -1130,43 +1180,29 @@ impl BannerClient {
         term: &str,
         key: &CourseKey,
     ) -> Result<Vec<crate::catalog::BannerSection>, String> {
-        const PAGE_SIZE: i32 = 500;
+        self.fetch_course_pages(term, key, 500)
+    }
+
+    fn fetch_course_pages(
+        &self,
+        term: &str,
+        key: &CourseKey,
+        page_size: i32,
+    ) -> Result<Vec<BannerSection>, String> {
         let cookie = self.open_session(term)?;
-        let mut offset = 0;
+        let mut pages = CoursePages::default();
         let mut sections = Vec::new();
-        let mut seen = HashSet::new();
         loop {
             let page = self.search_page(
                 &cookie,
                 term,
                 Some(&key.subject),
                 Some(&key.number),
-                offset,
-                PAGE_SIZE,
+                pages.crns.len() as i32,
+                page_size,
             )?;
-            let total = page
-                .get("totalCount")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0);
-            let rows = page.get("data").and_then(|value| value.as_array());
-            let expected = (total - i64::from(offset)).clamp(0, i64::from(PAGE_SIZE));
-            if rows.map_or(0, Vec::len) < expected as usize {
-                return Err("Banner returned an incomplete section list".into());
-            }
-            if rows.into_iter().flatten().any(|row| {
-                row.get("term")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|row_term| !row_term.is_empty() && row_term != term)
-            }) {
-                return Err("Banner returned sections for a different term".into());
-            }
-            sections.extend(
-                course_sections(&page, key)?
-                    .into_iter()
-                    .filter(|section| seen.insert(section.course_reference_number.clone())),
-            );
-            offset += PAGE_SIZE;
-            if total <= i64::from(offset) {
+            sections.extend(pages.read(&page, Some(term), key, page_size as usize)?);
+            if pages.total.is_none_or(|total| pages.crns.len() == total) {
                 return Ok(sections);
             }
         }
@@ -1579,15 +1615,7 @@ pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<L
         subject: subject.into(),
         number: number.into(),
     };
-    let rows = course_sections(&value, &key)?;
-    let returned = value["data"].as_array().map_or(0, Vec::len);
-    if value["totalCount"]
-        .as_u64()
-        .is_some_and(|total| total > returned as u64)
-    {
-        return Err("Banner returned an incomplete section list".into());
-    }
-    live_counts(rows)
+    live_counts(course_sections(&value, &key)?)
 }
 
 fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
@@ -1754,7 +1782,7 @@ mod tests {
         course_sections, faculty_instructors, faculty_url, parse_live_seats, search_url,
         section_form_body, session_form_body, term_list_url, BannerClient, LiveSeat,
     };
-    use crate::{catalog, model::*};
+    use crate::{catalog, model::*, watchlist};
     use std::collections::HashMap;
 
     struct FixtureRequest {
@@ -2045,17 +2073,120 @@ mod tests {
         assert!(faculty_instructors(r#"{"fmt":[]}"#).unwrap().is_empty());
     }
 
+    fn present_watch() -> WatchItem {
+        WatchItem {
+            term_code: "202710".into(),
+            last_checked_at: Some(1.),
+            last_notified_at: Some(0.5),
+            ..WatchItem::seed(&section_shell("1", 0, 40))
+        }
+    }
+
+    fn check_response(
+        watch: &WatchItem,
+        response: Result<Vec<LiveSeat>, String>,
+    ) -> watchlist::Outcome {
+        let items = std::slice::from_ref(watch);
+        let result = watchlist::fetch(items, "", &[], |_, _| response.clone());
+        watchlist::compare(items, &result.live, 2.)
+    }
+
+    fn assert_check_failed(response: Result<Vec<LiveSeat>, String>) {
+        let watch = present_watch();
+        let report = check_response(&watch, response);
+        assert!(report.checked_term_codes.is_empty());
+        assert!(report.missing_ids.is_empty());
+        assert!(report.alerts.is_empty());
+        assert_eq!(report.items, [watch]);
+    }
+
     #[test]
     fn failed_or_incomplete_search_is_not_a_missing_watch() {
         for body in [
             r#"{"success":false,"data":[]}"#,
+            r#"{"success":"true","data":[]}"#,
+            r#"{"success":null,"data":[]}"#,
+            r#"{"success":1,"data":[]}"#,
             r#"{"success":true,"data":{}}"#,
             r#"{"success":true,"totalCount":1,"data":null}"#,
+            r#"{"success":true,"totalCount":"1","data":null}"#,
+            r#"{"success":true,"totalCount":null,"data":[]}"#,
+            r#"{"success":true,"totalCount":-1,"data":[]}"#,
+            r#"{"success":true,"totalCount":0.5,"data":[]}"#,
+            r#"{"success":true,"totalCount":0,"data":[
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":2}]}"#,
+            r#"{"success":true,"totalCount":2,"data":[
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":2},
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":2}]}"#,
             r#"{"success":true,"data":[{}]}"#,
             r#"{"data":[{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000"}]}"#,
         ] {
-            assert!(parse_live_seats(body, "CS", "3000").is_err(), "{body}");
+            assert_check_failed(parse_live_seats(body, "CS", "3000"));
         }
+        let watch = present_watch();
+        for data in ["null", "[]"] {
+            let body = format!(r#"{{"success":true,"totalCount":0,"data":{data}}}"#);
+            let report = check_response(&watch, parse_live_seats(&body, "CS", "3000"));
+            assert_eq!(report.missing_ids, [watch.id()]);
+            assert_eq!(report.items[0].last_checked_at, Some(2.));
+            assert_eq!(report.items[0].last_notified_at, watch.last_notified_at);
+        }
+    }
+
+    #[test]
+    fn live_search_requires_distinct_pages_and_keeps_the_initial_total() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let first = (
+            "200 OK",
+            "",
+            r#"{"totalCount":3,"data":[
+            {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":0}]}"#,
+        );
+        let middle = (
+            "200 OK",
+            "",
+            r#"{"data":[
+            {"courseReferenceNumber":"3","subject":"CS","courseNumber":"3000","seatsAvailable":0}]}"#,
+        );
+        let last = (
+            "200 OK",
+            "",
+            r#"{"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2}]}"#,
+        );
+        for second in [
+            first,
+            (
+                "200 OK",
+                "",
+                r#"{"totalCount":2,"data":[
+                {"courseReferenceNumber":"3","subject":"CS","courseNumber":"3000","seatsAvailable":0}]}"#,
+            ),
+            ("200 OK", "", r#"{"success":true,"data":null}"#),
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"totalCount":"1","data":null}"#,
+            ),
+        ] {
+            let (client, server) = tcp_fixture([session, first, second]);
+            assert_check_failed(
+                client
+                    .fetch_course_pages("202710", &key, 1)
+                    .and_then(super::live_counts),
+            );
+            server.join().unwrap();
+        }
+        let (client, server) = tcp_fixture([session, first, middle, last]);
+        let response = client
+            .fetch_course_pages("202710", &key, 1)
+            .and_then(super::live_counts);
+        let report = check_response(&present_watch(), response);
+        assert_eq!(report.alerts.len(), 1);
+        assert_eq!(report.alerts[0].crn, "1");
+        let requests = server.join().unwrap();
+        assert!(requests[3].line.contains("pageOffset=2&"));
     }
 
     #[test]
