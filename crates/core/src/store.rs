@@ -215,8 +215,20 @@ pub fn save_merging(
     local: &UserData,
     stamp: &FileStamp,
 ) -> Result<(UserData, FileStamp), String> {
+    let (saved, ()) = update_merging(dir, local, stamp, |_| ())?;
+    Ok((saved.baseline.clone(), saved))
+}
+
+/// Apply a change to the latest merged data under the user lock. The closure
+/// may run again on a write retry. Only the successful attempt's result escapes.
+pub(crate) fn update_merging<T>(
+    dir: &Path,
+    local: &UserData,
+    stamp: &FileStamp,
+    update: impl Fn(&mut UserData) -> T,
+) -> Result<(FileStamp, T), String> {
     let _lock = UserLock::acquire(dir)?;
-    save_merging_locked(dir, local, stamp)
+    save_merging_locked(dir, local, stamp, update)
 }
 
 /// Reload an outside write, or merge it when the open window also has edits.
@@ -254,14 +266,16 @@ pub fn fold_external(
             },
         )));
     }
-    save_merging_locked(dir, memory, stamp).map(Some)
+    let (saved, ()) = save_merging_locked(dir, memory, stamp, |_| ())?;
+    Ok(Some((saved.baseline.clone(), saved)))
 }
 
-fn save_merging_locked(
+fn save_merging_locked<T>(
     dir: &Path,
     local: &UserData,
     stamp: &FileStamp,
-) -> Result<(UserData, FileStamp), String> {
+    update: impl Fn(&mut UserData) -> T,
+) -> Result<(FileStamp, T), String> {
     let mut last_error = String::from("could not read user.json");
     for _ in 0..3 {
         let disk = match inspect(dir) {
@@ -280,14 +294,14 @@ fn save_merging_locked(
             None => !stamp.hash.is_empty(),
             Some(data) => file_changed(stamp, &disk.hash, disk.mtime, &data.plan_revisions),
         };
-        let mut data = local.clone();
-        if changed {
-            if let Some(disk_data) = &disk.data {
-                data = merge::merge(&stamp.baseline, local, disk_data);
-            }
-        }
+        let previous = disk.data.unwrap_or_default();
+        let mut data = if changed {
+            merge::merge(&stamp.baseline, local, &previous)
+        } else {
+            local.clone()
+        };
+        let result = update(&mut data);
         keep_one_primary(&mut data);
-        let previous = disk.data.clone().unwrap_or_default();
         bump_plan_revisions(&mut data, &previous);
         let bytes = match commit_user(dir, &data) {
             Ok(bytes) => bytes,
@@ -297,12 +311,12 @@ fn save_merging_locked(
             }
         };
         return Ok((
-            data.clone(),
             FileStamp {
                 baseline: data,
                 hash: sha256_hex(&bytes),
                 mtime: file_mtime(&dir.join("user.json")),
             },
+            result,
         ));
     }
     Err(last_error)
@@ -463,8 +477,10 @@ impl UserLock {
                         .ok()
                         .and_then(|modified| SystemTime::now().duration_since(modified).ok())
                         .is_some_and(|age| age > STALE_LOCK);
-                    if stale || started.elapsed() > LOCK_WAIT {
+                    if stale {
                         let _ = std::fs::remove_file(&path);
+                    } else if started.elapsed() > LOCK_WAIT {
+                        return Err("Timed out waiting for user.json.lock".into());
                     } else {
                         std::thread::sleep(Duration::from_millis(20));
                     }

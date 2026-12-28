@@ -281,6 +281,14 @@ impl WatchItem {
         format!("{}|{}", self.term_code, self.crn)
     }
 
+    /// Removing and adding the same section starts a new watch.
+    pub(crate) fn same_watch(&self, other: &Self) -> bool {
+        self.term_code == other.term_code
+            && self.crn == other.crn
+            && self.course_key == other.course_key
+            && self.added_at == other.added_at
+    }
+
     /// A new watch for `section`, seeded from its open seats so a section held
     /// by a queue starts as not open. The caller sets term, title and time.
     pub fn seed(section: &CourseSection) -> Self {

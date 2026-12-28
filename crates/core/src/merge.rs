@@ -6,7 +6,7 @@
 //! Plans the two sides did not both edit are kept as edited. A plan both sides edited keeps
 //! the copy on disk, and the in-memory plan is saved beside it as "<name> (edited in app)".
 
-use crate::model::{DegreePlan, SchedulePlan, UserData};
+use crate::model::{DegreePlan, SchedulePlan, UserData, WatchItem};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -21,12 +21,7 @@ pub fn merge(baseline: &UserData, local: &UserData, disk: &UserData) -> UserData
         saved: merge_rows(&baseline.saved, &local.saved, &disk.saved, saved_id),
         recents: merge_rows(&baseline.recents, &local.recents, &disk.recents, recent_id),
         plans: merge_plans(&baseline.plans, &local.plans, &disk.plans, schedule_ops()),
-        watchlist: merge_rows(
-            &baseline.watchlist,
-            &local.watchlist,
-            &disk.watchlist,
-            |item| item.id(),
-        ),
+        watchlist: merge_watches(&baseline.watchlist, &local.watchlist, &disk.watchlist),
         search_history: merge_history(
             &baseline.search_history,
             &local.search_history,
@@ -70,6 +65,48 @@ fn pick<T: Clone + PartialEq>(baseline: &T, local: &T, disk: &T) -> T {
     } else {
         disk.clone()
     }
+}
+
+/// A background check can finish just before a desktop edit gets the lock.
+/// Keep removals and preference edits independent of the latest seat counts.
+fn merge_watches(
+    baseline: &[WatchItem],
+    local: &[WatchItem],
+    disk: &[WatchItem],
+) -> Vec<WatchItem> {
+    let base = index_by(baseline, WatchItem::id);
+    let edits = index_by(local, WatchItem::id);
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for current in disk {
+        let id = current.id();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(&original) = base.get(&id).filter(|w| w.same_watch(current)) else {
+            result.push(current.clone());
+            continue;
+        };
+        let Some(&edit) = edits.get(&id) else {
+            continue;
+        };
+        if !edit.same_watch(original) || current == original {
+            result.push(edit.clone());
+        } else {
+            let mut kept = current.clone();
+            if edit.notify_on_waitlist != original.notify_on_waitlist {
+                kept.notify_on_waitlist = edit.notify_on_waitlist;
+            }
+            result.push(kept);
+        }
+    }
+    for edit in local {
+        let id = edit.id();
+        if !base.get(&id).is_some_and(|w| w.same_watch(edit)) && seen.insert(id) {
+            result.push(edit.clone());
+        }
+    }
+    result
 }
 
 fn merge_rows<T, K, F>(baseline: &[T], local: &[T], disk: &[T], id: F) -> Vec<T>

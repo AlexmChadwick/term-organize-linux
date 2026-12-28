@@ -4,7 +4,9 @@
 use crate::banner::{sections_with_live_seats, LiveSeat};
 use crate::links::section_url;
 use crate::model::*;
+use crate::store::{self, FileStamp};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AlertKind {
@@ -187,6 +189,43 @@ pub struct Refresh {
     pub errors: Vec<String>,
 }
 
+impl Refresh {
+    /// Fetch first, then decide transitions under the same lock as the write.
+    /// The desktop's missing flags and both readers' baselines advance together.
+    pub fn commit(
+        &self,
+        dir: &Path,
+        requested: &[WatchItem],
+        checked_at: f64,
+        data: &mut UserData,
+        stamp: &mut FileStamp,
+        missing: &mut HashSet<String>,
+    ) -> Result<Vec<WatchlistAlert>, String> {
+        let (saved, (alerts, flags)) = store::update_merging(dir, data, stamp, |current| {
+            let mut flags = missing.clone();
+            flags.retain(|id| {
+                current
+                    .watchlist
+                    .iter()
+                    .any(|item| item.id() == *id && matches_request(item, &data.watchlist))
+            });
+            let outcome = apply(
+                &current.watchlist,
+                requested,
+                &self.live,
+                checked_at,
+                &mut flags,
+            );
+            current.watchlist = outcome.items;
+            (outcome.alerts, flags)
+        })?;
+        *data = saved.baseline.clone();
+        *stamp = saved;
+        *missing = flags;
+        Ok(alerts)
+    }
+}
+
 /// Fetch each term independently. A CRN only identifies a section within its term.
 pub fn fetch(
     items: &[WatchItem],
@@ -233,6 +272,12 @@ pub fn compare(
     apply(items, items, live, checked_at, &mut HashSet::new())
 }
 
+fn matches_request(item: &WatchItem, requested: &[WatchItem]) -> bool {
+    requested
+        .iter()
+        .any(|w| w.same_watch(item) && w.last_checked_at == item.last_checked_at)
+}
+
 /// Apply a background check to watches still present and unchanged since dispatch.
 /// Keep current notification preferences and missing flags for unchecked watches.
 pub fn apply(
@@ -252,13 +297,7 @@ pub fn apply(
             next.push(item.clone());
             continue;
         };
-        if !requested.iter().any(|w| {
-            w.term_code == item.term_code
-                && w.crn == item.crn
-                && w.course_key == item.course_key
-                && w.added_at == item.added_at
-                && w.last_checked_at == item.last_checked_at
-        }) {
+        if !matches_request(item, requested) {
             next.push(item.clone());
             continue;
         }
@@ -369,6 +408,135 @@ mod tests {
             waitlist_capacity: 10,
             waitlist_remaining: 10 - queued,
         }
+    }
+
+    #[test]
+    fn a_pending_check_respects_another_readers_removal_replacement_and_opt_out() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut original = UserData::default();
+        for crn in ["1", "2", "3"] {
+            original.watchlist.push(WatchItem {
+                crn: crn.into(),
+                notify_on_waitlist: true,
+                ..item(0, 42, Some(1.))
+            });
+        }
+        store::save_user(&dir, &original).unwrap();
+        let (mut timer, mut timer_stamp) = store::load_stamped(&dir);
+        let requested = timer.watchlist.clone();
+        let result = fetch(&requested, "", &[], |_, _| {
+            Ok(requested
+                .iter()
+                .map(|w| LiveSeat {
+                    crn: w.crn.clone(),
+                    ..live_seat(3)
+                })
+                .collect())
+        });
+        let (mut desktop, desktop_stamp) = store::load_stamped(&dir);
+        desktop.remove_watch("202710|1");
+        desktop.watchlist[0].added_at = 2.;
+        desktop.set_watch_waitlist("202710|3", false);
+        desktop.create_plan("New plan", "202710");
+        store::save_merging(&dir, &desktop, &desktop_stamp).unwrap();
+
+        let mut flags = requested.iter().map(WatchItem::id).collect();
+        let alerts = result
+            .commit(
+                &dir,
+                &requested,
+                3.,
+                &mut timer,
+                &mut timer_stamp,
+                &mut flags,
+            )
+            .unwrap();
+        assert!(alerts.is_empty());
+        assert!(flags.is_empty());
+        assert_eq!(timer.watchlist.len(), 2);
+        assert_eq!(timer.watchlist[0], desktop.watchlist[0]);
+        let continued = &timer.watchlist[1];
+        assert_eq!(continued.crn, "3");
+        assert!(!continued.notify_on_waitlist);
+        assert_eq!(continued.last_waitlist_remaining, 7);
+        assert_eq!(continued.last_checked_at, Some(3.));
+        assert_eq!(continued.last_notified_at, None);
+        assert_eq!(timer.plans, desktop.plans);
+        assert_eq!(timer, store::load_user_checked(&dir).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_edits_survive_a_check_that_won_the_lock_first() {
+        let original = UserData {
+            watchlist: vec![WatchItem {
+                notify_on_waitlist: true,
+                ..item(0, 42, Some(1.))
+            }],
+            ..UserData::default()
+        };
+        let mut checked = original.clone();
+        checked.watchlist[0].last_checked_at = Some(2.);
+        checked.watchlist[0].last_seats_remaining = 2;
+        let mut desktop = original.clone();
+        desktop.watchlist[0].notify_on_waitlist = false;
+        let saved = crate::merge::merge(&original, &desktop, &checked);
+        assert!(!saved.watchlist[0].notify_on_waitlist);
+        assert_eq!(saved.watchlist[0].last_seats_remaining, 2);
+        desktop.watchlist.clear();
+        assert!(crate::merge::merge(&original, &desktop, &checked)
+            .watchlist
+            .is_empty());
+        assert!(crate::merge::merge(&original, &checked, &desktop)
+            .watchlist
+            .is_empty());
+        checked.watchlist[0].added_at = 3.;
+        assert_eq!(
+            crate::merge::merge(&original, &desktop, &checked).watchlist,
+            checked.watchlist
+        );
+    }
+
+    #[test]
+    fn simultaneous_readers_commit_one_opening() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let original = UserData {
+            watchlist: vec![item(0, 42, Some(1.))],
+            ..UserData::default()
+        };
+        store::save_user(&dir, &original).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let reader = |time| {
+            let (mut data, mut stamp) = store::load_stamped(&dir);
+            let requested = data.watchlist.clone();
+            let result = fetch(&requested, "", &[], |_, _| Ok(vec![live_seat(0)]));
+            barrier.wait();
+            let alerts = result
+                .commit(
+                    &dir,
+                    &requested,
+                    time,
+                    &mut data,
+                    &mut stamp,
+                    &mut HashSet::new(),
+                )
+                .unwrap();
+            (data, alerts)
+        };
+        let ((first, mut alerts), (second, other)) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| reader(2.));
+            let b = scope.spawn(|| reader(3.));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        alerts.extend(other);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, AlertKind::Seats);
+        assert_eq!(first, second);
+        assert_eq!(first, store::load_user_checked(&dir).unwrap());
+        let saved = &first.watchlist[0];
+        assert_eq!(saved.last_seats_remaining, 2);
+        assert_eq!(saved.last_notified_at, saved.last_checked_at);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
