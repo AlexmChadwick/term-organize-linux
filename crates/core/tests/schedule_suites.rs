@@ -3789,6 +3789,34 @@ fn optionalCoursesFillInWhenTheyFit() {
 }
 
 #[test]
+fn skipped_optional_courses_and_top_results_span_multiple_mask_words() {
+    let sections = (0..65)
+        .map(|i| {
+            let day = if i == 64 { 2 } else { 1 };
+            sec(&format!("B{i}"), "CS", "3000", &[day], 9.0, 10.0)
+        })
+        .collect();
+    // A is visited first. Skipping it is maximal only when B conflicts with it.
+    let courses = [
+        opt("CS", "3000", sections),
+        opt("DS", "3000", vec![sec("A", "DS", "3000", &[1], 9.0, 10.0)]),
+    ];
+    let result = generate_with(
+        &courses,
+        &Default::default(),
+        &Default::default(),
+        ScheduleSort::MostSeats,
+        &Limits {
+            max_results: 3,
+            ..Default::default()
+        },
+    );
+    assert!(result.is_exhaustive);
+    assert_eq!(result.total_found, 65);
+    expect_order(&result, &[&["B64", "A"], &["B0"], &["B1"]]);
+}
+
+#[test]
 fn optional_courses_are_maximal_for_each_required_section() {
     let courses = [
         req(

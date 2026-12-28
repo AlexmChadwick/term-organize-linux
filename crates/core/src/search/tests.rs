@@ -267,6 +267,82 @@ fn professor_limit_uses_display_order_and_topic_hits_require_special_topics() {
 }
 
 #[test]
+fn instructor_order_and_topic_words_survive_section_filtering() {
+    let index = catalog(
+        json!([
+            {"subject":"CS", "number":"3000", "title":"Topics", "specialTopics":true},
+            {"subject":"CS", "number":"1000", "title":"Lecture"}
+        ]),
+        json!([
+            {"subject":"CS", "number":"3000", "crn":"10001", "title":"Art & Science",
+             "seatsRemaining":3, "instructors":[{"name":"Sample, C"},
+                {"name":"Sample, B", "primary":true}, {"name":"Sample, A", "primary":true}]},
+            {"subject":"CS", "number":"1000", "crn":"10002", "instructors":[{"name":"Sample, B"}]},
+            {"subject":"CS", "number":"3000", "crn":"10003", "title":"Closed Seminar",
+             "instructors":[{"name":"Sample, D"}]},
+            {"subject":"CS", "number":"3000", "crn":"10004", "title":"Art",
+             "seatsRemaining":2, "instructors":[{"name":"Sample, B"}, {"name":"Sample, E"}]}
+        ]),
+    );
+    let instructor = index
+        .instructors
+        .iter()
+        .find(|i| i.display_name == "B Sample")
+        .unwrap();
+    assert_eq!(instructor.crns, ["10001", "10002", "10004"]);
+    assert_eq!(
+        instructor.course_keys,
+        [index.courses[1].key(), index.courses[0].key()]
+    );
+    let doc = &index.documents[0];
+    assert_eq!(
+        doc.topic_words,
+        ["art", "and", "science", "closed", "seminar", "art"]
+    );
+    assert_eq!(
+        doc.instructor_names,
+        ["B Sample", "A Sample", "C Sample", "D Sample", "E Sample"]
+    );
+    // The document includes closed sections, but the stats only describe open ones.
+    let hits = search(
+        &SearchQuery {
+            text: "seminar".into(),
+            filters: HomeQuickSearch::OpenSeats.filters(),
+            ..Default::default()
+        },
+        &index,
+    );
+    assert_eq!(hits.results.len(), 1);
+    let hit = &hits.results[0];
+    assert_eq!(hit.match_note.as_deref(), Some("Topic match"));
+    assert_eq!(
+        hit.stats.instructor_names,
+        ["B Sample", "A Sample", "C Sample", "E Sample"]
+    );
+    assert_eq!(hit.stats.seats_remaining, 5);
+}
+
+#[test]
+fn number_order_uses_the_digit_prefix_then_the_original_number() {
+    let numbers = ["10", "2B", "A", "2A", "002", "99999999999", "2"];
+    let index = catalog(
+        json!(numbers.map(|number| json!({
+            "subject":"CS", "number":number, "title":"The"
+        }))),
+        json!([]),
+    );
+    for text in ["", "the"] {
+        let hits = find(&index, text);
+        let ordered: Vec<_> = hits
+            .results
+            .iter()
+            .map(|hit| hit.course.number.as_str())
+            .collect();
+        assert_eq!(ordered, ["99999999999", "A", "002", "2", "2A", "2B", "10"]);
+    }
+}
+
+#[test]
 fn combined_filters_require_one_qualifying_section_and_sort_by_its_seats() {
     let course = |number: &str| {
         json!({
