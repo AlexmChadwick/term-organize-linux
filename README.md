@@ -53,7 +53,9 @@ Shortcuts:
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
 | Ctrl+, | Settings |
-| Ctrl+C | Copy |
+| Ctrl+C | Copy selected text |
+| Ctrl+Shift+C | Copy CRNs from the generated schedule |
+| Shift+F10 or Menu | Open the focused row’s context menu |
 | Ctrl+Q | Quit |
 | F9 or Ctrl+Alt+0 | Show or hide the sidebar |
 

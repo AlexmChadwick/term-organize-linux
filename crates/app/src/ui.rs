@@ -31,6 +31,7 @@ use uuid::Uuid;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+mod focus;
 mod gap;
 pub(crate) use gap::index_for_code;
 
@@ -77,28 +78,6 @@ struct State {
     stamp: store::FileStamp,
 }
 
-/// Which text field should keep the caret after a rebuild.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeepFocus {
-    Search,
-    Subject,
-    Professors,
-    RoomBuilding,
-    RoomDate,
-}
-
-impl KeepFocus {
-    fn widget_name(self) -> &'static str {
-        match self {
-            Self::Search => "to-focus-search",
-            Self::Subject => "to-focus-subject",
-            Self::Professors => "to-focus-professors",
-            Self::RoomBuilding => "to-focus-rooms",
-            Self::RoomDate => "to-focus-room-date",
-        }
-    }
-}
-
 struct Shell {
     state: Rc<RefCell<State>>,
     content: gtk::Box,
@@ -108,9 +87,9 @@ struct Shell {
     title: adw::WindowTitle,
     sidebar: gtk::ListBox,
     guard: Cell<bool>,
+    rendered_area: Cell<i32>,
     windows: RefCell<Vec<adw::Window>>,
     term_menu: gtk::DropDown,
-    keep_focus: Cell<Option<KeepFocus>>,
     /// Divider share captured before an external reload, consumed by the rebuilt page.
     reload_pane_share: Cell<Option<f64>>,
     /// Owns the `user.json` monitor. Dropping it would stop reload events.
@@ -147,29 +126,30 @@ pub fn run(open: Option<String>, smoke: bool) {
     app.run_with_args(&["termorganize"]);
 }
 
+const SHORTCUTS: &[(&str, &[&str])] = &[
+    ("new-schedule", &["<primary>n"]),
+    ("new-degree", &["<primary><shift>n"]),
+    ("import-degree", &["<primary>o"]),
+    ("export", &["<primary>e"]),
+    ("reload", &["<primary>r"]),
+    ("focus-search", &["<primary>f"]),
+    ("settings", &["<primary>comma"]),
+    ("toggle-sidebar", &["<primary><alt>0", "F9"]),
+    ("area0", &["<primary>1"]),
+    ("area1", &["<primary>2"]),
+    ("area2", &["<primary>3"]),
+    ("area3", &["<primary>4"]),
+    ("area4", &["<primary>5"]),
+    ("area5", &["<primary>6"]),
+    ("area6", &["<primary>7"]),
+    ("area7", &["<primary>8"]),
+    ("copy", &["<primary><shift>c"]),
+    ("print", &["<primary>p"]),
+    ("quit", &["<primary>q"]),
+];
+
 fn install_actions(app: &adw::Application) {
-    let shortcuts = [
-        ("new-schedule", &["<primary>n"][..]),
-        ("new-degree", &["<primary><shift>n"]),
-        ("import-degree", &["<primary>o"]),
-        ("export", &["<primary>e"]),
-        ("reload", &["<primary>r"]),
-        ("focus-search", &["<primary>f"]),
-        ("settings", &["<primary>comma"]),
-        ("toggle-sidebar", &["<primary><alt>0", "F9"]),
-        ("area0", &["<primary>1"]),
-        ("area1", &["<primary>2"]),
-        ("area2", &["<primary>3"]),
-        ("area3", &["<primary>4"]),
-        ("area4", &["<primary>5"]),
-        ("area5", &["<primary>6"]),
-        ("area6", &["<primary>7"]),
-        ("area7", &["<primary>8"]),
-        ("copy", &["<primary>c"]),
-        ("print", &["<primary>p"]),
-        ("quit", &["<primary>q"]),
-    ];
-    for (name, accels) in shortcuts {
+    for (name, accels) in SHORTCUTS {
         app.set_accels_for_action(&format!("win.{name}"), accels);
     }
     let menu = gio::Menu::new();
@@ -186,6 +166,7 @@ fn install_actions(app: &adw::Application) {
     for (i, (_, name)) in AREAS.iter().enumerate() {
         view.append(Some(name), Some(&format!("win.area{i}")));
     }
+    view.append(Some("Focus Search"), Some("win.focus-search"));
     view.append(Some("Show or Hide Sidebar"), Some("win.toggle-sidebar"));
     menu.append_submenu(Some("_View"), &view);
     let schedule = gio::Menu::new();
@@ -356,9 +337,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         title,
         sidebar: sidebar.clone(),
         guard: Cell::new(false),
+        rendered_area: Cell::new(-1),
         windows: RefCell::new(Vec::new()),
         term_menu: term.clone(),
-        keep_focus: Cell::new(None),
         reload_pane_share: Cell::new(None),
         user_monitor: None,
         course_loading: RefCell::new(HashSet::new()),
@@ -389,6 +370,11 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
             refresh(&shell);
         }
+    });
+
+    sidebar.connect_row_activated({
+        let shell = shell.clone();
+        move |_, _| focus::enter(&shell.borrow())
     });
 
     let split_for_size = split.clone();
@@ -526,14 +512,27 @@ fn wire_actions(shell: &Rc<RefCell<Shell>>) {
     add("export", shell, export_user);
     add("reload", shell, refresh);
     add("focus-search", shell, |s| {
-        select_area(s, 0);
+        navigate(s, 0);
     });
     add("settings", shell, open_settings);
     add("about", shell, open_about);
     add("toggle-sidebar", shell, |s| {
         let split = s.borrow().split.clone();
-        split.set_show_content(!split.shows_content());
-        split.set_collapsed(!split.is_collapsed());
+        if !split.is_collapsed() {
+            split.set_collapsed(true);
+            focus::enter(&s.borrow());
+        } else if split.shows_content() {
+            if split.width() > 860 {
+                split.set_collapsed(false);
+            } else {
+                split.set_show_content(false);
+            }
+            if let Some(row) = s.borrow().sidebar.selected_row() {
+                row.grab_focus();
+            }
+        } else {
+            focus::enter(&s.borrow());
+        }
     });
     add("generate", shell, generate);
     add("copy", shell, copy_crns);
@@ -544,12 +543,20 @@ fn wire_actions(shell: &Rc<RefCell<Shell>>) {
     add("add-semester", shell, add_semester);
     add("autofill", shell, autofill_degree);
     add("quit", shell, |s| s.borrow().window.close());
-    for i in 0..8 {
+    for i in 0..AREAS.len() {
         let action = gio::SimpleAction::new(&format!("area{i}"), None);
         let shell = shell.clone();
-        action.connect_activate(move |_, _| select_area(&shell, i));
+        action.connect_activate(move |_, _| navigate(&shell, i as i32));
         window.add_action(&action);
     }
+}
+
+fn navigate(shell: &Rc<RefCell<Shell>>, index: i32) {
+    // Do not discard a pending search edit on a repeated Ctrl+F.
+    if shell.borrow().state.borrow().area != index {
+        select_area(shell, index);
+    }
+    focus::enter(&shell.borrow());
 }
 
 fn select_area(shell: &Rc<RefCell<Shell>>, index: i32) {
@@ -566,8 +573,12 @@ fn select_area(shell: &Rc<RefCell<Shell>>, index: i32) {
 }
 
 fn refresh(shell: &Rc<RefCell<Shell>>) {
+    let area = shell.borrow().state.borrow().area;
+    let same_page = shell.borrow().rendered_area.replace(area) == area;
+    let focus = same_page
+        .then(|| focus::Focus::capture(&shell.borrow()))
+        .flatten();
     let saved_scroll = scroll_values(shell.borrow().content.upcast_ref());
-    let area_before = shell.borrow().state.borrow().area;
     let (collapsed, shows_content) = {
         let shell_ref = shell.borrow();
         sidebar_after_reload(
@@ -608,6 +619,9 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
         (name.into(), sub)
     };
     shell_ref.title.set_title(&heading);
+    if let Some(content) = shell_ref.split.content() {
+        content.set_title(&heading);
+    }
     shell_ref.title.set_subtitle(&sub);
     // Rebuilding the page must not open the navigation sidebar. `default_width`
     // stays at the initial 1180 even after the window is narrowed or the user
@@ -615,10 +629,13 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
     shell_ref.split.set_collapsed(collapsed);
     shell_ref.split.set_show_content(shows_content);
     shell_ref.reload_pane_share.take();
-    if let Some(which) = shell_ref.keep_focus.take() {
-        restore_focus(&page, which);
+    drop(state);
+    if !collapsed || shows_content {
+        if let Some(focus) = focus {
+            focus.restore(&page, area);
+        }
     }
-    if area_before == shell_ref.state.borrow().area
+    if same_page
         && scroll_values(&page).len() == saved_scroll.len()
         && saved_scroll.iter().any(|value| *value > 1.0)
     {
@@ -699,23 +716,6 @@ fn apply_scroll(root: &gtk::Widget, values: &[f64]) {
     walk(root, values, &mut index);
 }
 
-fn restore_focus(root: &gtk::Widget, which: KeepFocus) {
-    let Some(widget) = find_named(root, which.widget_name()) else {
-        return;
-    };
-    glib::idle_add_local_once(move || {
-        if widget.parent().is_none() {
-            return;
-        }
-        if !widget.grab_focus() {
-            return;
-        }
-        if let Some(editable) = widget.dynamic_cast_ref::<gtk::Editable>() {
-            editable.set_position(-1);
-        }
-    });
-}
-
 fn find_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     if widget.widget_name().as_str() == name {
         return Some(widget.clone());
@@ -728,10 +728,6 @@ fn find_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
         child = current.next_sibling();
     }
     None
-}
-
-fn hold_focus(shell: &Rc<RefCell<Shell>>, which: KeepFocus) {
-    shell.borrow().keep_focus.set(Some(which));
 }
 
 /// Sidebar flags to put back after a reload. The window's default width is not
@@ -831,16 +827,18 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Course, professor, CRN, or shorthand like orgo")
         .text(&query)
         .build();
-    entry.set_widget_name(KeepFocus::Search.widget_name());
+    focus::mark(&entry, "search");
     entry.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().query == text {
                 return;
             }
             shell.borrow().state.borrow_mut().query = text;
-            hold_focus(&shell, KeepFocus::Search);
             refresh(&shell);
         }
     });
@@ -848,6 +846,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let filters_box = wrapping_box();
     let open_only = gtk::CheckButton::with_label("Open seats");
     open_only.set_active(filters.open_seats_only);
+    focus::mark(&open_only, "open_only");
     open_only.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -857,6 +856,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     let honors = gtk::CheckButton::with_label("Honors");
     honors.set_active(filters.honors_only);
+    focus::mark(&honors, "honors");
     honors.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -866,6 +866,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     let no_prereqs = gtk::CheckButton::with_label("No prerequisites");
     no_prereqs.set_active(filters.no_prerequisites);
+    focus::mark(&no_prereqs, "no_prereqs");
     no_prereqs.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -875,6 +876,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     let no_coreqs = gtk::CheckButton::with_label("No corequisites");
     no_coreqs.set_active(filters.no_corequisites);
+    focus::mark(&no_coreqs, "no_coreqs");
     no_coreqs.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -887,7 +889,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .text(filters.subjects.iter().next().cloned().unwrap_or_default())
         .width_chars(8)
         .build();
-    subject.set_widget_name(KeepFocus::Subject.widget_name());
+    focus::mark(&subject, "subject");
     subject.connect_changed({
         let shell = shell.clone();
         move |entry| {
@@ -906,7 +908,6 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 return;
             }
             shell.borrow().state.borrow_mut().filters = filters;
-            hold_focus(&shell, KeepFocus::Subject);
             refresh(&shell);
         }
     });
@@ -918,6 +919,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         SearchSort::Title => 2,
         SearchSort::OpenSeats => 3,
     });
+    focus::mark(&sort_box, "sort_box");
     sort_box.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -1198,11 +1200,13 @@ fn course_list(
         let selection_for_delete = selection.clone();
         let shell = shell.clone();
         let keys_controller = gtk::EventControllerKey::new();
-        keys_controller.connect_key_pressed(move |_, key, _, _| {
-            if !matches!(
-                key,
-                gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
-            ) {
+        keys_controller.connect_key_pressed(move |_, key, _, modifiers| {
+            if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
+                || !matches!(
+                    key,
+                    gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
+                )
+            {
                 return glib::Propagation::Proceed;
             }
             let position = selection_for_delete.selected();
@@ -1216,6 +1220,7 @@ fn course_list(
         });
         view.add_controller(keys_controller);
     }
+    attach_menu_key(&view);
     track_list_selection(&view, &selection, keys, on_selected);
     gtk::ScrolledWindow::builder()
         .child(&view)
@@ -1543,6 +1548,7 @@ fn section_list(
     details.set_margin_top(4);
     details.set_margin_bottom(8);
     let course_title = course_title.to_string();
+    attach_menu_key(&view);
     track_list_selection(&view, &selection, lines, {
         let shell = shell.clone();
         let details = details.clone();
@@ -1687,6 +1693,7 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     install_proportional_pane(&paned, page_pane_share(shell, 0.32));
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
+    list.set_widget_name("to-list-subjects");
     for (code, name) in &subjects {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
         row.set_hexpand(true);
@@ -1707,12 +1714,14 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&name_label);
         let item = gtk::ListBoxRow::new();
         item.set_child(Some(&row));
+        focus::mark(&item, &format!("subject-{code}"));
         list.append(&item);
     }
     if let Some(selected) = &selected {
         if let Some(i) = subjects.iter().position(|(c, _)| c == selected) {
             if let Some(row) = list.row_at_index(i as i32) {
                 list.select_row(Some(&row));
+                focus::mark(&row, "subjects");
             }
         }
     }
@@ -1813,16 +1822,18 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Name")
         .text(&query)
         .build();
-    entry.set_widget_name(KeepFocus::Professors.widget_name());
+    focus::mark(&entry, "professors");
     entry.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().query == text {
                 return;
             }
             shell.borrow().state.borrow_mut().query = text;
-            hold_focus(&shell, KeepFocus::Professors);
             refresh(&shell);
         }
     });
@@ -2059,16 +2070,18 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .width_chars(12)
         .tooltip_text("Date, YYYY-MM-DD")
         .build();
-    date_entry.set_widget_name(KeepFocus::RoomDate.widget_name());
+    focus::mark(&date_entry, "room-date");
     date_entry.connect_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().room_date == text {
                 return;
             }
             shell.borrow().state.borrow_mut().room_date = text;
-            hold_focus(&shell, KeepFocus::RoomDate);
             refresh(&shell);
         }
     });
@@ -2076,16 +2089,18 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Building, like WVH")
         .text(&query)
         .build();
-    search.set_widget_name(KeepFocus::RoomBuilding.widget_name());
+    focus::mark(&search, "rooms");
     search.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().room_query == text {
                 return;
             }
             shell.borrow().state.borrow_mut().room_query = text;
-            hold_focus(&shell, KeepFocus::RoomBuilding);
             refresh(&shell);
         }
     });
@@ -2127,12 +2142,14 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.set_margin_start(8);
     side.set_margin_end(8);
     let new_button = gtk::Button::with_label("New schedule");
+    focus::mark(&new_button, "new-schedule");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_schedule(&shell)
     });
     side.append(&new_button);
     let plans = gtk::ListBox::new();
+    plans.set_widget_name("to-list-schedules");
     plans.add_css_class("navigation-sidebar");
     for (i, (id, name, count, primary)) in snapshot.plans.iter().enumerate() {
         let label = gtk::Label::new(Some(&format!(
@@ -2146,6 +2163,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         label.set_margin_start(8);
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&label));
+        focus::mark(&row, &format!("plan-{id}"));
         let plan_id = *id;
         attach_context_menu(
             &row,
@@ -2229,6 +2247,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             3 => export_png(&shell),
             _ => autofill_schedule(&shell),
         });
+        focus::mark(&button, &format!("schedule-action-{action}"));
         toolbar.append(&button);
     }
     main.append(&toolbar);
@@ -2237,6 +2256,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Drop a course here from search or a degree plan. Return opens it. Delete removes it.",
     ));
     let course_list = gtk::ListBox::new();
+    course_list.set_widget_name("to-list-courses");
     course_list.add_css_class("boxed-list");
     course_list.set_selection_mode(gtk::SelectionMode::Single);
     course_list.set_activate_on_single_click(false);
@@ -2300,6 +2320,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
         item.set_child(Some(&row));
+        focus::mark(&item, &format!("course-{row_id}"));
         let key_menu = course.key.clone();
         attach_context_menu(
             &item,
@@ -2351,6 +2372,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let add = gtk::Entry::builder()
         .placeholder_text("Add a code, like CS 3000")
         .build();
+    focus::mark(&add, "schedule-add");
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -2376,6 +2398,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         )));
         let list = gtk::ListBox::new();
         list.add_css_class("boxed-list");
+        list.set_widget_name("to-list-generated");
         for (i, item) in snapshot.generated.iter().enumerate() {
             let text = format!("{}. {}  ·  {}", i + 1, item.crns, item.reasons);
             let label = gtk::Label::new(Some(&text));
@@ -2387,6 +2410,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             let row = gtk::ListBoxRow::new();
             row.set_child(Some(&label));
             list.append(&row);
+            focus::mark(&row, &format!("generated-{i}"));
             if i == snapshot.picked {
                 list.select_row(Some(&row));
             }
@@ -2397,6 +2421,9 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 let Some(row) = row else { return };
                 let index = row.index();
                 if index < 0 {
+                    return;
+                }
+                if shell.borrow().state.borrow().picked == index as usize {
                     return;
                 }
                 shell.borrow().state.borrow_mut().picked = index as usize;
@@ -2643,6 +2670,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.set_margin_top(8);
     side.set_margin_start(8);
     let new_button = gtk::Button::with_label("New degree plan");
+    focus::mark(&new_button, "new-degree");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_degree(&shell)
@@ -2656,6 +2684,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.append(&import);
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
+    list.set_widget_name("to-list-degrees");
     for (id, name) in &snap.plans {
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
@@ -2664,6 +2693,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         label.set_margin_start(8);
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&label));
+        focus::mark(&row, &format!("plan-{id}"));
         let plan_id = *id;
         attach_context_menu(
             &row,
@@ -2741,6 +2771,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             2 => autofill_degree(&shell),
             _ => load_requirements(&shell),
         });
+        focus::mark(&button, &format!("degree-action-{which}"));
         tools.append(&button);
     }
     main.append(&tools);
@@ -2762,6 +2793,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "A path from the university catalog, used when you load requirements.",
     ));
     let path = adw::EntryRow::new();
+    focus::mark(&path, "catalog-path");
     path.set_title("Path");
     path.set_text(&snap.catalog_path);
     path.connect_changed({
@@ -2788,6 +2820,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let add = gtk::Entry::builder()
         .placeholder_text("Add CS 3000 to the last semester")
         .build();
+    focus::mark(&add, "degree-add");
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -2952,6 +2985,7 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     };
     let root = page_column("Watchlist", "Seat alerts run while Term Organize is open, and termorganize --seat-watch can run from a timer.");
     let check = gtk::Button::with_label("Check seats");
+    focus::mark(&check, "check-seats");
     check.add_css_class("suggested-action");
     check.set_halign(gtk::Align::Start);
     check.connect_clicked({
@@ -3387,6 +3421,22 @@ fn attach_context_menu(widget: &impl IsA<gtk::Widget>, entries: Vec<MenuAction>)
     let click = gtk::GestureClick::new();
     click.set_button(3);
     let entries = Rc::new(entries);
+    let group = gio::SimpleActionGroup::new();
+    let open = gio::SimpleAction::new("open", None);
+    open.connect_activate({
+        let entries = entries.clone();
+        let weak = widget.as_ref().downgrade();
+        move |_, _| {
+            if let Some(widget) = weak.upgrade() {
+                show_context_menu(&widget, 12.0, widget.height() as f64 / 2.0, &entries);
+            }
+        }
+    });
+    group.add_action(&open);
+    widget.insert_action_group("row-menu", Some(&group));
+    if widget.is::<gtk::ListBoxRow>() {
+        attach_menu_key(widget);
+    }
     click.connect_pressed(move |gesture, _, x, y| {
         let _ = gesture.set_state(gtk::EventSequenceState::Claimed);
         let Some(widget) = gesture.widget() else {
@@ -3395,6 +3445,34 @@ fn attach_context_menu(widget: &impl IsA<gtk::Widget>, entries: Vec<MenuAction>)
         show_context_menu(&widget, x, y, &entries);
     });
     widget.add_controller(click);
+}
+
+// ListView puts focus on its own wrapper, not on the recycled child.
+// Resolve the current binding at key time, as we do for pointer actions.
+fn attach_menu_key(widget: &impl IsA<gtk::Widget>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(|controller, key, _, modifiers| {
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        if !(key == gtk::gdk::Key::Menu && modifiers.is_empty()
+            || key == gtk::gdk::Key::F10 && modifiers == gtk::gdk::ModifierType::SHIFT_MASK)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(widget) = controller.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        let target = if let Some(view) = widget.downcast_ref::<gtk::ListView>() {
+            focus::selected_id(view).and_then(|id| find_named(&widget, &id))
+        } else {
+            widget.has_focus().then_some(widget)
+        };
+        if target.is_some_and(|row| row.activate_action("row-menu.open", None).is_ok()) {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    widget.add_controller(keys);
 }
 
 fn show_context_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, entries: &[MenuAction]) {
@@ -3413,8 +3491,8 @@ fn show_context_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, entries: &[
         let action = Rc::clone(action);
         let popover = popover.clone();
         button.connect_clicked(move |_| {
-            action();
             popover.popdown();
+            action();
         });
         box_.append(&button);
     }
@@ -3427,11 +3505,13 @@ fn show_context_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, entries: &[
 
 fn attach_delete_key(list: &gtk::ListBox, on_delete: Rc<dyn Fn(i32)>) {
     let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed(move |controller, key, _, _| {
-        if !matches!(
-            key,
-            gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
-        ) {
+    keys.connect_key_pressed(move |controller, key, _, modifiers| {
+        if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
+            || !matches!(
+                key,
+                gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
+            )
+        {
             return glib::Propagation::Proceed;
         }
         let Some(widget) = controller.widget() else {
@@ -3443,7 +3523,7 @@ fn attach_delete_key(list: &gtk::ListBox, on_delete: Rc<dyn Fn(i32)>) {
         let Some(row) = list.selected_row() else {
             return glib::Propagation::Proceed;
         };
-        if !row.is_selectable() {
+        if !row.is_selectable() || !row.has_focus() {
             return glib::Propagation::Proceed;
         }
         on_delete(row.index());
@@ -3468,6 +3548,7 @@ fn column_headers(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ] {
         let button = gtk::Button::with_label(label);
         button.add_css_class("flat");
+        focus::mark(&button, &format!("sort-{label}"));
         button.set_tooltip_text(Some("Sort this column"));
         button.connect_clicked({
             let shell = shell.clone();
@@ -3561,6 +3642,7 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
     };
     let _ = id;
     select_area(shell, 5);
+    focus::enter(&shell.borrow());
     toast(shell, "New schedule");
 }
 
@@ -3582,6 +3664,7 @@ fn new_degree(shell: &Rc<RefCell<Shell>>) {
         persist(&mut state);
     }
     select_area(shell, 6);
+    focus::enter(&shell.borrow());
 }
 
 fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
@@ -4393,6 +4476,7 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
 
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
+    window.set_title(Some("Preferences"));
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
     let page = adw::PreferencesPage::new();
@@ -4607,6 +4691,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     page.add(&about);
     window.add(&page);
     window.present();
+    scheme.grab_focus();
 }
 
 fn open_about(shell: &Rc<RefCell<Shell>>) {
@@ -5134,6 +5219,7 @@ fn level_filter(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk::Wid
         (undergrad, search::CourseLevel::Undergrad),
         (grad, search::CourseLevel::Grad),
     ] {
+        focus::mark(&button, &format!("level-{level:?}"));
         button.connect_toggled({
             let shell = shell.clone();
             move |button| {
@@ -5172,6 +5258,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
             .and_then(|name| campuses.iter().position(|c| c == name))
             .unwrap_or(0) as u32,
     );
+    focus::mark(&campus, "campus");
     campus.connect_selected_notify({
         let shell = shell.clone();
         let campuses = campuses.clone();
@@ -5194,6 +5281,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         search::InstructionFilter::InPerson => 1,
         search::InstructionFilter::Online => 2,
     });
+    focus::mark(&instruction, "instruction");
     instruction.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -5219,6 +5307,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         )
         .width_chars(12)
         .build();
+    focus::mark(&nupath, "nupath");
     nupath.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5245,6 +5334,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         )
         .width_chars(6)
         .build();
+    focus::mark(&level, "level");
     level.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5266,6 +5356,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         })
         .width_chars(8)
         .build();
+    focus::mark(&credits, "credits");
     credits.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5288,6 +5379,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .width_chars(10)
         .text(filters.starts_after.map(clock_label).unwrap_or_default())
         .build();
+    focus::mark(&after, "after");
     after.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5302,6 +5394,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         .width_chars(10)
         .text(filters.ends_before.map(clock_label).unwrap_or_default())
         .build();
+    focus::mark(&before, "before");
     before.connect_activate({
         let shell = shell.clone();
         move |entry| {
@@ -5321,6 +5414,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         ("F", DaySet::FRIDAY),
     ] {
         let button = gtk::ToggleButton::with_label(day);
+        focus::mark(&button, day);
         button.add_css_class("day-toggle");
         button.set_active(filters.allowed_days.is_some_and(|set| set.contains(bit)));
         button.connect_toggled({
@@ -5366,6 +5460,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
     );
     class_type.set_tooltip_text(Some("Class type"));
     class_type.set_hexpand(true);
+    focus::mark(&class_type, "class_type");
     class_type.connect_selected_notify({
         let shell = shell.clone();
         let class_types = class_types.clone();

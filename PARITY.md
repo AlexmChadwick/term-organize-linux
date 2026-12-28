@@ -53,7 +53,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | No-results suggestions | `suggest_relaxations` titles when Generate finds nothing | ported |
 | Export .ics | `schedule::ics`, same VTIMEZONE and UID shape, final exams, weekly meetings aligned to first class day | ported |
 | Export an image | `schedule::week_png` | ported |
-| Copy CRNs | `schedule::copy_crns` and Ctrl+C | ported |
+| Copy CRNs | `schedule::copy_crns` and Ctrl+Shift+C. Ctrl+C copies selected text | ported |
 | Autofill from the degree plan | `planlogic::schedule_suggestions` | ported |
 | Apple Intelligence description | `nl.rs` `interpret`, deterministic | substituted |
 | EventKit | An `.ics` file you import yourself | substituted |

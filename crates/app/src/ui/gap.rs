@@ -1411,6 +1411,7 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
+    list.set_widget_name(&format!("to-list-semester-{}", semester.id));
     let count = semester.courses.len() as i32;
     let ids: Vec<Uuid> = semester.courses.iter().map(|course| course.id).collect();
     let keys: Vec<Option<CourseKey>> = semester
@@ -1515,6 +1516,7 @@ fn course_drag_row(
         box_.append(&open);
         attach_course_drag(&box_, key);
     }
+    focus::mark(&row, &format!("degree-course-{}", course.id));
     let mut entries = Vec::new();
     if let Some(key) = &course.key {
         let shell_open = shell.clone();
@@ -1824,7 +1826,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     words.set_description(Some("The description and the rows below feed the same generator. Required wishes drop sections. Preferred wishes only change the ranking."));
     let nl_text = shell.borrow().state.borrow().nl.clone();
     let nl = entry_row("Description", &nl_text);
-    nl.connect_apply({
+    nl.connect_entry_activated({
         let shell = shell.clone();
         move |row| apply_nl(&shell, &row.text())
     });
@@ -1832,6 +1834,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     apply_row.set_title("Apply description");
     apply_row.set_subtitle("Or press Enter in the description");
     let apply = gtk::Button::with_label("Apply");
+    focus::mark(&apply, "apply-description");
     apply.add_css_class("suggested-action");
     apply.set_valign(gtk::Align::Center);
     apply_row.add_suffix(&apply);
@@ -1856,7 +1859,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     days.set_title("Days off");
     days.set_description(Some("Selected days have no classes."));
     let (picker, _) = day_picker(
-        "Days",
+        "Days off",
         &[
             ("Mon", DaySet::MONDAY),
             ("Tue", DaySet::TUESDAY),
@@ -1910,7 +1913,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|limit| clock_label(limit.minutes))
             .unwrap_or_default(),
     );
-    earliest.connect_apply({
+    earliest.connect_entry_activated({
         let shell = shell.clone();
         move |row| apply_clock(&shell, &row.text(), true)
     });
@@ -1944,7 +1947,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|limit| clock_label(limit.minutes))
             .unwrap_or_default(),
     );
-    latest.connect_apply({
+    latest.connect_entry_activated({
         let shell = shell.clone();
         move |row| apply_clock(&shell, &row.text(), false)
     });
@@ -2050,7 +2053,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|n| n.to_string())
             .unwrap_or_default(),
     );
-    max_classes.connect_apply({
+    max_classes.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let value = row.text().trim().parse::<i32>().ok();
@@ -2065,7 +2068,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|n| n.to_string())
             .unwrap_or_default(),
     );
-    max_minutes.connect_apply({
+    max_minutes.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let value = row.text().trim().parse::<i32>().ok();
@@ -2077,7 +2080,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Minimum break, minutes",
         prefs.minimum_break_minutes.to_string(),
     );
-    minimum_break.connect_apply({
+    minimum_break.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             if let Ok(value) = row.text().trim().parse::<i32>() {
@@ -2129,7 +2132,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     }
     let label = entry_row("Label", "");
     let (block_days, day_buttons) = day_picker(
-        "Days",
+        "Blocked days",
         &[
             ("Mon", DaySet::MONDAY),
             ("Tue", DaySet::TUESDAY),
@@ -2151,6 +2154,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let add = gtk::Button::with_label("Add");
     add.add_css_class("suggested-action");
     add.set_valign(gtk::Align::Center);
+    focus::mark(&add, "add-block");
     add_row.add_suffix(&add);
     blocked.add(&label);
     blocked.add(&block_days);
@@ -2250,7 +2254,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         },
     ));
     let campus = entry_row("Campus", prefs.campus.clone().unwrap_or_default());
-    campus.connect_apply({
+    campus.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let text = row.text().trim().to_string();
@@ -2306,7 +2310,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Preferred instructors",
         prefs.preferred_instructors.join(", "),
     );
-    preferred.connect_apply({
+    preferred.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let names = split_names(&row.text());
@@ -2314,7 +2318,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     let avoided = entry_row("Avoided instructors", prefs.avoided_instructors.join(", "));
-    avoided.connect_apply({
+    avoided.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let names = split_names(&row.text());
@@ -2356,11 +2360,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             });
         }
     });
-    lower.connect_apply({
+    lower.connect_entry_activated({
         let apply_credits = apply_credits.clone();
         move |_| apply_credits()
     });
-    upper.connect_apply({
+    upper.connect_entry_activated({
         let apply_credits = apply_credits.clone();
         move |_| apply_credits()
     });
@@ -2412,6 +2416,7 @@ fn combo_row(
     apply: impl Fn(u32) + 'static,
 ) -> adw::ComboRow {
     let row = adw::ComboRow::new();
+    focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
     if let Some(subtitle) = subtitle {
         row.set_subtitle(subtitle);
@@ -2429,6 +2434,7 @@ fn switch_row(
     apply: impl Fn(bool) + 'static,
 ) -> adw::SwitchRow {
     let row = adw::SwitchRow::new();
+    focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
     if let Some(subtitle) = subtitle {
         row.set_subtitle(subtitle);
@@ -2440,6 +2446,7 @@ fn switch_row(
 
 fn entry_row(title: &str, text: impl AsRef<str>) -> adw::EntryRow {
     let row = adw::EntryRow::new();
+    focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
     row.set_text(text.as_ref());
     row
@@ -2501,6 +2508,7 @@ fn day_picker(
     let mut buttons: Vec<(gtk::ToggleButton, DaySet)> = Vec::new();
     for (name, bit) in days {
         let button = gtk::ToggleButton::with_label(name);
+        focus::mark(&button, &format!("{title}-{name}"));
         button.add_css_class("day-toggle");
         button.set_active(is_on(*bit));
         button.set_hexpand(true);
@@ -2518,6 +2526,7 @@ fn day_picker(
 fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRow {
     let id = block.id;
     let row = adw::SwitchRow::new();
+    focus::mark(&row, &format!("block-{id}"));
     row.set_title(&block.label);
     row.set_subtitle(&block.list_detail());
     row.set_active(block.is_enabled);
@@ -2538,6 +2547,7 @@ fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRo
     } else {
         0
     });
+    focus::mark(&strength, &format!("strength-{id}"));
     strength.set_valign(gtk::Align::Center);
     strength.connect_selected_notify({
         let shell = shell.clone();
