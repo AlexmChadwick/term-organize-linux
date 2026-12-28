@@ -642,9 +642,20 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
         ))
         .unwrap()
     });
+    // Inspect only the words immediately after this daily unit. A later
+    // minimum in a different clause must not suppress an explicit cap.
+    static LOWER_BOUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^[ \t]*(?:\+|(?:min(?:imum)?|(?:at|as) a minimum|is (?:the|my) minimum|",
+            r"at least|or (?:more|higher|greater|above)|and (?:up|above)|plus)\b)",
+        ))
+        .unwrap()
+    });
     for m in LIMIT.captures_iter(text) {
-        let prefix = &text[..m.get(0).unwrap().start()];
-        if !CAP_PREFIX.is_match(prefix) {
+        let limit = m.get(0).unwrap();
+        let prefix = &text[..limit.start()];
+        let suffix = &text[limit.end()..];
+        if !CAP_PREFIX.is_match(prefix) || LOWER_BOUND.is_match(suffix) {
             continue;
         }
         let quantity = &m[1];
@@ -718,43 +729,61 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
 }
 
 fn seat_policy(text: &str) -> Option<DraftSeats> {
+    fn assertion(pattern: &str) -> Regex {
+        Regex::new(&format!(
+            r"(?x)^(?:please\s+)?(?:i(?:['’]m|\s+am)?\s+)?(?:{pattern})(?:\s+please)?$"
+        ))
+        .unwrap()
+    }
+
     const WAIT: &str = r"wait[-\s]?lists?";
     const OK: &str = r"(?:ok(?:ay)?|fine|acceptable|allowed)";
     static REJECT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r"(?x)\b(?:
-                (?:no|avoid|skip|exclude|without
-                  |(?:don['’]t|do\s+not)\s+(?:want|allow|accept|include)
-                  |not\s+{OK}\s+with)\s+(?:(?:any|a|the)\s+)?{WAIT}
-              | {WAIT}\s+(?:(?:are|is)\s+)?not\s+{OK}
-            )\b"
+        assertion(&format!(
+            r"(?:no|avoid|skip|exclude|without
+                |(?:never|don['’]t|do\s+not|can['’]t|cannot)\s+(?:want|allow|accept|include)
+                |(?:not|never)\s+{OK}\s+with)\s+(?:(?:any|a|the)\s+)?{WAIT}
+              | {WAIT}\s+(?:(?:are|is)\s+)?(?:not|never)\s+{OK}"
         ))
-        .unwrap()
     });
     static ACCEPT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(
-            r"(?x)\b(?:
+        assertion(&format!(
+            r"(?:
                 {WAIT}\s+(?:(?:are|is)\s+)?{OK}
               | (?:{OK}\s+with|allow|accept|include|(?:don['’]t|do\s+not)\s+mind)
                 \s+(?:(?:a|the)\s+)?{WAIT}
-            )\b"
+            )(?:\s+if\s+no\s+open\s+seats?)?"
         ))
-        .unwrap()
     });
     static OPEN_ONLY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:(?:only|need|require|want) (?:(?:classes|sections) with )?open seats?|open seats? (?:only|required))\b|^open seats?\.?$").unwrap()
+        assertion(
+            r"(?:only|(?:only\s+)?(?:need|require|want)(?:\s+only)?)\s+
+                (?:(?:classes|sections)\s+with\s+)?open\s+seats?
+              | open\s+seats?(?:\s+(?:only|required))?",
+        )
     });
-    // "If no open seats" can qualify an acceptance. A mere mention of
-    // waitlists or seat availability should leave the survey alone.
-    if REJECT.is_match(text) {
-        Some(DraftSeats::OpenSeatsOnly)
-    } else if ACCEPT.is_match(text) {
-        Some(DraftSeats::WaitlistOk)
-    } else if OPEN_ONLY.is_match(text) {
-        Some(DraftSeats::OpenSeatsOnly)
-    } else {
-        None
+    // A question is not an assertion. Match each remaining clause in full so
+    // an acceptance cannot be extracted from inside a negation.
+    if !text.contains("wait") && !text.contains("open seat") {
+        return None;
     }
+    let mut policy = None;
+    for sentence in text.split_inclusive(['.', '!', '?', ';', '\n']) {
+        if sentence.ends_with('?') {
+            continue;
+        }
+        for clause in clauses_of(sentence.trim_end_matches('!')) {
+            if REJECT.is_match(&clause) {
+                return Some(DraftSeats::OpenSeatsOnly);
+            }
+            if ACCEPT.is_match(&clause) {
+                policy = Some(DraftSeats::WaitlistOk);
+            } else if OPEN_ONLY.is_match(&clause) {
+                policy.get_or_insert(DraftSeats::OpenSeatsOnly);
+            }
+        }
+    }
+    policy
 }
 
 fn extract(text: &str) -> PreferencesDraft {

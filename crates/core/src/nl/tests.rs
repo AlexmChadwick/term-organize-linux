@@ -400,6 +400,10 @@ fn class_and_hour_caps_count_as_one_setting() {
         "More than 3 classes a day",
         "More than three classes per day",
         "Minimum of two hours a day",
+        "3 classes a day minimum",
+        "4 hours daily or more",
+        "Three classes a day at least",
+        "4 hours daily at a minimum",
         "Over 4 hours a day",
         "At most 2.5 hours a day",
         "At most 1/2 hours a day",
@@ -419,6 +423,25 @@ fn class_and_hour_caps_count_as_one_setting() {
     let p = draft.applied(&base);
     assert_eq!(p.max_classes_per_day, base.max_classes_per_day);
     assert_eq!(p.max_minutes_per_day, Some(300));
+}
+
+#[test]
+fn trailing_minima_leave_independent_caps_intact() {
+    let base = existing_survey();
+    let draft = interpret("3 classes a day minimum and 4 hours daily or more, hybrid").unwrap();
+    assert_eq!(draft.max_classes_per_day, None);
+    assert_eq!(draft.max_hours_per_day, None);
+    assert_eq!(draft.applied(&base), base);
+
+    for text in [
+        "3 classes a day minimum but at most five hours daily",
+        "At most five hours daily and 4 hours daily or more",
+        "4 hours daily or more, at most five hours daily",
+    ] {
+        let mut expected = base.clone();
+        expected.max_minutes_per_day = Some(300);
+        assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
+    }
 }
 
 #[test]
@@ -514,23 +537,27 @@ fn waitlists_require_a_clear_choice() {
     waitlists.seats = SeatPolicy::WaitlistOk;
     for text in [
         "Avoid wait lists",
+        "Never accept waitlists",
+        "I never allow wait lists",
+        "Waitlists are never OK",
         "Don't include wait-lists",
         "I'm not okay with waitlists",
         "Waitlists are not fine",
         "Only sections with open seats",
         "Open seats only",
     ] {
-        assert_eq!(
-            interpret(text).unwrap().applied(&waitlists),
-            open_only,
-            "{text}"
-        );
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.seats, Some(DraftSeats::OpenSeatsOnly), "{text}");
+        assert_eq!(draft.applied(&waitlists), open_only, "{text}");
+        assert_eq!(draft.applied(&open_only), open_only, "{text}");
     }
     for text in [
         "Waitlists are fine if no open seats",
         "If no open seats, wait lists are OK",
         "I'm okay with a wait-list",
         "I don't mind waitlists",
+        "I accept waitlists",
+        "Are waitlists allowed? Waitlists are fine.",
     ] {
         assert_eq!(
             interpret(text).unwrap().applied(&open_only),
@@ -538,7 +565,20 @@ fn waitlists_require_a_clear_choice() {
             "{text}"
         );
     }
-    for text in ["Waitlists", "Check the wait list", "No open seats"] {
+    for text in [
+        "Waitlists",
+        "Check the wait list",
+        "No open seats",
+        "Are waitlists allowed?",
+        "Are waitlists allowed",
+        "Waitlists allowed?",
+        "Do you accept waitlists?",
+        "I wonder if waitlists are allowed",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
         let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
         assert_eq!(draft.seats, None, "{text}");
         assert_eq!(draft.applied(&waitlists), waitlists);
