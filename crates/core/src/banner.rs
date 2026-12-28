@@ -160,6 +160,15 @@ pub fn enrollment_restrictions(html: &str) -> Option<Vec<EnrollmentRestriction>>
     // Banner also separates headings and list items with block tags.
     let breaks = Regex::new(r"(?i)<(?:br\b[^>]*|/(?:div|li|tr|h[1-6]))>").unwrap();
     let text = plain_text(&breaks.replace_all(html, "\n"));
+    if text.trim().is_empty() {
+        // Banner can return just the restrictions container, without a notice.
+        // A blank response or an unrelated page must still leave the cache alone.
+        let container = Regex::new(
+            r#"(?is)^<section\b[^>]*\saria-labelledby\s*=\s*(?:"restrictions"|'restrictions')[^>]*>.*</section\s*>$"#,
+        )
+        .unwrap();
+        return container.is_match(html.trim()).then(Vec::new);
+    }
     let lowered = text.to_ascii_lowercase();
     if !lowered.contains("enrolled in one of the following")
         && !lowered.contains("not all restrictions")
@@ -2390,6 +2399,24 @@ mod tests {
             ""
         );
         assert_eq!(super::description("   No description available   "), "");
+    }
+
+    #[test]
+    fn empty_restrictions_container_is_loaded_but_errors_stay_unknown() {
+        for html in [
+            r#"<section aria-labelledby="restrictions"></section>"#,
+            "<section class='detail' aria-labelledby='restrictions'>\n<br></section>",
+        ] {
+            assert_eq!(super::enrollment_restrictions(html), Some(vec![]));
+        }
+        for html in [
+            "",
+            "<section aria-labelledby='fees'></section>",
+            "<section aria-labelledby='restrictions'>Service unavailable</section>",
+            "<html><h1>Request failed</h1></html>",
+        ] {
+            assert_eq!(super::enrollment_restrictions(html), None);
+        }
     }
 
     #[test]
