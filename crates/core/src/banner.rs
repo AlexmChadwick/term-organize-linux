@@ -1558,6 +1558,34 @@ impl crate::offering::OfferingSource for BannerClient {
     }
 }
 
+impl crate::nupath::AttributeSource for BannerClient {
+    fn terms(&self) -> Result<Vec<Term>, String> {
+        self.fetch_terms(120)
+    }
+
+    fn section_attributes(
+        &self,
+        term: &str,
+        courses: &[CourseKey],
+    ) -> Result<HashMap<CourseKey, HashSet<String>>, String> {
+        let mut found = HashMap::new();
+        for key in courses {
+            let sections = self.fetch_course_sections(term, key)?;
+            // An offered course with no attributes is a known answer. With no
+            // sections the repository should keep looking in earlier terms.
+            if !sections.is_empty() {
+                let codes = sections
+                    .into_iter()
+                    .flat_map(|s| s.section_attributes.unwrap_or_default())
+                    .map(|a| a.code)
+                    .collect();
+                found.insert(key.clone(), codes);
+            }
+        }
+        Ok(found)
+    }
+}
+
 impl crate::course_info::CourseInfoSource for BannerClient {
     fn terms(&self) -> Result<Vec<Term>, String> {
         self.fetch_terms(120)
@@ -1829,6 +1857,43 @@ mod tests {
             recorded
         });
         (client, server)
+    }
+
+    #[test]
+    fn audit_attributes_combine_exact_sections_and_distinguish_empty_from_absent() {
+        use crate::nupath::AttributeSource;
+        use std::collections::HashSet;
+
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let (client, server) = tcp_fixture([
+            session,
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[
+                {"courseReferenceNumber":"1","subject":"CS","courseNumber":"4535","sectionAttributes":[{"code":"NCEX"}]},
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"4535","sectionAttributes":[{"code":"NCCE"}]},
+                {"courseReferenceNumber":"3","subject":"CS","courseNumber":"45350","sectionAttributes":[{"code":"NCWI"}]}
+            ]}"#,
+            ),
+            session,
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[{"courseReferenceNumber":"4","subject":"CS","courseNumber":"4000"}]}"#,
+            ),
+            session,
+            ("200 OK", "", r#"{"success":true,"data":[]}"#),
+        ]);
+        let keys = ["CS 4535", "CS 4000", "CS 9999"].map(|s| CourseKey::parse(s).unwrap());
+        let found = client.section_attributes("202710", &keys).unwrap();
+        assert_eq!(
+            found[&keys[0]],
+            HashSet::from(["NCEX".into(), "NCCE".into()])
+        );
+        assert!(found[&keys[1]].is_empty());
+        assert!(!found.contains_key(&keys[2]));
+        server.join().unwrap();
     }
 
     #[test]
