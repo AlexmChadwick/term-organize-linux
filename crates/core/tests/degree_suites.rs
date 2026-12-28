@@ -4583,3 +4583,59 @@ fn only_an_absent_generic_elective_source_can_accept_any_course() {
     );
     check("stale", "GENERAL ELECTIVES", AuditStatus::Complete, false);
 }
+
+#[test]
+fn petition_questions_use_the_range_resolved_for_the_selected_concentration() {
+    let mut requirements = requirements();
+    let source = &mut requirements.sections[0].groups[2];
+    source.title = Some("Études".into());
+    let source_id = source.rules[0].id.clone();
+    let other = requirements.sections.last_mut().unwrap();
+    other.groups[0].title = Some("E\u{301}tudes".into());
+    let other_id = other.groups[0].rules[0].id.clone();
+    let software = other.id.clone();
+    let target = rule_prefix(&requirements, "Complete two courses");
+    let mut plan = DegreePlan {
+        concentration_id: Some("concentration-in-human-centered-computing".into()),
+        completed: vec![course("CS 2386", 4.0, "")],
+        substitutions: vec![sub(
+            &target.id,
+            "Science Requirement",
+            replace(Some(1), Some("old-source"), "Études", None),
+            "",
+        )],
+        ..DegreePlan::default()
+    };
+    let equivalences = CourseEquivalences::none();
+    let audit = run(&plan, &requirements);
+    let questions = petition::questions(&plan, &requirements, &equivalences, Some(&audit));
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].courses, [key("CS 2386")]);
+    assert_eq!(questions[0].ranges[0].lowest, 2500);
+    assert_eq!(
+        questions[0].satisfied_without_minimum,
+        audit.satisfied_count() + 1
+    );
+    let mut answered = plan.clone();
+    answered.set_course_numbers(Some(CourseNumberLimit::AnyNumber), questions[0].id());
+    assert_eq!(
+        run(&answered, &requirements)
+            .result_for(&target.id)
+            .unwrap()
+            .status,
+        AuditStatus::Complete
+    );
+
+    plan.concentration_id = Some(software);
+    let ambiguous = run(&plan, &requirements);
+    assert_eq!(ambiguous.unmatched_substitutions, plan.substitutions);
+    assert!(petition::questions(&plan, &requirements, &equivalences, Some(&ambiguous)).is_empty());
+
+    plan.substitutions[0].change = replace(Some(1), Some(&source_id), "Études", None);
+    assert_eq!(
+        petition::questions(&plan, &requirements, &equivalences, None).len(),
+        1
+    );
+    plan.substitutions[0].change = replace(Some(1), Some(&other_id), "Études", None);
+    assert!(petition::questions(&plan, &requirements, &equivalences, None).is_empty());
+}

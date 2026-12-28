@@ -8,7 +8,7 @@
 use crate::model::{
     apply_number_limit, CourseEquivalence, CourseKey, CourseNumberLimit, CourseOption, CourseRange,
     DegreePlan, DegreePlanCourse, ProgramRequirements, RequirementReplacement, RequirementRule,
-    RequirementSection, RuleKind, SubstitutionChange,
+    RequirementSection, RequirementSubstitution, RuleKind, SubstitutionChange,
 };
 use crate::nupath::{self, NuCourse};
 use crate::NuPath;
@@ -373,6 +373,18 @@ enum ReplacementSource<'a> {
     Unresolved,
 }
 
+pub(crate) fn last_replacement(
+    substitutions: &[RequirementSubstitution],
+) -> Option<(&RequirementSubstitution, &RequirementReplacement)> {
+    substitutions
+        .iter()
+        .rev()
+        .find_map(|sub| match &sub.change {
+            SubstitutionChange::Replace(replacement) => Some((sub, replacement)),
+            _ => None,
+        })
+}
+
 #[derive(Clone)]
 struct AuditEngine {
     requirements: ProgramRequirements,
@@ -694,12 +706,7 @@ impl AuditEngine {
                 .any(|s| matches!(s.change, SubstitutionChange::Waive))
             {
                 self.effective.insert(rule.id.clone(), Effective::Waived);
-            } else if let Some((sub, replacement)) =
-                subs.iter().rev().find_map(|s| match &s.change {
-                    SubstitutionChange::Replace(r) => Some((s, r)),
-                    _ => None,
-                })
-            {
+            } else if let Some((sub, replacement)) = last_replacement(&subs) {
                 let source = self.replacement_source(replacement);
                 let unresolved = matches!(source, ReplacementSource::Unresolved);
                 let kind = Self::replacement_kind(replacement, source);
