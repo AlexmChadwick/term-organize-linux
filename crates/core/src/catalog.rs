@@ -11,16 +11,37 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+pub(crate) fn nonblank<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let value = String::deserialize(input)?;
+    if value.trim().is_empty() {
+        return Err(serde::de::Error::custom("empty Banner identifier"));
+    }
+    Ok(value)
+}
+
+// Banner sometimes writes whole counts with a decimal point. Never round a
+// fractional seat or narrow an out-of-range number to a different count.
+fn optional_count<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i32>, D::Error> {
+    let Some(value) = Option::<f64>::deserialize(input)? else {
+        return Ok(None);
+    };
+    if value.fract() != 0.0 || value < i32::MIN as f64 || value > i32::MAX as f64 {
+        return Err(serde::de::Error::custom("invalid Banner count"));
+    }
+    Ok(Some(value as i32))
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BannerSection {
-    #[serde(default)]
+    pub term: Option<String>,
+    #[serde(deserialize_with = "nonblank")]
     pub course_reference_number: String,
     #[serde(default)]
     pub part_of_term: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "nonblank")]
     pub course_number: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "nonblank")]
     pub subject: String,
     #[serde(default)]
     pub sequence_number: Option<String>,
@@ -32,25 +53,25 @@ pub struct BannerSection {
     pub course_title: Option<String>,
     #[serde(default)]
     pub credit_hours: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub maximum_enrollment: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub enrollment: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub seats_available: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub wait_capacity: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub wait_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub wait_available: Option<i32>,
     #[serde(default)]
     pub cross_list: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub cross_list_capacity: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub cross_list_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub cross_list_available: Option<i32>,
     #[serde(default)]
     pub credit_hour_high: Option<f64>,
@@ -66,10 +87,24 @@ pub struct BannerSection {
     pub instructional_method_description: Option<String>,
 }
 
+impl BannerSection {
+    pub(crate) fn seat_capacity(&self) -> i32 {
+        self.cross_list_capacity
+            .or(self.maximum_enrollment)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn seats_remaining(&self) -> i32 {
+        self.cross_list_available
+            .or(self.seats_available)
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BannerAttribute {
-    #[serde(default)]
+    #[serde(deserialize_with = "nonblank")]
     pub code: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -290,14 +325,8 @@ pub fn make_sections(
                 title: decode_twice(section.course_title.as_deref().unwrap_or("")),
                 section_number: section.sequence_number.clone().unwrap_or_default(),
                 part_of_term: section.part_of_term.clone().unwrap_or_else(|| "1".into()),
-                seat_capacity: section
-                    .cross_list_capacity
-                    .or(section.maximum_enrollment)
-                    .unwrap_or(0),
-                seats_remaining: section
-                    .cross_list_available
-                    .or(section.seats_available)
-                    .unwrap_or(0),
+                seat_capacity: section.seat_capacity(),
+                seats_remaining: section.seats_remaining(),
                 enrollment: section.cross_list_count.or(section.enrollment).unwrap_or(0),
                 waitlist_capacity: section.wait_capacity.unwrap_or(0),
                 waitlist_count: section.wait_count.unwrap_or(0),
@@ -460,6 +489,9 @@ pub fn merge(
     knowledge: &HashMap<CourseKey, Course>,
     now: f64,
 ) -> TermCatalog {
+    // A CRN is only meaningful within its term. Cross-term course details
+    // are supplied separately through knowledge.
+    let existing = existing.filter(|catalog| catalog.term.code == term.code);
     let previous_sections: HashMap<String, CourseSection> = existing
         .map(|catalog| {
             catalog
@@ -547,9 +579,14 @@ pub fn apply_course_refresh(
     now: f64,
 ) -> bool {
     if banner.is_empty()
-        || banner
-            .iter()
-            .any(|row| row.subject != course.subject || row.course_number != course.number)
+        || banner.iter().any(|row| {
+            row.subject != course.subject
+                || row.course_number != course.number
+                || row
+                    .term
+                    .as_ref()
+                    .is_some_and(|term| term != &catalog.term.code)
+        })
     {
         return false;
     }
@@ -615,6 +652,9 @@ pub fn cache_path(term_code: &str) -> PathBuf {
 }
 
 pub fn save_cached(catalog: &TermCatalog) -> Result<(), String> {
+    if !archive::valid_term_code(&catalog.term.code) {
+        return Err("Invalid catalog term code".into());
+    }
     let path = cache_path(&catalog.term.code);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -635,6 +675,9 @@ pub fn save_cached(catalog: &TermCatalog) -> Result<(), String> {
 }
 
 pub fn load_cached(term_code: &str) -> Option<TermCatalog> {
+    if !archive::valid_term_code(term_code) {
+        return None;
+    }
     archive::read(&cache_path(term_code)).ok()
 }
 

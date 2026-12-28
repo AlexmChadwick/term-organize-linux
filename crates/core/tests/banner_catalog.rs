@@ -197,3 +197,57 @@ fn refreshed_course_replaces_stale_credit_defaults_but_keeps_rich_details() {
         }
     }
 }
+
+#[test]
+fn reading_a_mislabeled_cache_does_not_switch_to_the_wrong_term() {
+    let dir = std::env::temp_dir().join(format!("catalog-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut data = b" \n\t".to_vec();
+    data.extend(archive::encode(&catalog_for("202710", &[])).unwrap());
+    let wrong = dir.join(archive::file_name("202730"));
+    std::fs::write(&wrong, data).unwrap();
+    assert!(archive::read(&wrong).is_err());
+    let right = dir.join(archive::file_name("202710"));
+    std::fs::rename(wrong, &right).unwrap();
+    assert_eq!(archive::read(&right).unwrap().term.code, "202710");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn term_switches_never_reuse_crn_details_or_metadata_from_the_previous_term() {
+    let mut row = section("10001", Some(4.0), None, None);
+    let mut fall = catalog_for("202710", std::slice::from_ref(&row));
+    fall.sections[0].description = Some("Fall only".into());
+    fall.sections[0].restrictions = Some(vec![]);
+    fall.courses[0].description = "Known course".into();
+    fall.subjects.push(termorganize_core::Subject {
+        code: "CS".into(),
+        name: "Science".into(),
+    });
+    let key = fall.courses[0].key();
+    let knowledge = HashMap::from([(key.clone(), fall.courses[0].clone())]);
+    row.term = Some("202730".to_string());
+    row.credit_hours = Some(0.0);
+    let spring = catalog::merge(
+        Some(&fall),
+        std::slice::from_ref(&row),
+        Term {
+            code: "202730".into(),
+            banner_description: "Spring".into(),
+        },
+        None,
+        None,
+        None,
+        &knowledge,
+        2.0,
+    );
+    assert!(spring.subjects.is_empty());
+    assert_eq!(spring.generated_at, 2.0);
+    assert_eq!(spring.sections[0].description, None);
+    assert_eq!(spring.sections[0].restrictions, None);
+    assert_eq!(spring.courses[0].description, "Known course");
+    assert_eq!(credits(&spring.courses[0]), (0.0, 0.0, Some(0.0)));
+    assert!(!catalog::apply_course_refresh(&mut fall, &key, &[row], 3.0));
+    assert_eq!(fall.sections_updated_at, 1.0);
+    assert_eq!(fall.sections[0].credit_hours, Some(4.0));
+}

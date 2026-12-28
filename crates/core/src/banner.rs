@@ -476,27 +476,6 @@ pub fn mutual_exclusions(html: &str, subjects: &SubjectLookup) -> Vec<CourseKey>
     keys
 }
 
-fn coerce_section_ints(value: &mut serde_json::Value) {
-    let Some(obj) = value.as_object_mut() else {
-        return;
-    };
-    for key in [
-        "maximumEnrollment",
-        "enrollment",
-        "seatsAvailable",
-        "waitCapacity",
-        "waitCount",
-        "waitAvailable",
-        "crossListCapacity",
-        "crossListCount",
-        "crossListAvailable",
-    ] {
-        if let Some(number) = obj.get(key).and_then(|v| v.as_f64()) {
-            obj.insert(key.to_string(), serde_json::json!(number.round() as i64));
-        }
-    }
-}
-
 fn push_unique(keys: &mut Vec<CourseKey>, key: CourseKey) {
     if !keys.contains(&key) {
         keys.push(key);
@@ -551,15 +530,17 @@ pub fn backoff(attempt: u32, delay: f64, jitter: f64) -> Option<(f64, f64)> {
 /// Pages for each search session. Page `n` is session `n % sessions`, so one cookie
 /// never has two requests in flight. Extra parallelism beyond the page count is unused.
 pub fn session_pages(page_count: usize, parallelism: usize) -> Vec<Vec<usize>> {
-    if page_count == 0 {
-        return Vec::new();
-    }
+    page_streams(page_count, parallelism)
+        .map(Iterator::collect)
+        .collect()
+}
+
+fn page_streams(
+    page_count: usize,
+    parallelism: usize,
+) -> impl ExactSizeIterator<Item = impl Iterator<Item = usize>> {
     let sessions = parallelism.max(1).min(page_count);
-    let mut pages = vec![Vec::new(); sessions];
-    for page in 0..page_count {
-        pages[page % sessions].push(page);
-    }
-    pages
+    (0..sessions).map(move |worker| (worker..page_count).step_by(sessions))
 }
 
 /// Query URL for one section's faculty meeting times. Values are percent-encoded.
@@ -672,44 +653,79 @@ fn perform(build: impl Fn() -> Attempt) -> Result<ureq::Response, String> {
     Err(last)
 }
 
-fn sections_of(value: &serde_json::Value) -> Result<Vec<crate::catalog::BannerSection>, String> {
-    let rows = value
-        .get("data")
-        .and_then(|d| d.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut sections = Vec::new();
-    for mut row in rows {
-        coerce_section_ints(&mut row);
-        sections.push(serde_json::from_value(row).map_err(|e| e.to_string())?);
-    }
-    Ok(sections)
+struct SectionPage {
+    total: Option<usize>,
+    rows: Vec<BannerSection>,
 }
 
-fn course_sections(
-    page: &serde_json::Value,
-    key: &CourseKey,
-) -> Result<Vec<BannerSection>, String> {
-    if page.get("success").and_then(|value| value.as_bool()) == Some(false) {
-        return Err("Banner did not return a successful section search".into());
-    }
-    match page.get("data") {
-        Some(serde_json::Value::Array(_)) => {}
-        None | Some(serde_json::Value::Null)
-            if page.get("success").and_then(|value| value.as_bool()) == Some(true) =>
+impl SectionPage {
+    fn decode(
+        mut value: serde_json::Value,
+        term: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Self, String> {
+        let page = value
+            .as_object_mut()
+            .ok_or("Expected a Banner section page")?;
+        let success = match page.get("success") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(true)) => true,
+            _ => return Err("Banner did not return a successful section search".into()),
+        };
+        // Some single-course responses omit the count. A term probe always needs it.
+        let total = page
+            .get("totalCount")
+            .map(|value| {
+                value
+                    .as_f64()
+                    .filter(|n| n.fract() == 0.0 && (0.0..=i32::MAX as f64).contains(n))
+                    .map(|n| n as usize)
+                    .ok_or("Invalid Banner section count")
+            })
+            .transpose()?;
+        let rows: Vec<BannerSection> = match page.remove("data") {
+            Some(serde_json::Value::Array(items)) => items
+                .into_iter()
+                .map(|item| {
+                    if !item.is_object() {
+                        return Err("Expected a Banner section".to_string());
+                    }
+                    serde_json::from_value(item).map_err(|error| error.to_string())
+                })
+                .collect::<Result<_, _>>()?,
+            Some(serde_json::Value::Null) if success || total == Some(0) => vec![],
+            _ => return Err("Banner did not return a section list".into()),
+        };
+        if rows.len() > limit
+            || total.is_some_and(|n| n.saturating_sub(offset).min(limit) != rows.len())
         {
-            return Ok(Vec::new());
+            return Err("Banner returned an incomplete section list".into());
         }
-        _ => return Err("Banner did not return a section list".into()),
+        if let Some(term) = term {
+            if rows
+                .iter()
+                .any(|row| row.term.as_deref().is_some_and(|code| code != term))
+            {
+                return Err("Banner returned sections for a different term".into());
+            }
+        }
+        Ok(Self { total, rows })
     }
-    Ok(sections_of(page)?
-        .into_iter()
-        .filter(|section| {
-            section.subject == key.subject
-                && section.course_number == key.number
-                && !section.course_reference_number.is_empty()
-        })
-        .collect())
+
+    // Banner treats course numbers as prefixes. Validate the whole page before filtering.
+    fn for_course(self, key: &CourseKey) -> impl Iterator<Item = BannerSection> + '_ {
+        self.rows
+            .into_iter()
+            .filter(move |row| row.subject == key.subject && row.course_number == key.number)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CodeDescription {
+    #[serde(deserialize_with = "catalog::nonblank")]
+    code: String,
+    description: String,
 }
 
 fn faculty_instructors(body: &str) -> Result<Vec<Instructor>, String> {
@@ -938,20 +954,22 @@ impl BannerClient {
     }
 
     /// Open a Banner search session and read current seats for one course.
-    /// Falls back to the bundled snapshot when Banner is unreachable.
+    /// Propagate errors so a caller can keep the previous counts.
     pub fn live_seats(
         &self,
         term: &str,
         subject: &str,
         number: &str,
     ) -> Result<Vec<LiveSeat>, String> {
-        let cookie = self.open_session(term)?;
-        let page = self.search_page(&cookie, term, Some(subject), Some(number), 0, 500)?;
-        parse_live_seats(
-            &serde_json::to_string(&page).map_err(|e| e.to_string())?,
-            subject,
-            number,
-        )
+        let key = CourseKey {
+            subject: subject.into(),
+            number: number.into(),
+        };
+        Ok(self
+            .fetch_course_sections(term, &key)?
+            .into_iter()
+            .map(LiveSeat::from)
+            .collect())
     }
 
     /// Current seats for each distinct subject and number. One failure fails the batch
@@ -990,22 +1008,18 @@ impl BannerClient {
             "{}classSearch/getTerms?offset=1&max={max}&searchTerm=",
             self.ssb()
         );
-        let body = self.get(&url)?;
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        Ok(rows
+        let terms = self.reference_data(&url)?;
+        if terms
+            .iter()
+            .any(|row| !crate::archive::valid_term_code(&row.code))
+        {
+            return Err("Invalid Banner term code".into());
+        }
+        Ok(terms
             .into_iter()
-            .filter_map(|row| {
-                let code = row.get("code").and_then(|v| v.as_str())?.to_string();
-                let description = crate::html::decode_entities(
-                    row.get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                );
-                Some(Term {
-                    code,
-                    banner_description: description,
-                })
+            .map(|row| Term {
+                code: row.code,
+                banner_description: crate::html::decode_entities(&row.description),
             })
             .collect())
     }
@@ -1063,75 +1077,71 @@ impl BannerClient {
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
 
-    /// Every section in a term. A one-row probe reads `totalCount`, then up to
-    /// `SECTION_PARALLELISM` sessions each walk their own pages (`page % sessions`).
-    pub fn fetch_all_sections(
+    fn sections(
         &self,
+        cookie: &str,
         term: &str,
-    ) -> Result<Vec<crate::catalog::BannerSection>, String> {
+        course: Option<&CourseKey>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SectionPage, String> {
+        let value = self.search_page(
+            cookie,
+            term,
+            course.map(|key| key.subject.as_str()),
+            course.map(|key| key.number.as_str()),
+            offset as i32,
+            limit as i32,
+        )?;
+        SectionPage::decode(value, Some(term), offset, limit)
+    }
+
+    /// Every section in a term. One session per worker, with results restored to page order.
+    pub fn fetch_all_sections(&self, term: &str) -> Result<Vec<BannerSection>, String> {
+        const PAGE_SIZE: usize = 500;
         let first = self.open_session(term)?;
-        let probe = self.search_page(&first, term, None, None, 0, 1)?;
-        let total = probe
-            .get("totalCount")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if total <= 0 {
+        let probe = self.sections(&first, term, None, 0, 1)?;
+        let total = probe.total.ok_or("Missing Banner section count")?;
+        if total == 0 {
             return Ok(vec![]);
         }
-        let page_size = 500i64;
-        let page_count = ((total + page_size - 1) / page_size) as usize;
-        let slots = session_pages(page_count, SECTION_PARALLELISM);
-        let mut cookies = Vec::with_capacity(slots.len());
-        cookies.push(first);
-        for _ in 1..slots.len() {
+        let page_count = total.div_ceil(PAGE_SIZE);
+        let streams = page_streams(page_count, SECTION_PARALLELISM);
+        let mut cookies = vec![first];
+        for _ in 1..streams.len() {
             cookies.push(self.open_session(term)?);
         }
-        let mut by_page: Vec<Vec<crate::catalog::BannerSection>> = vec![Vec::new(); page_count];
+        // Do not allocate pages based on the remote count before receiving them.
+        let mut by_page = std::collections::BTreeMap::new();
         std::thread::scope(|scope| -> Result<(), String> {
             let mut joins = Vec::new();
-            for (cookie, pages) in cookies.into_iter().zip(slots) {
-                let client = self.clone();
-                let term = term.to_string();
-                joins.push(scope.spawn(
-                    move || -> Result<Vec<(usize, Vec<crate::catalog::BannerSection>)>, String> {
-                        let mut found = Vec::new();
-                        for page in pages {
-                            let value = client.search_page(
-                                &cookie,
-                                &term,
-                                None,
-                                None,
-                                (page as i64 * page_size) as i32,
-                                page_size as i32,
-                            )?;
-                            found.push((page, sections_of(&value)?));
+            for (cookie, pages) in cookies.into_iter().zip(streams) {
+                joins.push(scope.spawn(move || -> Result<_, String> {
+                    let mut found = Vec::new();
+                    for page in pages {
+                        let offset = page * PAGE_SIZE;
+                        let data = self.sections(&cookie, term, None, offset, PAGE_SIZE)?;
+                        if data.total.is_some_and(|n| n != total)
+                            || data.rows.len() != (total - offset).min(PAGE_SIZE)
+                        {
+                            return Err("Banner returned an incomplete term".into());
                         }
-                        Ok(found)
-                    },
-                ));
+                        found.push((page, data.rows));
+                    }
+                    Ok(found)
+                }));
             }
             for join in joins {
-                let part = join
-                    .join()
-                    .map_err(|_| String::from("A section fetch stopped."))??;
-                for (page, sections) in part {
-                    if page < by_page.len() {
-                        by_page[page] = sections;
-                    }
-                }
+                by_page.extend(join.join().map_err(|_| "A section fetch stopped.")??);
             }
             Ok(())
         })?;
-        let mut all = Vec::new();
         let mut seen = HashSet::new();
-        for sections in by_page {
-            for section in sections {
-                if seen.insert(section.course_reference_number.clone()) {
-                    all.push(section);
-                }
-            }
-        }
-        Ok(all)
+        Ok(by_page
+            .into_values()
+            .flatten()
+            .filter(|row| seen.insert(row.course_reference_number.clone()))
+            .collect())
     }
 
     /// Fetch every section returned for one exact course number.
@@ -1139,47 +1149,25 @@ impl BannerClient {
         &self,
         term: &str,
         key: &CourseKey,
-    ) -> Result<Vec<crate::catalog::BannerSection>, String> {
-        const PAGE_SIZE: i32 = 500;
+    ) -> Result<Vec<BannerSection>, String> {
+        const PAGE_SIZE: usize = 500;
         let cookie = self.open_session(term)?;
-        let mut offset = 0;
         let mut sections = Vec::new();
         let mut seen = HashSet::new();
+        let mut offset = 0;
+        let mut total = None;
         loop {
-            let page = self.search_page(
-                &cookie,
-                term,
-                Some(&key.subject),
-                Some(&key.number),
-                offset,
-                PAGE_SIZE,
-            )?;
-            let total = page
-                .get("totalCount")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0);
-            let success = page.get("success").and_then(|value| value.as_bool());
-            let rows = page.get("data").and_then(|value| value.as_array());
-            if success == Some(false)
-                || (rows.is_none() && success != Some(true))
-                || (total > i64::from(offset) && rows.is_none_or(Vec::is_empty))
-            {
-                return Err("Banner returned an incomplete section list".into());
+            let page = self.sections(&cookie, term, Some(key), offset, PAGE_SIZE)?;
+            if offset != 0 && page.total != total {
+                return Err("Banner section count changed during the search".into());
             }
-            if rows.into_iter().flatten().any(|row| {
-                row.get("term")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|row_term| !row_term.is_empty() && row_term != term)
-            }) {
-                return Err("Banner returned sections for a different term".into());
-            }
+            total = page.total;
             sections.extend(
-                course_sections(&page, key)?
-                    .into_iter()
-                    .filter(|section| seen.insert(section.course_reference_number.clone())),
+                page.for_course(key)
+                    .filter(|row| seen.insert(row.course_reference_number.clone())),
             );
             offset += PAGE_SIZE;
-            if total <= i64::from(offset) {
+            if total.is_none_or(|n| n <= offset) {
                 return Ok(sections);
             }
         }
@@ -1198,26 +1186,17 @@ impl BannerClient {
         for (index, key) in courses.iter().enumerate() {
             if index > 0 {
                 let url = format!("{}classSearch/resetDataForm", self.ssb());
-                let _ = perform(|| {
+                perform(|| {
                     classify(
                         ureq::post(&url)
                             .set("Cookie", &cookie)
                             .timeout(std::time::Duration::from_secs(20))
                             .call(),
                     )
-                });
+                })?;
             }
-            let page =
-                self.search_page(&cookie, term, Some(&key.subject), Some(&key.number), 0, 20)?;
-            let rows = page.get("data").and_then(|d| d.as_array());
-            let hit = rows.is_some_and(|rows| {
-                rows.iter().any(|row| {
-                    row.get("subject").and_then(|v| v.as_str()) == Some(key.subject.as_str())
-                        && row.get("courseNumber").and_then(|v| v.as_str())
-                            == Some(key.number.as_str())
-                })
-            });
-            if hit {
+            let page = self.sections(&cookie, term, Some(key), 0, 20)?;
+            if page.for_course(key).next().is_some() {
                 offered.insert(key.clone());
             }
         }
@@ -1232,22 +1211,7 @@ impl BannerClient {
             percent_encode(&course.number),
             percent_encode(term)
         );
-        let body = self.get(&url)?;
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        let items: Vec<(String, String)> = rows
-            .into_iter()
-            .filter_map(|row| {
-                Some((
-                    row.get("code")?.as_str()?.to_string(),
-                    row.get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                ))
-            })
-            .collect();
-        Ok(catalog_lists(&items, course))
+        Ok(catalog_lists(&self.code_list(&url)?, course))
     }
 
     pub fn fetch_subjects(&self, term: &str) -> Result<Vec<Subject>, String> {
@@ -1277,23 +1241,21 @@ impl BannerClient {
             })
     }
 
+    fn reference_data(&self, url: &str) -> Result<Vec<CodeDescription>, String> {
+        serde_json::from_str(&self.get(url)?).map_err(|error| error.to_string())
+    }
+
     fn code_list(&self, url: &str) -> Result<Vec<(String, String)>, String> {
-        let body = self.get(url)?;
-        let rows: Vec<serde_json::Value> =
-            serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        Ok(rows
+        Ok(self
+            .reference_data(url)?
             .into_iter()
-            .filter_map(|row| {
-                Some((
-                    row.get("code")?.as_str()?.to_string(),
-                    crate::html::decode_entities(
-                        row.get("description")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(""),
-                    )
-                    .trim()
-                    .to_string(),
-                ))
+            .map(|row| {
+                (
+                    row.code,
+                    crate::html::decode_entities(&row.description)
+                        .trim()
+                        .to_string(),
+                )
             })
             .collect())
     }
@@ -1586,57 +1548,27 @@ pub struct LiveSeat {
     pub seat_capacity: i32,
 }
 
-pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<LiveSeat>, String> {
-    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let mut seats = Vec::new();
-    let Some(rows) = value.get("data").and_then(|d| d.as_array()) else {
-        if value.get("success").and_then(|v| v.as_bool()) == Some(true) {
-            return Ok(Vec::new());
+impl From<BannerSection> for LiveSeat {
+    fn from(row: BannerSection) -> Self {
+        Self {
+            seats_remaining: row.seats_remaining(),
+            seat_capacity: row.seat_capacity(),
+            waitlist_remaining: row.wait_available.unwrap_or(0),
+            waitlist_count: row.wait_count.unwrap_or(0),
+            waitlist_capacity: row.wait_capacity.unwrap_or(0),
+            crn: row.course_reference_number,
         }
-        return Err("Banner did not return a section list".into());
-    };
-    for item in rows {
-        let crn = item
-            .get("courseReferenceNumber")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if crn.is_empty() {
-            continue;
-        }
-        let same_subject = item.get("subject").and_then(|v| v.as_str()) == Some(subject);
-        let same_number = item.get("courseNumber").and_then(|v| v.as_str()) == Some(number);
-        if !same_subject || !same_number {
-            continue;
-        }
-        let seats_remaining = item
-            .get("crossListAvailable")
-            .and_then(|v| v.as_i64())
-            .or_else(|| item.get("seatsAvailable").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-        let waitlist_remaining = item
-            .get("waitAvailable")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        let waitlist_count = item.get("waitCount").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        let waitlist_capacity = item
-            .get("waitCapacity")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        let seat_capacity = item
-            .get("maximumEnrollment")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        seats.push(LiveSeat {
-            crn,
-            seats_remaining,
-            waitlist_remaining,
-            waitlist_count,
-            waitlist_capacity,
-            seat_capacity,
-        });
     }
-    Ok(seats)
+}
+
+pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<LiveSeat>, String> {
+    let value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let page = SectionPage::decode(value, None, 0, 500)?;
+    let key = CourseKey {
+        subject: subject.into(),
+        number: number.into(),
+    };
+    Ok(page.for_course(&key).map(LiveSeat::from).collect())
 }
 
 /// Overlay a live seat response onto the snapshot sections a watchlist cares about.
@@ -1769,8 +1701,8 @@ pub fn meeting_from_banner(
 #[cfg(test)]
 mod tests {
     use super::{
-        course_sections, faculty_instructors, faculty_url, parse_live_seats, search_url,
-        section_form_body, session_form_body, term_list_url, BannerClient, LiveSeat,
+        faculty_instructors, faculty_url, parse_live_seats, search_url, section_form_body,
+        session_form_body, term_list_url, BannerClient, LiveSeat, SectionPage,
     };
     use crate::{catalog, model::*};
     use std::collections::HashMap;
@@ -1830,6 +1762,190 @@ mod tests {
             recorded
         });
         (client, server)
+    }
+
+    const OPEN: (&str, &str, &str) = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+    const PROBE: &str = r#"{"success":true,"totalCount":1,"data":[{"term":"202710","subject":"CS","courseNumber":"3000","courseReferenceNumber":"10001"}]}"#;
+
+    #[test]
+    fn section_pages_distinguish_empty_results_from_malformed_or_failed_responses() {
+        for json in [
+            r#"{"success":true,"data":null}"#,
+            r#"{"totalCount":0,"data":null}"#,
+            r#"{"data":[]}"#,
+        ] {
+            assert!(parse_live_seats(json, "CS", "3000").unwrap().is_empty());
+        }
+        for json in [
+            "",
+            "null",
+            "[]",
+            "{}",
+            "<html>Login</html>",
+            r#"{"success":true}"#,
+            r#"{"success":true,"data":{}}"#,
+            r#"{"success":false,"data":[]}"#,
+            r#"{"success":"true","data":[]}"#,
+            r#"{"success":true,"totalCount":1,"data":null}"#,
+            r#"{"success":true,"totalCount":1,"data":[]}"#,
+            r#"{"totalCount":null,"data":[]}"#,
+            r#"{"totalCount":"0","data":[]}"#,
+            r#"{"totalCount":-1,"data":[]}"#,
+            r#"{"totalCount":0.1,"data":[]}"#,
+            r#"{"totalCount":9223372036854775807,"data":[]}"#,
+            r#"{"data":[null]}"#,
+            r#"{"data":[{}]}"#,
+        ] {
+            assert!(parse_live_seats(json, "CS", "3000").is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn one_invalid_section_fails_the_whole_page_even_for_a_different_course() {
+        let row = serde_json::json!({"courseReferenceNumber":"10001","subject":"CS","courseNumber":"3000"});
+        for field in ["subject", "courseNumber", "courseReferenceNumber"] {
+            let mut bad = row.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<catalog::BannerSection>(bad.clone()).is_err());
+            for value in [
+                serde_json::Value::Null,
+                serde_json::json!("  "),
+                serde_json::json!(42),
+            ] {
+                bad[field] = value;
+                assert!(serde_json::from_value::<catalog::BannerSection>(bad.clone()).is_err());
+            }
+        }
+        for fields in [
+            serde_json::json!({"seatsAvailable": 1.5}),
+            serde_json::json!({"waitCount": "0"}),
+            serde_json::json!({"crossListCapacity": 2147483648_i64}),
+            serde_json::json!({"enrollment": -2147483649_i64}),
+            serde_json::json!({"creditHours": "4"}),
+            serde_json::json!({"sectionAttributes": [{"description":"Missing code"}]}),
+            serde_json::json!({"term": 202730}),
+        ] {
+            let mut bad = row.clone();
+            bad["courseNumber"] = serde_json::json!("3000A");
+            bad.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let page = serde_json::json!({"success": true, "data": [row, bad]});
+            assert!(
+                parse_live_seats(&page.to_string(), "CS", "3000").is_err(),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_and_catalog_seats_agree_on_zero_null_and_decimal_counts() {
+        let payload = r#"{"totalCount":2.0,"data":[
+            {"subject":"CS","courseNumber":"3000","courseReferenceNumber":"1",
+             "crossListCapacity":50.0,"maximumEnrollment":20,"crossListAvailable":0.0,
+             "seatsAvailable":7,"waitCapacity":10.0,"waitCount":2.0,"waitAvailable":8.0},
+            {"subject":"CS","courseNumber":"3000","courseReferenceNumber":"2",
+             "crossListCapacity":null,"maximumEnrollment":20.0,"crossListAvailable":null,"seatsAvailable":-1.0}
+        ]}"#;
+        let seats = parse_live_seats(payload, "CS", "3000").unwrap();
+        let page =
+            SectionPage::decode(serde_json::from_str(payload).unwrap(), None, 0, 500).unwrap();
+        let sections = catalog::make_sections(&page.rows, &HashMap::new());
+        assert_eq!(seats.len(), 2);
+        for (live, section) in seats.iter().zip(&sections) {
+            assert_eq!(live.seat_capacity, section.seat_capacity);
+            assert_eq!(live.seats_remaining, section.seats_remaining);
+        }
+        assert_eq!((seats[0].seat_capacity, seats[0].seats_remaining), (50, 0));
+        assert_eq!((seats[1].seat_capacity, seats[1].seats_remaining), (20, -1));
+        assert_eq!(
+            (
+                seats[0].waitlist_capacity,
+                seats[0].waitlist_count,
+                seats[0].waitlist_remaining
+            ),
+            (10, 2, 8)
+        );
+    }
+
+    #[test]
+    fn term_download_validates_the_probe_and_every_page_before_returning_sections() {
+        for probe in [
+            r#"{"success":false,"totalCount":0,"data":[]}"#,
+            r#"{"success":true,"data":[]}"#,
+            r#"{"totalCount":9223372036854775807,"data":[]}"#,
+        ] {
+            let (client, server) = tcp_fixture([OPEN, ("200 OK", "", probe)]);
+            assert!(client.fetch_all_sections("202710").is_err());
+            assert_eq!(server.join().unwrap().len(), 2);
+        }
+        for page in [
+            r#"{"success":false,"data":[]}"#,
+            r#"{"success":true,"data":[]}"#,
+            r#"{"totalCount":1,"data":[{}]}"#,
+            r#"{"totalCount":1,"data":[{"term":"202730","subject":"CS","courseNumber":"3000","courseReferenceNumber":"10001"}]}"#,
+        ] {
+            let (client, server) = tcp_fixture([OPEN, ("200 OK", "", PROBE), ("200 OK", "", page)]);
+            assert!(client.fetch_all_sections("202710").is_err(), "{page}");
+            assert_eq!(server.join().unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn switching_terms_uses_new_cookies_and_rejects_stale_sections_in_every_search() {
+        let stale = ("200 OK", "", PROBE);
+        let next = ("200 OK", "Set-Cookie: JSESSIONID=spring\r\n", "{}");
+        let (client, server) =
+            tcp_fixture([OPEN, stale, stale, next, stale, next, stale, next, stale]);
+        assert_eq!(client.fetch_all_sections("202710").unwrap().len(), 1);
+        assert!(client.live_seats("202730", "CS", "3000").is_err());
+        let key = CourseKey::parse("CS 3000").unwrap();
+        assert!(client.fetch_offered("202730", &[key]).is_err());
+        assert!(client.fetch_all_sections("202730").is_err());
+        let requests = server.join().unwrap();
+        for request in &requests[1..3] {
+            assert!(request.headers.contains("cookie: jsessionid=fixture"));
+            assert!(request.line.contains("txt_term=202710&"));
+        }
+        for pair in requests[3..].as_chunks::<2>().0 {
+            assert!(pair[0].body.starts_with("term=202730&"));
+            assert!(!pair[0].headers.contains("cookie:"));
+            assert!(pair[1].headers.contains("cookie: jsessionid=spring"));
+            assert!(pair[1].line.contains("txt_term=202730&"));
+        }
+    }
+
+    #[test]
+    fn offering_history_propagates_a_failed_reset() {
+        let (client, server) =
+            tcp_fixture([OPEN, ("200 OK", "", PROBE), ("403 Forbidden", "", "")]);
+        let keys = [
+            CourseKey::parse("CS 3000").unwrap(),
+            CourseKey::parse("CS 3001").unwrap(),
+        ];
+        assert_eq!(
+            client.fetch_offered("202710", &keys).unwrap_err(),
+            "HTTP 403"
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[2].line.contains("classSearch/resetDataForm"));
+        assert!(requests[2].headers.contains("cookie: jsessionid=fixture"));
+    }
+
+    #[test]
+    fn failed_reference_lists_are_not_partial_successes_or_absent_courses() {
+        let invalid = (
+            "200 OK",
+            "",
+            r#"[{"code":"CS","description":"Science"},{"code":"MATH"}]"#,
+        );
+        let (client, server) = tcp_fixture([invalid, invalid, invalid]);
+        assert!(client.fetch_subjects("202710").is_err());
+        assert!(client.fetch_terms(40).is_err());
+        assert!(client
+            .catalog_lists_course(&CourseKey::parse("CS 3000").unwrap(), "202710")
+            .is_err());
+        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]
@@ -2016,7 +2132,10 @@ mod tests {
                 {"courseReferenceNumber":"34567","subject":"MATH","courseNumber":"3000"}
             ]
         });
-        let rows = course_sections(&page, &key).unwrap();
+        let rows: Vec<_> = SectionPage::decode(page, None, 0, 500)
+            .unwrap()
+            .for_course(&key)
+            .collect();
         let sections = catalog::make_sections(&rows, &HashMap::new());
         assert_eq!(sections.len(), 1);
         let section = &sections[0];
@@ -2036,9 +2155,9 @@ mod tests {
             ),
             (12, 2, 10)
         );
-        assert!(course_sections(&serde_json::json!({"success": false, "data": []}), &key).is_err());
+        assert!(parse_live_seats(r#"{"success":false,"data":[]}"#, "CS", "3000").is_err());
         assert!(
-            course_sections(&serde_json::json!({"success": true, "data": null}), &key)
+            parse_live_seats(r#"{"success":true,"data":null}"#, "CS", "3000")
                 .unwrap()
                 .is_empty()
         );
