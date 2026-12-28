@@ -83,6 +83,10 @@ fn search_counts_whole_graphemes_for_prefixes_and_fuzzy_matches() {
         assert_eq!(normalize(text), text);
         assert_eq!(grapheme_count(text), 2);
     }
+    let compound = normalize("हिंदीभाषाविज्ञान");
+    assert_eq!(compound, "हिंदीभाषाविज्ञान");
+    assert_eq!(grapheme_count(&compound), 7);
+
     // Too short for fuzzy matching, or a prefix that ends inside दी.
     for text in ["हिंदा", "हिंद", "हिं"] {
         assert!(find(&index, text).results.is_empty(), "{text}");

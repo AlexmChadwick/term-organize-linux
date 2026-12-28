@@ -3,6 +3,8 @@
 
 use crate::index::{CatalogIndex, CourseStats, InstructorSummary};
 use crate::model::*;
+use icu_properties::props::{Diacritic, IndicConjunctBreak};
+use icu_properties::{CodePointMapData, CodePointSetData};
 use std::collections::HashSet;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
@@ -303,10 +305,14 @@ pub fn normalize(s: &str) -> String {
         let folded = icu_casemap::CaseMapper::new().fold_string(s);
         let nfd = icu_normalizer::DecomposingNormalizerBorrowed::new_nfd();
         let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
-        let accents = icu_properties::CodePointSetData::new::<icu_properties::props::Diacritic>();
-        let letters = nfd
-            .normalize_iter(folded.chars())
-            .filter(|&ch| !accents.contains(ch) || ch.is_alphanumeric());
+        let accents = CodePointSetData::new::<Diacritic>();
+        let conjuncts = CodePointMapData::<IndicConjunctBreak>::new();
+        let letters = nfd.normalize_iter(folded.chars()).filter(|&ch| {
+            // A virama can join consonants into one grapheme, as in ज्ञ.
+            !accents.contains(ch)
+                || ch.is_alphanumeric()
+                || conjuncts.get(ch) == IndicConjunctBreak::Linker
+        });
         nfc.normalize_iter(letters).collect()
     };
     let mut out = String::new();
