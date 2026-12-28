@@ -305,35 +305,44 @@ impl<F: AttributeSource> AttributeRepository<F> {
         }
     }
 
-    pub fn lookup(
+    /// Answers available before starting any network requests.
+    pub fn local_answers(
         &mut self,
         keys: &[CourseKey],
         indexes: &[CatalogIndex],
     ) -> HashMap<CourseKey, AttributeLookup> {
         self.load();
+        keys.iter()
+            .filter_map(|key| {
+                let answer = from_loaded(key, indexes).or_else(|| self.cached(key))?;
+                Some((key.clone(), answer))
+            })
+            .collect()
+    }
+
+    pub fn lookup(
+        &mut self,
+        keys: &[CourseKey],
+        indexes: &[CatalogIndex],
+    ) -> HashMap<CourseKey, AttributeLookup> {
+        let mut results = self.local_answers(keys, indexes);
         let mut seen = HashSet::new();
         let mut remaining = Vec::new();
         for key in keys {
-            if seen.insert(key.clone()) {
+            if !results.contains_key(key) && seen.insert(key.clone()) {
                 remaining.push(key.clone());
             }
         }
-        let mut results = HashMap::new();
-        remaining.retain(|key| {
-            if let Some(found) = from_loaded(key, indexes) {
-                results.insert(key.clone(), found);
-                return false;
-            }
-            if let Some(cached) = self.cached(key) {
-                results.insert(key.clone(), cached);
-                return false;
-            }
-            true
-        });
         if remaining.is_empty() {
             return results;
         }
-        let mut terms = self.fetcher.terms().unwrap_or_default();
+        let Ok(mut terms) = self.fetcher.terms() else {
+            // Loaded catalogs alone cannot establish that a course was never offered.
+            for key in remaining {
+                results.insert(key, AttributeLookup::Failed);
+            }
+            return results;
+        };
         terms.retain(|term| term.college() == College::Neu);
         for index in indexes {
             if index.catalog.term.college() == College::Neu

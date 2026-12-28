@@ -2134,6 +2134,9 @@ impl FakeSections {
 
 impl AttributeSource for FakeSections {
     fn terms(&self) -> Result<Vec<Term>, String> {
+        if self.failing.borrow().contains("terms") {
+            return Err("503".into());
+        }
         Ok([
             "202710", "202655", "202650", "202630", "202610", "202560", "202550", "202540",
             "202530", "202510",
@@ -2247,6 +2250,10 @@ fn searchesRecentTermsUntilACourseHasSections() {
         key("ZZZZ 9999"),
     ];
     let mut repository = AttributeRepository::new(banner.clone(), &directory);
+    let local = repository.local_answers(&keys, &[loaded_index()]);
+    assert_eq!(local.len(), 1);
+    assert!(local.contains_key(&key("ENGW 1111")));
+    assert!(banner.calls.borrow().is_empty());
     let results = repository.lookup(&keys, &[loaded_index()]);
     assert_eq!(
         results.get(&key("ENGW 1111")),
@@ -2295,6 +2302,7 @@ fn searchesRecentTermsUntilACourseHasSections() {
     );
     let mut again = AttributeRepository::new(banner.clone(), &directory);
     let call_count = banner.calls.borrow().len();
+    assert_eq!(again.local_answers(&keys, &[loaded_index()]), results);
     assert_eq!(again.lookup(&keys, &[loaded_index()]), results);
     assert_eq!(banner.calls.borrow().len(), call_count);
     let _ = std::fs::remove_dir_all(directory);
@@ -2306,6 +2314,12 @@ fn failuresAreNotCached() {
     banner.failing.borrow_mut().insert("202650".into());
     let directory = std::env::temp_dir().join(format!("attributes-{}", Uuid::new_v4()));
     let mut repository = AttributeRepository::new(banner.clone(), &directory);
+    banner.failing.borrow_mut().insert("terms".into());
+    assert_eq!(
+        repository.lookup(&[key("HIST 1130")], &[loaded_index()]),
+        HashMap::from([(key("HIST 1130"), AttributeLookup::Failed)])
+    );
+    banner.failing.borrow_mut().remove("terms");
     assert_eq!(
         repository.lookup(&[key("HIST 1130")], &[]),
         HashMap::from([(key("HIST 1130"), AttributeLookup::Failed)])
