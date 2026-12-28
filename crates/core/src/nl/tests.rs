@@ -499,16 +499,44 @@ fn coordinated_bands_inherit_avoidance_and_ignore_work_hours() {
     ] {
         assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
     }
-    assert!(matches!(
-        interpret("I work nights"),
-        Err(InterpretError::NothingFound)
-    ));
     for text in [
-        "I work nights, hybrid classes",
+        "I work nights",
+        "Mornings are when I work",
+        "Nights I work",
+        "Mornings and evenings are my shifts",
+        "Afternoons, evenings and nights are for work",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.preferred_times, None, "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+    for text in [
         "I work nights and evenings and prefer midday",
+        "Mornings are when I work, prefer midday",
         "Practice on Monday mornings, hybrid classes",
     ] {
         assert_eq!(interpret(text).unwrap().applied(&base), base, "{text}");
+    }
+}
+
+#[test]
+fn standalone_time_lists_and_explicit_cues_still_express_preferences() {
+    use DraftTime::*;
+    for text in [
+        "Mornings and evenings",
+        "Mornings, evenings.",
+        "I prefer mornings or evenings",
+    ] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(
+            draft.preferred_times,
+            Some(vec![EarlyMorning, Morning, Evening]),
+            "{text}"
+        );
     }
 }
 

@@ -683,46 +683,53 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
         ))
         .unwrap()
     });
-    let mut previous_end = 0;
-    let mut intent = TimePreference::Okay;
-    for m in BAND.captures_iter(text) {
+    let mut phrases = BAND.captures_iter(text).peekable();
+    while let Some(m) = phrases.next() {
         let phrase = m.get(0).unwrap();
-        let between = text[previous_end..phrase.start()].trim();
-        previous_end = phrase.end();
-        let band = &m[3];
-        // Carry the intent across a list, but don't turn incidental mentions
-        // like "I work nights" or "before 10 in the morning" into preferences.
-        intent = if m.get(1).is_some() {
-            TimePreference::Avoid
-        } else if m.get(2).is_some() || matches!(band, "morning person" | "night owl") {
-            TimePreference::Prefer
-        } else if matches!(between, "and" | "or" | "&" | "," | ", and" | ", or") {
-            intent
-        } else if band.ends_with('s') && (between.is_empty() || between.ends_with([',', ';', '.']))
+        let mut end = phrase.end();
+        let mut names = vec![&m[3]];
+        // Read the whole list before assigning intent. A new cue, such as
+        // "prefer" in "avoid nights and prefer mornings", starts a new list.
+        while let Some(next) = phrases.peek() {
+            let name = next.get(3).unwrap();
+            let join = text[end..name.start()].trim();
+            if !matches!(join, "and" | "or" | "&" | "," | ", and" | ", or") {
+                break;
+            }
+            names.push(name.as_str());
+            end = name.end();
+            phrases.next();
+        }
+        let before = text[..phrase.start()].trim_end_matches([' ', '\t']);
+        let after = text[end..].trim_start_matches([' ', '\t']);
+        let standalone = (before.is_empty() || before.ends_with([',', ';', '.', '\n']))
+            && (after.is_empty() || after.starts_with([',', ';', '.', '!', '\n']));
+        let target = if m.get(1).is_some() {
+            &mut draft.avoided_times
+        } else if m.get(2).is_some()
+            || matches!(names[0], "morning person" | "night owl")
+            || (standalone && names[0].ends_with('s'))
         {
-            TimePreference::Prefer
+            &mut draft.preferred_times
         } else {
-            TimePreference::Okay
-        };
-        let target = match intent {
-            TimePreference::Avoid => &mut draft.avoided_times,
-            TimePreference::Prefer => &mut draft.preferred_times,
-            TimePreference::Okay => continue,
-        };
-        let bands: &[DraftTime] = match band {
-            "early morning" | "early mornings" => &[EarlyMorning],
-            "morning person" | "mornings" => &[EarlyMorning, Morning],
-            "morning" => &[Morning],
-            "midday" => &[Midday],
-            "afternoon" | "afternoons" => &[Afternoon],
-            "evening" | "evenings" => &[Evening],
-            "night owl" => &[Afternoon, Evening, Night],
-            _ => &[Night],
+            continue;
         };
         let times = target.get_or_insert_with(Vec::new);
-        for band in bands {
-            if !times.contains(band) {
-                times.push(*band);
+        for name in names {
+            let bands: &[DraftTime] = match name {
+                "early morning" | "early mornings" => &[EarlyMorning],
+                "morning person" | "mornings" => &[EarlyMorning, Morning],
+                "morning" => &[Morning],
+                "midday" => &[Midday],
+                "afternoon" | "afternoons" => &[Afternoon],
+                "evening" | "evenings" => &[Evening],
+                "night owl" => &[Afternoon, Evening, Night],
+                _ => &[Night],
+            };
+            for band in bands {
+                if !times.contains(band) {
+                    times.push(*band);
+                }
             }
         }
     }
