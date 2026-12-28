@@ -626,3 +626,68 @@ fn imported_fields_stay_private_in_tool_results_and_intact_on_disk() {
     assert_eq!(saved.name, "New contact@outside.test allowed@NEU.edu");
     client.finish();
 }
+
+#[test]
+fn pinned_section_has_the_same_availability_and_instructors_across_tools() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let fall = catalogs()
+        .iter()
+        .find(|c| c.catalog.term.code == "202710")
+        .unwrap();
+    let source = fall
+        .catalog
+        .sections
+        .iter()
+        .find(|section| {
+            fall.course(&section.course_key()).is_some()
+                && section
+                    .instructors
+                    .iter()
+                    .flatten()
+                    .any(|i| i.email.is_some())
+        })
+        .unwrap();
+    let course = client.call(
+        2,
+        "get_course",
+        json!({
+            "term":"202710", "subject":source.subject, "number":source.number
+        }),
+    );
+    let section = course["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["crn"] == source.crn)
+        .unwrap();
+    assert!(section["instructors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["email"].is_string()));
+    let key = json!({"subject":source.subject, "number":source.number, "crn":source.crn});
+    let schedules = client.call(
+        3,
+        "suggest_schedule",
+        json!({
+            "term":"Fall 2026", "courses":[key]
+        }),
+    );
+    let mut suggested = section.clone();
+    suggested["subject"] = json!(source.subject);
+    suggested["number"] = json!(source.number);
+    assert_eq!(schedules["schedules"][0]["sections"], json!([suggested]));
+
+    let plan = client.call(4, "create_plan", json!({"name":"Pin","terms":["202710"]}));
+    let mut add = key;
+    add["plan_id"] = plan["id"].clone();
+    add["term"] = json!("202710");
+    add["expected_revision"] = plan["revision"].clone();
+    let added = client.call(5, "add_course", add);
+    let loaded = client.call(6, "get_plan", json!({"plan_id":plan["id"]}));
+    for response in [added, loaded] {
+        assert_eq!(&response["terms"][0]["courses"][0]["section"], section);
+    }
+    client.finish();
+}

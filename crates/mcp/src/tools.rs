@@ -10,8 +10,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::model::{
-    Course, CourseKey, DaySet, DegreePlan, DegreePlanCourse, DegreePlanTerm, PreferenceStrength,
-    ScheduleFilters, SchedulePreferences, TimeLimit,
+    Course, CourseKey, CourseSection, DaySet, DegreePlan, DegreePlanCourse, DegreePlanTerm,
+    PreferenceStrength, ScheduleFilters, SchedulePreferences, TimeLimit,
 };
 use termorganize_core::planfile::{self, PlanFileError};
 use termorganize_core::planlogic;
@@ -296,6 +296,16 @@ pub fn list_terms() -> Value {
     json!({ "terms": terms })
 }
 
+// Read-only tools can inspect the index in place, even for courses with
+// hundreds of sections. Only the schedule generator needs an owned list.
+fn listed_sections<'a>(index: &'a CatalogIndex, key: &CourseKey) -> &'a [CourseSection] {
+    index
+        .sections_by_course
+        .get(key)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 pub fn search_courses(args: SearchArgs) -> Result<Value, ToolError> {
     let (index, parsed) = index_for(&args.term)?;
     let mut filters = SearchFilters::default();
@@ -336,8 +346,8 @@ pub fn search_courses(args: SearchArgs) -> Result<Value, ToolError> {
                 continue;
             }
         }
-        let sections = index.sections_for(&result.course.key());
-        courses.push(course_json(&result.course, &sections));
+        let sections = listed_sections(index, &result.course.key());
+        courses.push(course_json(&result.course, sections));
         if courses.len() == limit {
             break;
         }
@@ -358,11 +368,10 @@ pub fn get_course(args: CourseArgs) -> Result<Value, ToolError> {
             parsed.label
         ))
     })?;
-    let listed = index.sections_for(&course.key());
-    let sections: Vec<Value> = listed.iter().map(section_json).collect();
-    let mut value = course_json(course, &listed);
+    let listed = listed_sections(index, &course.key());
+    let mut value = course_json(course, listed);
     value["term"] = json!({ "term": index.catalog.term.code, "name": parsed.label });
-    value["sections"] = json!(sections);
+    value["sections"] = Value::Array(listed.iter().map(section_json).collect());
     Ok(value)
 }
 
@@ -1062,7 +1071,7 @@ fn course_row(plan: &DegreePlan, course: &DegreePlanCourse, index: Option<&Catal
         });
     };
     let offered = index
-        .map(|catalog| !catalog.sections_for(key).is_empty())
+        .map(|catalog| !listed_sections(catalog, key).is_empty())
         .unwrap_or(false);
     let section = course.crn.as_deref().and_then(|crn| {
         index
@@ -1091,13 +1100,13 @@ fn validation(plan: &DegreePlan) -> Value {
         let Some(index) = reorganize::catalog_for_term(catalogs(), term.season, term.year) else {
             continue;
         };
-        let mut chosen: Vec<&termorganize_core::model::CourseSection> = Vec::new();
+        let mut chosen: Vec<&CourseSection> = Vec::new();
         let mut seen = HashSet::new();
         for course in &term.courses {
             let Some(key) = &course.key else {
                 continue;
             };
-            if index.sections_for(key).is_empty() {
+            if listed_sections(index, key).is_empty() {
                 not_offered.push(json!({
                     "term": term.name(),
                     "subject": key.subject,
@@ -1208,7 +1217,7 @@ fn require_offered<'a>(
             number.trim()
         ))
     })?;
-    if index.sections_for(&course.key()).is_empty() {
+    if listed_sections(index, &course.key()).is_empty() {
         return Err(ToolError::not_found(format!(
             "{} {} has no sections in {label}.",
             course.subject, course.number
