@@ -358,6 +358,7 @@ fn section(crn: &str, restrictions: Option<Vec<EnrollmentRestriction>>) -> Cours
         credit_hours: None,
         credit_hour_low: None,
         credit_hour_high: None,
+        credit_hour_indicator: None,
         restrictions,
     }
 }

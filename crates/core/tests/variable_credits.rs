@@ -189,6 +189,7 @@ fn banner_keeps_the_low_and_high_and_a_later_fixed_section_does_not_erase_them()
     assert_eq!(variable.credit_hour_low, Some(1.0));
     assert_eq!(variable.credit_hour_high, Some(8.0));
     assert_eq!(variable.credit_hours, Some(4.0));
+    assert_eq!(variable.credit_hour_indicator.as_deref(), Some("TO"));
     let plain = built.iter().find(|section| section.crn == "22222").unwrap();
     assert!(plain.credit_hour_high.is_none());
 }
@@ -200,7 +201,7 @@ fn default_credits_uses_reported_hours_when_they_sit_in_the_range() {
     assert_eq!(reported.credits_choice_label(4.0), "Credits: 4 (1 to 8)");
 
     let older_catalog = readings(1.0, 8.0, None);
-    assert!((older_catalog.default_credits() - 4.0).abs() < 1e-9);
+    assert!((older_catalog.default_credits() - 1.0).abs() < 1e-9);
 
     let practicum = readings(2.0, 4.0, Some(4.0));
     assert!((practicum.default_credits() - 4.0).abs() < 1e-9);

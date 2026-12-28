@@ -1699,6 +1699,7 @@ fn section_from_seat(crn: &str, key: &CourseKey, seat: &LiveSeat) -> CourseSecti
         credit_hours: None,
         credit_hour_low: None,
         credit_hour_high: None,
+        credit_hour_indicator: None,
         restrictions: None,
     }
 }
@@ -2362,6 +2363,7 @@ mod tests {
             credit_hours: None,
             credit_hour_low: None,
             credit_hour_high: None,
+            credit_hour_indicator: None,
             restrictions: None,
         }
     }
