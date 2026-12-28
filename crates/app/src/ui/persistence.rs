@@ -20,21 +20,22 @@ pub(super) fn load_startup(
     let mut data = stamp.baseline.clone();
     let mut pulled = false;
     let mut folder_sync = store::FolderSync::default();
-    if warning.is_none() {
-        match folder_sync.pull(dir, &data, &stamp) {
-            Ok(Some(imported)) => {
-                data = imported;
-                pulled = true;
-            }
-            Ok(None) if folder_sync.needs_reconnect(&data) => {
-                warning =
-                    Some("Kept your local changes. Turn folder sync off and back on to merge.");
-            }
-            Ok(None) => {}
-            Err(_) => {
-                warning =
-                    Some("Cannot load folder sync data. Check the folder and reconnect to merge.")
-            }
+    if warning.is_some() {
+        // A recovery copy is for display only. Keep the repair instructions
+        // and skip automatic edits until the primary file can be loaded.
+        return (data, stamp, folder_sync, warning);
+    }
+    match folder_sync.pull(dir, &data, &stamp) {
+        Ok(Some(imported)) => {
+            data = imported;
+            pulled = true;
+        }
+        Ok(None) if folder_sync.needs_reconnect(&data) => {
+            warning = Some("Kept your local changes. Turn folder sync off and back on to merge.");
+        }
+        Ok(None) => {}
+        Err(_) => {
+            warning = Some("Cannot load folder sync data. Check the folder and reconnect to merge.")
         }
     }
     if data.preferences.selected_term_code.is_none() {
@@ -205,6 +206,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("termorganize-ui-{}", Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn startup_credit_clamp_preserves_the_backup_and_repair_warning() {
+        let dir = test_dir();
+        let course: Course = serde_json::from_value(serde_json::json!({
+            "subject": "CS", "number": "8982", "title": "Readings",
+            "minCredits": 2, "maxCredits": 6
+        }))
+        .unwrap();
+        let mut data = UserData::default();
+        let mut plan = DegreePlan::default();
+        plan.completed
+            .push(DegreePlanCourse::catalog(course.key(), "Readings", 8.0));
+        data.add_degree_plan(plan);
+        store::save_user(&dir, &data).unwrap();
+        let primary = dir.join("user.json");
+        let backup = dir.join("user.json.bak");
+        fs::rename(&primary, &backup).unwrap();
+        let original = fs::read(&backup).unwrap();
+        fs::write(&primary, "{").unwrap();
+
+        let (loaded, stamp, _, warning) = load_startup(&dir, "202710", &[course]);
+        let message = warning.unwrap();
+        assert!(message.contains("user.json.bak"), "{message}");
+        assert!(message.contains("repaired"), "{message}");
+        assert_eq!(loaded, stamp.baseline);
+        assert_eq!(loaded.degree_plans[0].completed[0].credits, 8.0);
+        assert_eq!(fs::read(&primary).unwrap(), b"{");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
