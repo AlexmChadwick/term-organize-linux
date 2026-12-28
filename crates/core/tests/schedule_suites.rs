@@ -3789,6 +3789,48 @@ fn optionalCoursesFillInWhenTheyFit() {
 }
 
 #[test]
+fn a_pruned_branch_restores_all_required_section_masks() {
+    let courses = [
+        req(
+            "CS",
+            "1000",
+            vec![
+                sec("blocked", "CS", "1000", &[1, 2], 9.0, 10.0),
+                sec("free", "CS", "1000", &[3], 9.0, 10.0),
+            ],
+        ),
+        req(
+            "CS",
+            "2000",
+            vec![
+                sec("B1", "CS", "2000", &[1], 9.0, 10.0),
+                sec("B2", "CS", "2000", &[4], 9.0, 10.0),
+            ],
+        ),
+        req(
+            "CS",
+            "3000",
+            vec![
+                sec("C1", "CS", "3000", &[2], 9.0, 10.0),
+                sec("C2", "CS", "3000", &[2], 9.0, 10.0),
+            ],
+        ),
+    ];
+    // The first section removes B1 before it eliminates both C sections.
+    let result = generate(&courses, &Default::default());
+    assert_eq!(result.total_found, 4);
+    expect_order(
+        &result,
+        &[
+            &["free", "B1", "C1"],
+            &["free", "B1", "C2"],
+            &["free", "B2", "C1"],
+            &["free", "B2", "C2"],
+        ],
+    );
+}
+
+#[test]
 fn skipped_optional_courses_and_top_results_span_multiple_mask_words() {
     let sections = (0..65)
         .map(|i| {
