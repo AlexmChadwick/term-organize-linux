@@ -9,14 +9,16 @@ use std::time::Duration;
 use termorganize_core::banner::{self, BannerClient};
 use termorganize_core::course_info::CourseInfo;
 use termorganize_core::course_page;
-use termorganize_core::degree_audit::{AuditStatus, DegreeAudit, DegreeCourseAttributes};
+use termorganize_core::degree_audit::{AuditStatus, DegreeAudit, DegreeCourseAttributes, NoteKind};
 use termorganize_core::degree_format;
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::legal;
 use termorganize_core::links::AppLink;
 use termorganize_core::model::*;
 use termorganize_core::nl;
+use termorganize_core::nupath::{AttributeLookup, AttributeRepository};
 use termorganize_core::offering::OfferingHistory;
+use termorganize_core::petition::{self, DegreePetitionQuestion};
 use termorganize_core::planlogic::{self, PrereqStatus};
 use termorganize_core::professors;
 use termorganize_core::program_parser;
@@ -67,6 +69,8 @@ struct State {
     catalog_path: String,
     offering: OfferingHistory,
     course_notes: HashMap<CourseKey, CourseInfo>,
+    attribute_lookups: HashMap<CourseKey, AttributeLookup>,
+    loading_attributes: bool,
     term_codes: Vec<String>,
     term_labels: Vec<String>,
     /// Unordered pair ids the student turned down, newest last. Same store as the Mac prompt.
@@ -206,6 +210,44 @@ fn install_actions(app: &adw::Application) {
     app.set_menubar(Some(&menu));
 }
 
+fn initial_state(
+    index: CatalogIndex,
+    data: UserData,
+    stamp: store::FileStamp,
+    dismissed_pairs: Vec<String>,
+) -> State {
+    State {
+        index,
+        data,
+        area: 0,
+        query: String::new(),
+        filters: SearchFilters::default(),
+        sort: SearchSort::Relevance,
+        course: None,
+        professor: None,
+        subject: None,
+        plan: None,
+        degree: None,
+        generated: vec![],
+        picked: 0,
+        nl: String::new(),
+        room_day: 3,
+        room_query: String::new(),
+        room_date: "2026-09-16".into(),
+        requirements: HashMap::new(),
+        catalog_path: termorganize_core::banner::DEFAULT_CATALOG_PATH.into(),
+        offering: OfferingHistory::empty(),
+        course_notes: HashMap::new(),
+        attribute_lookups: HashMap::new(),
+        loading_attributes: false,
+        term_codes: vec![],
+        term_labels: vec![],
+        dismissed_pairs,
+        missing_watch: HashSet::new(),
+        stamp,
+    }
+}
+
 fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let Some(index) = load_index() else {
         let window = adw::ApplicationWindow::builder()
@@ -247,34 +289,12 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
-    let state = Rc::new(RefCell::new(State {
+    let state = Rc::new(RefCell::new(initial_state(
         index,
         data,
-        area: 0,
-        query: String::new(),
-        filters: SearchFilters::default(),
-        sort: SearchSort::Relevance,
-        course: None,
-        professor: None,
-        subject: None,
-        plan: None,
-        degree: None,
-        generated: vec![],
-        picked: 0,
-        nl: String::new(),
-        room_day: 3,
-        room_query: String::new(),
-        room_date: "2026-09-16".into(),
-        requirements: HashMap::new(),
-        catalog_path: termorganize_core::banner::DEFAULT_CATALOG_PATH.into(),
-        offering: OfferingHistory::empty(),
-        course_notes: HashMap::new(),
-        term_codes: vec![],
-        term_labels: vec![],
-        dismissed_pairs: gap::load_dismissed(),
-        missing_watch: HashSet::new(),
         stamp,
-    }));
+        gap::load_dismissed(),
+    )));
     load_saved_requirements(&state);
 
     let sidebar = gtk::ListBox::new();
@@ -2631,7 +2651,11 @@ fn current_plan_id(state: &State) -> Option<Uuid> {
 }
 
 fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let snap = degree_snapshot(shell);
+    let snap = {
+        let shell_ref = shell.borrow();
+        let state = shell_ref.state.borrow();
+        degree_snapshot(&state)
+    };
     if let Some(id) = snap.id {
         if shell.borrow().state.borrow().degree != Some(id) {
             shell.borrow().state.borrow_mut().degree = Some(id);
@@ -2726,6 +2750,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         paned.set_end_child(Some(&main));
         return paned.upcast();
     }
+    gap::load_degree_data(shell, &snap.audit.loading);
     let tools = wrapping_box();
     for (label, which) in [
         ("Add semester", 0),
@@ -2770,11 +2795,12 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     catalog.add(&path);
     main.append(&catalog);
-    if !snap.audit.is_empty() {
+    if !snap.audit.lines.is_empty() {
         let group = adw::PreferencesGroup::new();
         group.set_title("Requirements");
-        for line in &snap.audit {
+        for line in &snap.audit.lines {
             let row = adw::ActionRow::new();
+            row.set_use_markup(false);
             row.set_title(line);
             row.set_title_lines(3);
             group.add(&row);
@@ -2782,7 +2808,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         main.append(&group);
     }
     main.append(&gap::equivalence_section(shell));
-    main.append(&gap::petition_section(shell));
+    main.append(&gap::petition_section(shell, &snap.audit));
     main.append(&heading_label("Semesters"));
     main.append(&gap::semester_section(shell));
     let add = gtk::Entry::builder()
@@ -2815,20 +2841,18 @@ struct DegreeSnap {
     title: String,
     totals: String,
     checks: Vec<String>,
-    audit: Vec<String>,
+    audit: AuditSnap,
     catalog_path: String,
 }
 
-fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
-    let shell_ref = shell.borrow();
-    let state = shell_ref.state.borrow();
+fn degree_snapshot(state: &State) -> DegreeSnap {
     let plans = state
         .data
         .degree_plans
         .iter()
         .map(|p| (p.id, p.name.clone()))
         .collect::<Vec<_>>();
-    let id = active_degree_id(&state);
+    let id = active_degree_id(state);
     let Some(plan) = id.and_then(|id| state.data.degree_plans.iter().find(|p| p.id == id)) else {
         return DegreeSnap {
             plans,
@@ -2836,7 +2860,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
             title: String::new(),
             totals: String::new(),
             checks: vec![],
-            audit: vec![],
+            audit: AuditSnap::default(),
             catalog_path: state.catalog_path.clone(),
         };
     };
@@ -2874,46 +2898,18 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
             }
         }
     }
-    let mut audit_lines = Vec::new();
-    if let Some(requirements) = state.requirements.get(&plan.id) {
-        let audit = DegreeAudit::run(
-            plan,
-            requirements,
-            &equivalences,
-            &DegreeCourseAttributes::none(),
-        );
-        audit_lines.push(format!(
-            "{}/{} requirements met · {:.0} completed hours, {:.0} planned",
-            audit.satisfied_count(),
-            audit.total_count(),
-            audit.completed_hours,
-            audit.planned_hours
-        ));
-        if let Some(hours) = audit.required_hours {
-            audit_lines.push(format!("Catalog asks for {hours:.0} total semester hours"));
-        }
-        for rule in audit
-            .rule_results()
-            .into_iter()
-            .filter(|r| r.status == AuditStatus::Missing || r.status == AuditStatus::Partial)
-            .take(8)
-        {
-            audit_lines.push(format!("{:?} · {}", rule.status, rule.rule.label));
-        }
-        for note in audit.note_checks.iter().take(4) {
-            audit_lines.push(format!("{:?} · {}", note.status, note.note));
-        }
-        for sub in audit.unmatched_substitutions.iter().take(4) {
-            audit_lines.push(format!(
-                "Petition not matched: {}",
-                if sub.rule_title.is_empty() {
-                    &sub.rule_id
-                } else {
-                    &sub.rule_title
-                }
-            ));
-        }
-    }
+    let audit = state
+        .requirements
+        .get(&plan.id)
+        .map_or_else(AuditSnap::default, |requirements| {
+            audit_snapshot(
+                plan,
+                requirements,
+                &equivalences,
+                &state.index,
+                &state.attribute_lookups,
+            )
+        });
     DegreeSnap {
         plans,
         id: Some(plan.id),
@@ -2924,8 +2920,103 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
             plan.planned_credits()
         ),
         checks,
-        audit: audit_lines,
+        audit,
         catalog_path: state.catalog_path.clone(),
+    }
+}
+
+#[derive(Default)]
+struct AuditSnap {
+    lines: Vec<String>,
+    questions: Vec<DegreePetitionQuestion>,
+    misses: Vec<String>,
+    loading: HashSet<CourseKey>,
+}
+
+fn audit_snapshot(
+    plan: &DegreePlan,
+    requirements: &ProgramRequirements,
+    equivalences: &CourseEquivalences,
+    index: &CatalogIndex,
+    lookups: &HashMap<CourseKey, AttributeLookup>,
+) -> AuditSnap {
+    let keys = gap::plan_keys(plan).into_iter().collect();
+    let mut attributes = DegreeCourseAttributes::default();
+    for key in equivalences.expand(&keys) {
+        // Current catalog data wins even after a live course refresh.
+        let paths = if let Some(course) = index.course(&key) {
+            course.nupaths().into_iter().collect()
+        } else {
+            match lookups.get(&key) {
+                Some(AttributeLookup::Found { codes, .. }) => NuPath::ALL
+                    .into_iter()
+                    .filter(|path| codes.contains(path.code()))
+                    .collect(),
+                Some(AttributeLookup::NotFound | AttributeLookup::Failed) => continue,
+                None => {
+                    attributes.loading.insert(key);
+                    continue;
+                }
+            }
+        };
+        attributes.nupaths.insert(key, paths);
+    }
+    let audit = DegreeAudit::run(plan, requirements, equivalences, &attributes);
+    let mut lines = vec![format!(
+        "{}/{} requirements met · {:.0} completed hours, {:.0} planned",
+        audit.satisfied_count(),
+        audit.total_count(),
+        audit.completed_hours,
+        audit.planned_hours
+    )];
+    if let Some(hours) = audit.required_hours {
+        lines.push(format!("Catalog asks for {hours:.0} total semester hours"));
+    }
+    for rule in audit
+        .rule_results()
+        .into_iter()
+        .filter(|r| r.status == AuditStatus::Missing || r.status == AuditStatus::Partial)
+        .take(8)
+    {
+        lines.push(format!("{:?} · {}", rule.status, rule.rule.label));
+    }
+    for note in &audit.note_checks {
+        if matches!(note.kind, NoteKind::Nupath) {
+            lines.push(format!("NUpath · {}", note.detail));
+            for item in &note.items {
+                let status = item.status.map_or("Unknown", petition::status_label);
+                lines.push(format!("{status} · {} · {}", item.title, item.detail));
+            }
+        } else {
+            lines.push(format!("{:?} · {}", note.status, note.note));
+        }
+    }
+    for sub in &audit.unmatched_substitutions {
+        lines.push(format!(
+            "Petition not matched: {}",
+            if sub.rule_title.is_empty() {
+                &sub.rule_id
+            } else {
+                &sub.rule_title
+            }
+        ));
+    }
+    let mut misses = Vec::new();
+    for result in audit.rule_results() {
+        for miss in audit.near_misses(result.id()) {
+            misses.push(format!(
+                "{} · {} · {}",
+                result.rule.display_label(),
+                miss.course.key,
+                miss.reason
+            ));
+        }
+    }
+    AuditSnap {
+        lines,
+        questions: petition::questions(plan, requirements, equivalences, Some(&audit)),
+        misses,
+        loading: attributes.loading,
     }
 }
 
@@ -5639,6 +5730,125 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod degree_tests {
+    use super::*;
+
+    fn state_with_plan(plan: DegreePlan) -> State {
+        let catalog = serde_json::from_value(serde_json::json!({
+            "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
+            "courses": [{"subject": "CS", "number": "4535", "title": "Practicum",
+                         "attributes": ["NCEX"]}],
+            "sections": [], "subjects": [], "attributes": [], "campuses": []
+        }))
+        .unwrap();
+        let mut state = initial_state(
+            CatalogIndex::build(catalog),
+            UserData::default(),
+            store::FileStamp::empty(),
+            vec![],
+        );
+        let requirements = serde_json::from_value(serde_json::json!({
+            "year": {"startYear": 2026}, "program": {"title": "Example", "path": "example/"},
+            "sections": [{"id": "notes", "title": "Degree checks", "notes": [
+                "Complete the NUpath requirements.",
+                "Integration Experience is satisfied through co-op."
+            ]}]
+        }))
+        .unwrap();
+        state.requirements.insert(plan.id, requirements);
+        state.data.degree_plans.push(plan);
+        state
+    }
+
+    #[test]
+    fn displayed_audit_counts_only_the_planned_experience_retake() {
+        let key = CourseKey::parse("CS 4535").unwrap();
+        let mut state = state_with_plan(DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(key.clone(), "Practicum", 0.0)],
+            ..DegreePlan::default()
+        });
+        let before = degree_snapshot(&state).audit;
+        assert!(before.loading.is_empty());
+        assert!(before.lines[0].starts_with("0/2 requirements met"));
+        assert!(before
+            .lines
+            .iter()
+            .any(|line| line.starts_with("Missing · Integration Experience (EX)")));
+        assert!(before
+            .lines
+            .iter()
+            .any(|line| line
+                .starts_with("Missing · Integration Experience is satisfied through co-op")));
+
+        let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+        term.courses
+            .push(DegreePlanCourse::catalog(key, "Practicum", 4.0));
+        state.data.degree_plans[0].terms.push(term);
+        let after = degree_snapshot(&state).audit;
+        assert!(after.lines[0].starts_with("1/2 requirements met"));
+        assert!(after.lines.iter().any(
+            |line| line.starts_with("Planned · Integration Experience (EX) · CS 4535 planned")
+        ));
+        assert!(after
+            .lines
+            .iter()
+            .any(|line| line
+                .starts_with("Planned · Integration Experience is satisfied through co-op")));
+    }
+
+    #[test]
+    fn displayed_audit_uses_resolved_equivalents_and_keeps_known_empty_answers() {
+        let old = CourseKey::parse("CS 4100").unwrap();
+        let new = CourseKey::parse("CS 4200").unwrap();
+        let mut state = state_with_plan(DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(old.clone(), "", 4.0)],
+            course_equivalences: vec![CourseEquivalence {
+                id: Uuid::new_v4(),
+                course: old.clone(),
+                counts_as: new.clone(),
+                note: String::new(),
+            }],
+            ..DegreePlan::default()
+        });
+        let pending = degree_snapshot(&state).audit;
+        assert_eq!(pending.loading, HashSet::from([old.clone(), new.clone()]));
+        assert!(pending
+            .lines
+            .iter()
+            .any(|line| line.starts_with("Unknown · Integration Experience (EX)")));
+        state
+            .attribute_lookups
+            .insert(old.clone(), AttributeLookup::NotFound);
+        state.attribute_lookups.insert(
+            new,
+            AttributeLookup::Found {
+                codes: HashSet::from(["NCEX".into()]),
+                term: "202610".into(),
+            },
+        );
+        let resolved = degree_snapshot(&state).audit;
+        assert!(resolved.loading.is_empty());
+        assert!(resolved
+            .lines
+            .iter()
+            .any(|line| line
+                .starts_with("Complete · Integration Experience (EX) · CS 4100 completed")));
+        state.attribute_lookups.insert(
+            old,
+            AttributeLookup::Found {
+                codes: HashSet::new(),
+                term: "202530".into(),
+            },
+        );
+        let direct = degree_snapshot(&state).audit;
+        assert!(direct
+            .lines
+            .iter()
+            .any(|line| line.starts_with("Missing · Integration Experience (EX)")));
+    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use termorganize_core::offering::{OfferingHistory, OfferingRepository, OfferingS
 use termorganize_core::outline::{
     GroupKind, ItemKind, PathContent, RequisiteItem, RequisiteLayout, RequisitePart,
 };
-use termorganize_core::petition::{self, CourseNumberChoice};
+use termorganize_core::petition::CourseNumberChoice;
 use termorganize_core::reorder;
 use termorganize_core::suggestions;
 
@@ -289,6 +289,7 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.course = None;
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
+        state.attribute_lookups.clear();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
         persist(&mut state);
@@ -1161,7 +1162,6 @@ struct SemesterSnap {
 }
 
 fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
-    ensure_local_offering(shell);
     let shell_ref = shell.borrow();
     let state = shell_ref.state.borrow();
     let Some(plan_id) = state
@@ -1263,37 +1263,88 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
     views
 }
 
-fn ensure_local_offering(shell: &Rc<RefCell<Shell>>) {
-    let ready = !shell
-        .borrow()
-        .state
-        .borrow()
-        .offering
-        .checked_terms
-        .is_empty();
-    if ready {
-        return;
-    }
+pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<CourseKey>) {
     let shell_ref = shell.borrow();
     let mut state = shell_ref.state.borrow_mut();
-    let keys = {
-        let Some(plan) = state
-            .degree
-            .filter(|id| state.data.degree_plans.iter().any(|plan| plan.id == *id))
-            .or_else(|| state.data.degree_plans.first().map(|plan| plan.id))
+    let need_attributes = !loading.is_empty() && !state.loading_attributes;
+    let history_keys = if state.offering.checked_terms.is_empty() {
+        active_degree_id(&state)
             .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
-        else {
-            return;
-        };
-        plan_keys(plan)
+            .map(plan_keys)
+            .unwrap_or_default()
+    } else {
+        vec![]
     };
-    if keys.is_empty() {
+    if history_keys.is_empty() && !need_attributes {
         return;
     }
-    state.offering = local_history(&state.index, &keys);
+    let indexes = termorganize_core::offering::indexes_for_history(&state.index);
+    if !history_keys.is_empty() {
+        state.offering = local_history(&indexes, &history_keys);
+    }
+    if !need_attributes {
+        return;
+    }
+
+    // One worker owns the attribute cache at a time. Publish local answers
+    // before asking Banner about courses absent from every loaded term.
+    state.loading_attributes = true;
+    let term = state.index.catalog.term.code.clone();
+    let keys: Vec<_> = loading.iter().cloned().collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut repo = AttributeRepository::new(BannerClient::default(), store::data_dir());
+        let local = repo.local_answers(&keys, &indexes);
+        let remaining: Vec<_> = keys
+            .into_iter()
+            .filter(|key| !local.contains_key(key))
+            .collect();
+        if !local.is_empty() && tx.send((local, remaining.is_empty())).is_err() {
+            return;
+        }
+        if !remaining.is_empty() {
+            let _ = tx.send((repo.lookup(&remaining, &indexes), true));
+        }
+    });
+    let shell = shell.clone();
+    let requested = loading.clone();
+    glib::timeout_add_local(Duration::from_millis(200), move || {
+        use std::sync::mpsc::TryRecvError;
+        let (answers, done) = match rx.try_recv() {
+            Ok(reply) => reply,
+            Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            Err(TryRecvError::Disconnected) => (HashMap::new(), true),
+        };
+        let redraw = {
+            let shell_ref = shell.borrow();
+            let mut state = shell_ref.state.borrow_mut();
+            state.loading_attributes = !done;
+            if state.index.catalog.term.code == term {
+                state.attribute_lookups.extend(answers);
+                if done {
+                    // A lost worker reply must not restart the request on every redraw.
+                    for key in &requested {
+                        state
+                            .attribute_lookups
+                            .entry(key.clone())
+                            .or_insert(AttributeLookup::Failed);
+                    }
+                }
+            }
+            state.area == 6
+        };
+        if redraw {
+            refresh(&shell);
+        }
+        if done {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
 }
 
-fn plan_keys(plan: &DegreePlan) -> Vec<CourseKey> {
+pub(super) fn plan_keys(plan: &DegreePlan) -> Vec<CourseKey> {
     let mut keys = Vec::new();
     for course in plan
         .completed
@@ -1309,8 +1360,7 @@ fn plan_keys(plan: &DegreePlan) -> Vec<CourseKey> {
     keys
 }
 
-fn local_history(index: &CatalogIndex, keys: &[CourseKey]) -> OfferingHistory {
-    let indexes = termorganize_core::offering::indexes_for_history(index);
+fn local_history(indexes: &[CatalogIndex], keys: &[CourseKey]) -> OfferingHistory {
     let terms = indexes
         .iter()
         .map(|index| index.catalog.term.clone())
@@ -1320,7 +1370,7 @@ fn local_history(index: &CatalogIndex, keys: &[CourseKey]) -> OfferingHistory {
         store::data_dir().join("offering-history.json"),
         now_secs(),
     );
-    repo.history(keys, &indexes)
+    repo.history(keys, indexes)
 }
 
 fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
@@ -1386,6 +1436,9 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
                 state.offering = history;
+                state
+                    .attribute_lookups
+                    .retain(|_, result| *result != AttributeLookup::Failed);
                 for (key, info) in notes {
                     state.course_notes.insert(key, info);
                 }
@@ -1651,44 +1704,10 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
     refresh(shell);
 }
 
-pub fn petition_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
+pub(super) fn petition_section(shell: &Rc<RefCell<Shell>>, audit: &AuditSnap) -> gtk::Widget {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    let (questions, misses) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        let Some(plan) = state
-            .degree
-            .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
-            .or_else(|| state.data.degree_plans.first())
-        else {
-            return root.upcast();
-        };
-        let Some(requirements) = state.requirements.get(&plan.id) else {
-            return root.upcast();
-        };
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-            &CourseEquivalences::from_declarations(&plan.course_equivalences),
-        );
-        let questions = petition::questions(plan, requirements, &equivalences, None);
-        let audit = DegreeAudit::run(
-            plan,
-            requirements,
-            &equivalences,
-            &DegreeCourseAttributes::none(),
-        );
-        let mut misses = Vec::new();
-        for result in audit.rule_results() {
-            for miss in audit.near_misses(&result.rule.id) {
-                misses.push(format!(
-                    "{} · {} · {}",
-                    result.rule.display_label(),
-                    miss.course.key,
-                    miss.reason
-                ));
-            }
-        }
-        (questions, misses)
-    };
+    let questions = &audit.questions;
+    let misses = &audit.misses;
     if questions.is_empty() && misses.is_empty() {
         return root.upcast();
     }
@@ -1696,7 +1715,7 @@ pub fn petition_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         root.append(&heading_label("Petition questions"));
         root.append(&dim_label("A petition copied a requirement that has a course-number minimum. Say whether that minimum still applies."));
         for question in questions {
-            root.append(&petition_card(shell, &question));
+            root.append(&petition_card(shell, question));
         }
     }
     if !misses.is_empty() {
