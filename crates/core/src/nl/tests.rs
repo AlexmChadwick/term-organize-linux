@@ -297,6 +297,63 @@ fn clock_tokens_are_consumed_before_inferring_the_hour() {
 }
 
 #[test]
+fn malformed_clocks_do_not_supply_partial_limits_or_blocks() {
+    let base = existing_survey();
+    for text in [
+        "Done by 5/30",
+        "Done by 5 pm/30",
+        "Nothing before 10/15",
+        "Work Tuesdays 6-8/30",
+        "Work Tuesdays 6-8 p.m./30",
+        "Work Tuesdays 6/30-8pm",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.filled_count(), 1, "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+}
+
+#[test]
+fn trailing_pm_can_finish_a_shift_anywhere_in_the_five_oclock_hour() {
+    let base = existing_survey();
+    for (text, start, end) in [
+        ("Work Tuesdays 9-5pm", 540, 1020),
+        ("Work Tuesdays 9-5:30pm", 540, 1050),
+        ("Work Tuesdays 9:15-5:59pm", 555, 1079),
+        ("Work Tuesdays 6-8pm", 1080, 1200),
+    ] {
+        let draft = interpret(&format!("{text}, I need lunch")).unwrap();
+        let p = draft.applied(&base);
+        assert!(p.lunch.is_some());
+        assert_eq!(p.blocked_times.len(), 2, "{text}");
+        let block = &p.blocked_times[1];
+        assert_eq!(block.days, DaySet::TUESDAY);
+        assert_eq!((block.start, block.end), (start, end), "{text}");
+    }
+}
+
+#[test]
+fn direct_drafts_repair_equal_morning_endpoints_like_swift() {
+    let draft = PreferencesDraft {
+        blocked_times: Some(vec![DraftBlock {
+            label: "Work".into(),
+            days: vec![DraftWeekday::Tuesday],
+            start: "06:00".into(),
+            end: "06:00".into(),
+        }]),
+        ..Default::default()
+    };
+    let p = draft.applied(&existing_survey());
+    assert_eq!(p.blocked_times.len(), 2);
+    let block = &p.blocked_times[1];
+    assert_eq!((block.start, block.end), (360, 1080));
+}
+
+#[test]
 fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
     let base = existing_survey();
     for text in [
@@ -307,6 +364,7 @@ fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
         "Work Mondays 6-6",
         "Work Mondays 8-6",
         "Work Mondays 6am-6am",
+        "Work Mondays 06:00-06:00",
         "Work Mondays 8pm-6pm",
         "Work Mondays 18:00-08:00",
         "Work Mondays 6-8:xx",
