@@ -28,7 +28,7 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Seats and waitlist.** Section rows show available seats and the number of people waiting. For example, `4 of 40 open · Waitlist 0/10` means four seats are open and nobody is waiting. A queue takes priority over spare seats, so `0 of 40 open · Waitlist 2/10` counts as closed for search, scheduling, and seat alerts. If Banner omits the waitlist capacity, the row shows just the queue length when someone is waiting.
 
-**CPS restriction.** When loaded restrictions limit every known section to College of Professional Studies students, the course says "Restricted to CPS (College of Professional Studies) students". A mix says "Some sections are CPS only". A CPS-only section repeats the longer note. Restrictions that have not been loaded stay blank.
+**CPS restriction.** When every section has loaded restrictions and they all limit enrollment to College of Professional Studies students, the course says "Restricted to CPS (College of Professional Studies) students". If some sections are CPS-only and others are unrestricted or still unknown, the course says "Some sections are CPS only". A CPS-only section repeats the longer note. Restrictions that have not been loaded stay blank.
 
 **Variable credits.** A course whose low and high credit values differ is variable credit. Search shows the range. On a schedule row and on a degree-plan semester, that course has a whole-number stepper labeled like `Credits: 4 (1 to 8)`. The value stays inside the catalog range.
 
