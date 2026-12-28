@@ -117,7 +117,7 @@ Newest term first.
 
 `level` is `all` (the default), `undergrad`, or `grad`. Undergrad is a course number below 5000. Grad is 5000 and up. It combines with the other filters, including the requisite filters.
 
-Each course includes `cps_only`: `true` when every section with loaded restrictions is CPS-only, `false` when a loaded section is not, and `null` when no section has loaded restrictions yet. The same field is on each section. `null` means the restriction page has not been cached with the catalog.
+Each course includes `cps_only`: `true` when every section has loaded restrictions and is CPS-only, `false` when a loaded section is not, and `null` when the course restriction is still unknown. The same field is on each section. `null` means the restriction page has not been cached with the catalog.
 
 ```json
 {

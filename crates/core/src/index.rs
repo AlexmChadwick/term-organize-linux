@@ -165,16 +165,19 @@ impl CatalogIndex {
             .iter()
             .map(|s| (s.code.clone(), s.clone()))
             .collect();
-        let mut counts: HashMap<String, i32> = HashMap::new();
-        for course in &catalog.courses {
-            *counts.entry(course.subject.clone()).or_default() += 1;
-        }
-        let mut active_subjects: Vec<Subject> = subjects_by_code
-            .values()
-            .filter(|s| counts.contains_key(&s.code))
-            .cloned()
+        let active_codes: BTreeSet<_> = catalog.courses.iter().map(|c| &c.subject).collect();
+        let active_subjects = active_codes
+            .into_iter()
+            .map(|code| {
+                subjects_by_code
+                    .get(code)
+                    .cloned()
+                    .unwrap_or_else(|| Subject {
+                        code: code.clone(),
+                        name: code.clone(),
+                    })
+            })
             .collect();
-        active_subjects.sort_by(|a, b| a.code.cmp(&b.code));
         let mut instructor_map: BTreeMap<String, InstructorSummary> = BTreeMap::new();
         for section in &catalog.sections {
             if let Some(list) = &section.instructors {
@@ -188,6 +191,9 @@ impl CatalogIndex {
                             course_keys: vec![],
                         }
                     });
+                    if entry.email.is_none() {
+                        entry.email.clone_from(&ins.email);
+                    }
                     entry.crns.push(section.crn.clone());
                     let key = section.course_key();
                     if !entry.course_keys.contains(&key) {
@@ -196,7 +202,12 @@ impl CatalogIndex {
                 }
             }
         }
-        let instructors: Vec<_> = instructor_map.into_values().collect();
+        let mut instructors: Vec<_> = instructor_map.into_values().collect();
+        for instructor in &mut instructors {
+            instructor.course_keys.sort();
+        }
+        // Search takes the first eight matches from this directory.
+        instructors.sort_by(|a, b| natural_cmp(&a.display_name, &b.display_name));
         let mut campus_count: HashMap<String, i32> = HashMap::new();
         let mut type_count: HashMap<String, i32> = HashMap::new();
         for section in &catalog.sections {
@@ -224,6 +235,7 @@ impl CatalogIndex {
                 .map(|s| s.instructor_names.clone())
                 .unwrap_or_default();
             let titles: Vec<String> = sections
+                .filter(|_| course.special_topics)
                 .map(|ss| ss.iter().map(|s| s.title.clone()).collect())
                 .unwrap_or_default();
             documents.push(SearchDocument::build(
