@@ -1,5 +1,20 @@
 //! Present errors where the user is working, without taking keyboard focus.
 use super::*;
+use std::collections::VecDeque;
+
+// Each overlay owns its toasts. Keep their order without extending their lives.
+pub(super) type Notices = RefCell<VecDeque<glib::WeakRef<adw::Toast>>>;
+
+fn enqueue<T>(pending: &mut VecDeque<T>, notice: T, error: bool) -> Option<T> {
+    if error {
+        let interrupted = pending.pop_front();
+        pending.push_front(notice);
+        interrupted
+    } else {
+        pending.push_back(notice);
+        None
+    }
+}
 
 fn needs_announcement(version: (u32, u32)) -> bool {
     // AdwToastOverlay announces each visible toast itself starting in 1.6.
@@ -22,16 +37,20 @@ impl Shell {
         }
         let toast = adw::Toast::builder().title(text).use_markup(false).build();
         if error {
-            // A high priority toast otherwise interrupts the old error and
-            // replays its now stale announcement after the new one expires.
-            if let Some(previous) = self.last_error.upgrade() {
-                previous.dismiss();
-            }
-            self.last_error.set(Some(&toast));
             toast.set_priority(adw::ToastPriority::High);
             toast.set_timeout(6);
         }
         let parent = self.dialog_parent();
+        let settings = parent.downcast_ref::<adw::PreferencesWindow>();
+        let interrupted = {
+            let mut pending = if settings.is_some() {
+                self.preferences_notices.borrow_mut()
+            } else {
+                self.notices.borrow_mut()
+            };
+            pending.retain(|notice| notice.upgrade().is_some());
+            enqueue(&mut pending, toast.downgrade(), error)
+        };
         if needs_announcement((adw::major_version(), adw::minor_version())) {
             parent.announce(
                 text,
@@ -42,10 +61,15 @@ impl Shell {
                 },
             );
         }
-        if let Some(settings) = parent.downcast_ref::<adw::PreferencesWindow>() {
+        if let Some(settings) = settings {
             settings.add_toast(toast);
         } else {
             self.toast.add_toast(toast);
+        }
+        // A high priority toast pauses the visible one. Dismiss it only once
+        // the error is showing, so queued notices stay put and nothing replays.
+        if let Some(previous) = interrupted.and_then(|notice| notice.upgrade()) {
+            previous.dismiss();
         }
     }
 
@@ -153,6 +177,19 @@ pub(super) fn parse_backup(text: &str) -> Option<UserData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_replace_only_the_visible_notice_without_replaying_it() {
+        let mut notices = VecDeque::new();
+        assert_eq!(enqueue(&mut notices, "Saved", false), None);
+        assert_eq!(enqueue(&mut notices, "Seat alert", false), None);
+        assert_eq!(enqueue(&mut notices, "Invalid time", true), Some("Saved"));
+        assert_eq!(
+            enqueue(&mut notices, "Invalid code", true),
+            Some("Invalid time")
+        );
+        assert_eq!(notices, ["Invalid code", "Seat alert"]);
+    }
 
     #[test]
     fn only_announce_toasts_manually_on_older_adwaita() {
