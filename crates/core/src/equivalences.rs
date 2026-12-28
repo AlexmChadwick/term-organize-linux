@@ -104,10 +104,13 @@ impl CourseEquivalences {
             .collect()
     }
     pub fn group_of(&self, key: &CourseKey) -> Vec<CourseKey> {
+        self.group_slice(key).to_vec()
+    }
+    pub(crate) fn group_slice<'a>(&'a self, key: &'a CourseKey) -> &'a [CourseKey] {
         if let Some(i) = self.index.get(key) {
-            self.groups[*i].clone()
+            &self.groups[*i]
         } else {
-            vec![key.clone()]
+            std::slice::from_ref(key)
         }
     }
     pub fn are_equivalent(&self, a: &CourseKey, b: &CourseKey) -> bool {
