@@ -20,7 +20,10 @@ pub use section::*;
 pub use term::*;
 pub use user::*;
 
+use icu_collator::{preferences::CollationNumericOrdering, CollatorBorrowed, CollatorPreferences};
+use icu_locale_core::Locale;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,42 +74,28 @@ pub(crate) fn lowercase_nfc(text: &str) -> String {
         .into_owned()
 }
 
-/// Finder-like ordering: case-insensitive, digit runs compared as numbers.
+/// Follow Linux locale precedence and convert names like en_US.UTF-8 to ICU locales.
+fn collation_locale() -> Locale {
+    ["LC_ALL", "LC_COLLATE", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .and_then(|value| {
+            let name = value.split(['.', '@']).next()?;
+            name.replace('_', "-").parse().ok()
+        })
+        .unwrap_or(Locale::UNKNOWN)
+}
+
+/// Locale-aware display order with decimal digit runs compared as numbers.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let ac: Vec<char> = a.chars().flat_map(|c| c.to_lowercase()).collect();
-    let bc: Vec<char> = b.chars().flat_map(|c| c.to_lowercase()).collect();
-    let (mut i, mut j) = (0, 0);
-    while i < ac.len() && j < bc.len() {
-        if ac[i].is_ascii_digit() && bc[j].is_ascii_digit() {
-            let mut an = 0u64;
-            let mut bn = 0u64;
-            while i < ac.len() && ac[i].is_ascii_digit() {
-                an = an
-                    .saturating_mul(10)
-                    .saturating_add((ac[i] as u8 - b'0') as u64);
-                i += 1;
-            }
-            while j < bc.len() && bc[j].is_ascii_digit() {
-                bn = bn
-                    .saturating_mul(10)
-                    .saturating_add((bc[j] as u8 - b'0') as u64);
-                j += 1;
-            }
-            match an.cmp(&bn) {
-                std::cmp::Ordering::Equal => {}
-                other => return other,
-            }
-        } else {
-            match ac[i].cmp(&bc[j]) {
-                std::cmp::Ordering::Equal => {
-                    i += 1;
-                    j += 1;
-                }
-                other => return other,
-            }
-        }
-    }
-    ac.len().cmp(&bc.len())
+    static COLLATOR: LazyLock<CollatorBorrowed<'static>> = LazyLock::new(|| {
+        let mut prefs = CollatorPreferences::from(collation_locale());
+        prefs.numeric_ordering = Some(CollationNumericOrdering::True);
+        CollatorBorrowed::try_new(prefs, Default::default())
+            .expect("compiled ICU collation data includes the root locale")
+    });
+    COLLATOR.compare(a, b)
 }
 
 pub fn list_join(items: &[String]) -> String {

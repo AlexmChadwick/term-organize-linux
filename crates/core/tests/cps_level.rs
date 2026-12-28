@@ -66,15 +66,37 @@ fn cps_detection_uses_must_lists_only() {
     assert!(!is_cps_only(&mixed));
 
     assert!(is_cps_only(&enrollment_restrictions(CPS_COLLEGE).unwrap()));
-    assert!(is_cps_only(
-        &enrollment_restrictions(CPS_COLLEGE_SHORT).unwrap()
-    ));
     let cannot = enrollment_restrictions(CANNOT_ONLY).unwrap();
     assert!(cannot
         .iter()
         .all(|item| item.kind == RestrictionKind::Cannot));
     assert!(!is_cps_only(&cannot));
     assert!(enrollment_restrictions("<p>Banner is down</p>").is_none());
+}
+
+#[test]
+fn abbreviated_college_does_not_trigger_a_cps_warning() {
+    let restrictions = enrollment_restrictions(CPS_COLLEGE_SHORT).unwrap();
+    assert_eq!(restrictions[0].values, ["Coll of Prof Studies(CPS)"]);
+    assert!(!is_cps_only(&restrictions));
+
+    let only_section = section("1", Some(restrictions));
+    let flag = only_section.cps_only();
+    assert_eq!(flag, Some(false));
+    assert_eq!(course_cps_only([flag]), Some(false));
+    assert_eq!(cps_note([flag]), None);
+}
+
+#[test]
+fn restriction_blocks_keep_must_and_cannot_values_separate() {
+    let lists = enrollment_restrictions(
+        "<h3>Must be enrolled in one of the following Colleges</h3><li>CPS</li>\
+         <div>Cannot be enrolled in one of the following Levels:</div><div>Graduate</div>",
+    )
+    .unwrap();
+    assert_eq!(lists.len(), 2);
+    assert!(is_cps_only(&lists));
+    assert_eq!(lists[1].kind, RestrictionKind::Cannot);
 }
 
 #[test]
@@ -118,13 +140,10 @@ fn course_note_is_all_some_or_nothing() {
     let partial = [section("1", cps), section("2", None)];
     assert_eq!(
         cps_note(partial.iter().map(|s| s.cps_only())),
-        Some(CPS_ONLY_NOTE)
+        Some(CPS_SOME_NOTE)
     );
     assert_eq!(partial[1].cps_only(), None);
-    assert_eq!(
-        course_cps_only(partial.iter().map(|s| s.cps_only())),
-        Some(true)
-    );
+    assert_eq!(course_cps_only(partial.iter().map(|s| s.cps_only())), None);
 
     let unknown = [section("1", None), section("2", None)];
     assert_eq!(cps_note(unknown.iter().map(|s| s.cps_only())), None);

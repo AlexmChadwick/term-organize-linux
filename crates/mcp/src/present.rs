@@ -114,6 +114,39 @@ pub fn section_json(section: &CourseSection) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termorganize_core::banner::enrollment_restrictions;
+
+    #[test]
+    fn cps_flags_distinguish_an_empty_restrictions_fragment_from_an_error() {
+        let course: Course = serde_json::from_value(json!({
+            "subject": "CS", "number": "1000", "title": "Seminar"
+        }))
+        .unwrap();
+        let section = |crn: &str, html: &str| -> CourseSection {
+            serde_json::from_value(json!({
+                "subject": "CS", "number": "1000", "crn": crn,
+                "restrictions": enrollment_restrictions(html)
+            }))
+            .unwrap()
+        };
+        let cps = section(
+            "10001",
+            "<p>Must be enrolled in one of the following Colleges:</p><p>CPS</p>",
+        );
+        assert_eq!(section_json(&cps)["cps_only"], true);
+        for (html, expected) in [
+            (
+                r#"<section aria-labelledby="restrictions"></section>"#,
+                json!(false),
+            ),
+            ("<html><h1>Request failed</h1></html>", Value::Null),
+        ] {
+            let other = section("10002", html);
+            assert_eq!(section_json(&other)["cps_only"], expected);
+            let course = course_json(&course, &[cps.clone(), other]);
+            assert_eq!(course["cps_only"], expected);
+        }
+    }
 
     #[test]
     fn section_json_reports_open_seats_and_the_waitlist() {
