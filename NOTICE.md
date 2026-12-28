@@ -101,11 +101,15 @@ descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sen
 
 ## Third-party software
 
-The Rust dependencies are listed in the crate manifests and pinned in `Cargo.lock`.
-The bundled catalog snapshots are LZFSE-compressed. The decoder is the vendored C library in
-`crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
-(`crates/core/vendor/lzfse/LICENSE`). HTTP uses the `ureq` crate. Neither is covered by the
-SearchNEU grant; both are separate third-party components.
+Native, Flatpak and AppImage installs include `share/termorganize/RUST-NOTICES.txt`
+under the install prefix. It lists the versions, attributions and license texts
+for the Rust crates used in the locked desktop build, including build dependencies.
+The installer reads these notices from the crate sources reported by Cargo.
+
+The bundled catalog snapshots use LZFSE compression. Apple's C library in
+`crates/core/vendor/lzfse` has its own BSD-style license. Packages include it as
+`share/termorganize/LZFSE-LICENSE.txt`. The Rust crates and LZFSE are separate
+third-party components outside the SearchNEU grant.
 
 The unofficial notice is unchanged: this program is not affiliated with, endorsed by, or
 sponsored by Northeastern University or Sandbox.

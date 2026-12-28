@@ -92,14 +92,12 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-`packaging/` has a `.desktop` file, a metainfo file, an icon, a GNOME Shell search-provider service, a seat-watch systemd user timer, and a Flatpak manifest. `packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage on this machine. For a per-user install, run these commands from the repository root with the default Cargo target directory. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service templates use `/usr/bin`, so the commands below adjust both executable paths.
+`packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage. All three layouts use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/RUST-NOTICES.txt` under the install prefix.
+
+For a per-user install, run these commands from the repository root. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The commands adjust the service templates to use that directory.
 
 ```bash
-cargo build --release --locked -p termorganize
-install -Dm755 target/release/termorganize ~/.local/bin/termorganize
-install -Dm644 data/catalog/term-*.catalog -t ~/.local/share/termorganize/catalog/
-install -Dm644 data/legal/LICENSE.txt NOTICE.md -t ~/.local/share/termorganize/
-install -Dm644 crates/core/vendor/lzfse/LICENSE ~/.local/share/termorganize/LZFSE-LICENSE.txt
+python3 packaging/install-app.py "$HOME/.local"
 install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/applications/org.termorganize.TermOrganize.desktop
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
