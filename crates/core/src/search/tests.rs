@@ -49,6 +49,21 @@ fn shorthand_respects_whole_words_subjects_and_code_prefixes() {
 }
 
 #[test]
+fn stop_words_still_supply_intro_and_title_bonuses() {
+    let index = catalog(
+        json!([{"subject":"CS", "number":"1000", "title":"The Art", "description":"and"}]),
+        json!([]),
+    );
+    // With only stop words, all must match, but a single title hit earns the bonus.
+    let hits = find(&index, "the and");
+    assert_eq!(hits.results[0].score, 40.0 + 6.0 + 25.0 - 0.1);
+    assert_eq!(hits.results[0].match_note, None);
+    assert!(find(&index, "the of").results.is_empty());
+    let hits = find(&index, "intro to art");
+    assert_eq!(hits.results[0].score, 40.0 + 25.0 + 15.0 - 0.1);
+}
+
+#[test]
 fn folding_and_fuzzy_limits_count_characters() {
     assert_eq!(
         normalize("Café & Cafe\u{301} Straße"),

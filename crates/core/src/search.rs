@@ -404,17 +404,19 @@ fn alias(word: &str) -> Option<&'static str> {
 }
 
 pub fn expand_aliases(normalized: &str, subjects: &HashSet<String>) -> String {
-    normalized
-        .split_whitespace()
-        .map(|w| {
-            if subjects.contains(&w.to_uppercase()) {
-                w.to_string()
-            } else {
-                alias(w).unwrap_or(w).to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    expand_aliases_with(normalized, |code| subjects.contains(code))
+}
+
+fn expand_aliases_with(normalized: &str, is_subject: impl Fn(&str) -> bool) -> String {
+    let mut expanded = String::with_capacity(normalized.len());
+    for word in normalized.split_whitespace() {
+        if !expanded.is_empty() {
+            expanded.push(' ');
+        }
+        let replacement = alias(word).filter(|_| !is_subject(&word.to_uppercase()));
+        expanded.push_str(replacement.unwrap_or(word));
+    }
+    expanded
 }
 
 // Swift String counts extended grapheme clusters, including a letter's vowel signs.
@@ -452,18 +454,21 @@ pub fn words(s: &str) -> Vec<String> {
 pub fn edit_distance(a: &str, b: &str, limit: usize) -> usize {
     let a: Vec<_> = a.graphemes(true).collect();
     let b: Vec<_> = b.graphemes(true).collect();
-    grapheme_distance(&a, &b, limit)
+    grapheme_distance(&a, &b, limit, &mut Vec::new())
 }
 
-fn grapheme_distance(a: &[&str], b: &[&str], limit: usize) -> usize {
+fn grapheme_distance(a: &[&str], b: &[&str], limit: usize, rows: &mut Vec<usize>) -> usize {
     if a.is_empty() || b.is_empty() {
         return a.len().max(b.len());
     }
     if a.len().abs_diff(b.len()) > limit {
         return limit + 1;
     }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0; b.len() + 1];
+    rows.resize(2 * (b.len() + 1), 0);
+    let (mut prev, mut curr) = rows.split_at_mut(b.len() + 1);
+    for (i, value) in prev.iter_mut().enumerate() {
+        *value = i;
+    }
     for i in 1..=a.len() {
         curr[0] = i;
         let mut row_min = curr[0];
@@ -520,13 +525,8 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
         return response;
     }
     let raw = normalize(text);
-    let subjects: HashSet<String> = index.subjects_by_code.keys().cloned().collect();
-    let normalized = expand_aliases(&raw, &subjects);
-    let tokens: Vec<String> = normalized
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-    if tokens.is_empty() {
+    let normalized = expand_aliases_with(&raw, |code| index.subjects_by_code.contains_key(code));
+    if normalized.is_empty() {
         return response;
     }
     let allow_subject_prefix = grapheme_count(&raw) >= 4;
@@ -542,7 +542,7 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
         })
         .cloned()
         .collect();
-    let raw_tokens: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
+    let raw_tokens: Vec<_> = raw.split_whitespace().collect();
     if raw_tokens.iter().all(|t| grapheme_count(t) >= 2)
         && !raw_tokens.iter().all(|t| all_numbers(t))
     {
@@ -550,16 +550,18 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
             .instructors
             .iter()
             .filter(|ins| {
-                let words = words(&ins.display_name);
+                let name = normalize(&ins.display_name);
                 raw_tokens
                     .iter()
-                    .all(|t| words.iter().any(|w| has_prefix(w, t)))
+                    .all(|t| name.split_whitespace().any(|w| has_prefix(w, t)))
             })
             .take(8)
             .cloned()
             .collect();
     }
     let code = parse_course_code(&raw, &index.subjects_by_code);
+    let tokens = QueryTokens::new(&normalized);
+    let mut fuzzy = FuzzyScratch::default();
     let mut scored = vec![];
     for doc in &index.documents {
         let Some(course) = index.course(&doc.key) else {
@@ -581,7 +583,7 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
             } else {
                 continue;
             }
-        } else if let Some(m) = score_tokens(&tokens, &normalized, doc) {
+        } else if let Some(m) = score_tokens(&tokens, doc, &mut fuzzy) {
             m
         } else {
             continue;
@@ -635,36 +637,86 @@ fn parse_course_code(
     Some((letters, rest.to_string()))
 }
 
-fn score_tokens(
-    tokens: &[String],
-    phrase: &str,
-    doc: &SearchDocument,
+struct QueryToken<'a> {
+    text: &'a str,
+    graphemes: Vec<&'a str>,
+    numeric: bool,
+}
+
+struct QueryTokens<'a> {
+    phrase: &'a str,
+    allow_substring: bool,
+    used: Vec<QueryToken<'a>>,
+    title_threshold: usize,
+    wants_intro: bool,
+}
+
+impl<'a> QueryTokens<'a> {
+    fn new(phrase: &'a str) -> Self {
+        let mut words: Vec<_> = phrase.split_whitespace().collect();
+        let wants_intro = words
+            .iter()
+            .any(|w| matches!(*w, "intro" | "introduction" | "introductory"));
+        let meaningful = words.iter().filter(|w| !STOP.contains(w)).count();
+        if meaningful > 0 {
+            words.retain(|w| !STOP.contains(w));
+        }
+        let used = words
+            .into_iter()
+            .map(|text| QueryToken {
+                text,
+                graphemes: text.graphemes(true).collect(),
+                numeric: all_numbers(text),
+            })
+            .collect();
+        Self {
+            phrase,
+            allow_substring: grapheme_count(phrase) >= 4,
+            used,
+            title_threshold: meaningful.max(1),
+            wants_intro,
+        }
+    }
+}
+
+// Reuse both buffers across title words and documents in one search.
+#[derive(Default)]
+struct FuzzyScratch<'a> {
+    word: Vec<&'a str>,
+    rows: Vec<usize>,
+}
+
+impl<'a> FuzzyScratch<'a> {
+    fn matches(&mut self, text: &'a str, query: &[&str]) -> bool {
+        self.word.clear();
+        self.word.extend(text.graphemes(true));
+        let limit = if query.len() >= 7 { 2 } else { 1 };
+        grapheme_distance(&self.word, query, limit, &mut self.rows) <= limit
+            || (self.word.len() > query.len()
+                && grapheme_distance(&self.word[..query.len()], query, 1, &mut self.rows) <= 1)
+    }
+}
+
+fn score_tokens<'a>(
+    tokens: &QueryTokens<'_>,
+    doc: &'a SearchDocument,
+    fuzzy: &mut FuzzyScratch<'a>,
 ) -> Option<(f64, Option<String>)> {
-    let meaningful: Vec<&String> = tokens
-        .iter()
-        .filter(|t| !STOP.contains(&t.as_str()))
-        .collect();
-    let used: Vec<&String> = if meaningful.is_empty() {
-        tokens.iter().collect()
-    } else {
-        meaningful
-    };
-    let wants_intro = tokens
-        .iter()
-        .any(|t| t == "intro" || t == "introduction" || t == "introductory");
+    let phrase = tokens.phrase;
     let mut total = 0.0;
     let mut title_hits = 0;
     let mut note = None;
-    for token in used.iter().copied() {
-        let token_len = grapheme_count(token);
+    for query in &tokens.used {
+        let token = query.text;
+        let token_len = query.graphemes.len();
         let mut best = 0.0f64;
         let mut best_note = None;
-        if token == &doc.subject_lower {
+        if token == doc.subject_lower {
             best = best.max(50.0);
         }
-        if token == &doc.number_lower {
+        if token == doc.number_lower {
             best = best.max(60.0);
-        } else if all_numbers(token) && has_prefix(&doc.number_lower, token) {
+        } else if query.numeric && has_prefix(&doc.number_lower, token) {
             best = best.max(30.0);
         }
         if doc.title_words.iter().any(|w| w == token) {
@@ -705,18 +757,15 @@ fn score_tokens(
             best = 6.0;
             best_note = Some(format!("Description mentions “{token}”"));
         }
-        if best == 0.0 && token_len >= 4 {
-            let limit = if token_len >= 7 { 2 } else { 1 };
-            let query: Vec<_> = token.graphemes(true).collect();
-            if doc.title_words.iter().any(|w| {
-                let word: Vec<_> = w.graphemes(true).collect();
-                grapheme_distance(&word, &query, limit) <= limit
-                    || (word.len() > token_len
-                        && grapheme_distance(&word[..token_len], &query, 1) <= 1)
-            }) {
-                best = 12.0;
-                title_hits += 1;
-            }
+        if best == 0.0
+            && token_len >= 4
+            && doc
+                .title_words
+                .iter()
+                .any(|w| fuzzy.matches(w, &query.graphemes))
+        {
+            best = 12.0;
+            title_hits += 1;
         }
         if best == 0.0 {
             return None;
@@ -730,18 +779,14 @@ fn score_tokens(
         total += 150.0;
     } else if has_prefix(&doc.title_normalized, phrase) {
         total += 80.0;
-    } else if grapheme_count(phrase) >= 4 && contains_phrase(&doc.title_normalized, phrase) {
+    } else if tokens.allow_substring && contains_phrase(&doc.title_normalized, phrase) {
         total += 50.0;
     }
-    let meaningful_count = tokens
-        .iter()
-        .filter(|t| !STOP.contains(&t.as_str()))
-        .count();
-    if title_hits >= meaningful_count.max(1) {
+    if title_hits >= tokens.title_threshold {
         total += 25.0;
         note = None;
     }
-    if wants_intro {
+    if tokens.wants_intro {
         if let Some(level) = doc.key.level() {
             total += if level == 1 {
                 15.0
