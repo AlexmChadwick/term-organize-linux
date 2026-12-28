@@ -207,13 +207,16 @@ impl DegreeAudit {
         equivalences: &crate::CourseEquivalences,
         attributes: &DegreeCourseAttributes,
     ) -> Self {
-        let merged = equivalences.merging(&crate::CourseEquivalences::from_declarations(
-            &plan.course_equivalences,
-        ));
-        let mut engine = AuditEngine::new(plan, requirements, &merged, attributes);
-        let mut audit = engine.run();
-        audit.attributes = attributes.clone();
-        audit
+        let merged;
+        let equivalences = if plan.course_equivalences.is_empty() {
+            equivalences
+        } else {
+            merged = equivalences.merging(&crate::CourseEquivalences::from_declarations(
+                &plan.course_equivalences,
+            ));
+            &merged
+        };
+        AuditEngine::new(plan, requirements, equivalences, attributes).run()
     }
 
     pub fn fewest_credits_choice(uses: &[CourseUse], need: f64) -> Option<HashSet<String>> {
@@ -360,12 +363,12 @@ enum Effective {
 }
 
 #[derive(Clone)]
-struct AuditEngine {
-    requirements: ProgramRequirements,
-    equivalences: crate::CourseEquivalences,
-    attributes: DegreeCourseAttributes,
-    sections: Vec<RequirementSection>,
-    rules: Vec<RequirementRule>,
+struct AuditEngine<'a> {
+    requirements: &'a ProgramRequirements,
+    equivalences: &'a crate::CourseEquivalences,
+    attributes: &'a DegreeCourseAttributes,
+    sections: Vec<&'a RequirementSection>,
+    rules: Vec<&'a RequirementRule>,
     substitutions_by_rule: HashMap<String, Vec<crate::model::RequirementSubstitution>>,
     unplaced: Vec<crate::model::RequirementSubstitution>,
     rules_by_name: HashMap<String, HashSet<String>>,
@@ -382,64 +385,63 @@ struct AuditEngine {
     concentrations_nonempty: bool,
 }
 
-impl AuditEngine {
+impl<'a> AuditEngine<'a> {
     fn new(
         plan: &DegreePlan,
-        requirements: &ProgramRequirements,
-        equivalences: &crate::CourseEquivalences,
-        attributes: &DegreeCourseAttributes,
+        requirements: &'a ProgramRequirements,
+        equivalences: &'a crate::CourseEquivalences,
+        attributes: &'a DegreeCourseAttributes,
     ) -> Self {
-        let sections: Vec<RequirementSection> = requirements
-            .applicable_sections(plan.concentration_id.as_deref())
-            .into_iter()
-            .cloned()
-            .collect();
-        let rules: Vec<RequirementRule> = sections
+        let sections = requirements.applicable_sections(plan.concentration_id.as_deref());
+        let rules: Vec<_> = sections
             .iter()
-            .flat_map(|s| s.groups.iter().flat_map(|g| g.rules.clone()))
+            .flat_map(|s| s.groups.iter().flat_map(|g| &g.rules))
             .collect();
         let mut rules_by_name: HashMap<String, HashSet<String>> = HashMap::new();
-        for rule in &rules {
-            for name in [
-                requirements.degree_short_name(&rule.id),
-                requirements.title_of_rule(&rule.id),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                rules_by_name
-                    .entry(name.to_ascii_lowercase())
-                    .or_default()
-                    .insert(rule.id.clone());
-            }
-        }
-        let ids: HashSet<String> = rules.iter().map(|r| r.id.clone()).collect();
         let mut by_rule: HashMap<String, Vec<_>> = HashMap::new();
         let mut unplaced = vec![];
-        for substitution in &plan.substitutions {
-            if ids.contains(&substitution.rule_id) {
-                by_rule
-                    .entry(substitution.rule_id.clone())
-                    .or_default()
-                    .push(substitution.clone());
-            } else if rules_by_name
-                .get(&substitution.rule_title.to_ascii_lowercase())
-                .is_some_and(|n| n.len() == 1)
-            {
-                let id = rules_by_name[&substitution.rule_title.to_ascii_lowercase()]
-                    .iter()
-                    .next()
-                    .unwrap()
-                    .clone();
-                by_rule.entry(id).or_default().push(substitution.clone());
-            } else {
-                unplaced.push(substitution.clone());
+        // Only substitutions can refer to rules by title.
+        if !plan.substitutions.is_empty() {
+            for rule in &rules {
+                for name in [
+                    requirements.degree_short_name(&rule.id),
+                    requirements.title_of_rule(&rule.id),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    rules_by_name
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .insert(rule.id.clone());
+                }
+            }
+            let ids: HashSet<_> = rules.iter().map(|r| &r.id).collect();
+            for substitution in &plan.substitutions {
+                if ids.contains(&substitution.rule_id) {
+                    by_rule
+                        .entry(substitution.rule_id.clone())
+                        .or_default()
+                        .push(substitution.clone());
+                } else if rules_by_name
+                    .get(&substitution.rule_title.to_ascii_lowercase())
+                    .is_some_and(|n| n.len() == 1)
+                {
+                    let id = rules_by_name[&substitution.rule_title.to_ascii_lowercase()]
+                        .iter()
+                        .next()
+                        .unwrap()
+                        .clone();
+                    by_rule.entry(id).or_default().push(substitution.clone());
+                } else {
+                    unplaced.push(substitution.clone());
+                }
             }
         }
         let mut engine = Self {
-            requirements: requirements.clone(),
-            equivalences: equivalences.clone(),
-            attributes: attributes.clone(),
+            requirements,
+            equivalences,
+            attributes,
             sections,
             rules,
             substitutions_by_rule: by_rule,
@@ -476,19 +478,16 @@ impl AuditEngine {
                 crn: course.crn.clone(),
                 row_id: course.id,
             };
-            let earlier: Vec<CourseUse> = engine
+            let ids = engine
                 .instances
                 .get(&key)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(|id| engine.pool.get(id).cloned())
-                        .collect()
-                })
+                .map(Vec::as_slice)
                 .unwrap_or_default();
+            let earlier = || ids.iter().filter_map(|id| engine.pool.get(id));
             // A row with no credit still folds into an earlier copy. Two rows that
             // both have credit stay, including a warned repeat.
-            if use_.credits <= 0.0 || earlier.iter().any(|prior| prior.credits <= 0.0) {
-                if let Some(repeated) = earlier.iter().find(|prior| {
+            if use_.credits <= 0.0 || earlier().any(|prior| prior.credits <= 0.0) {
+                if let Some(repeated) = earlier().find(|prior| {
                     if crate::planlogic::same_chosen_crn(use_.crn.as_deref(), prior.crn.as_deref())
                     {
                         return true;
@@ -513,7 +512,7 @@ impl AuditEngine {
                     return;
                 }
             }
-            use_.instance = earlier.len() as i32;
+            use_.instance = ids.len() as i32;
             let id = use_.id();
             engine.instances.entry(key).or_default().push(id.clone());
             engine.pool.insert(id, use_);
@@ -533,69 +532,40 @@ impl AuditEngine {
     fn run(&mut self) -> DegreeAudit {
         self.resolve_substitutions();
         self.apply_course_substitutions();
-        let mut required: Vec<(usize, String, CourseOption)> = vec![];
-        for (index, rule) in self.rules.iter().enumerate() {
-            if let Some(Effective::Kind {
-                kind: RuleKind::Required(option),
-                ..
-            }) = self.effective.get(&rule.id)
-            {
-                required.push((index, rule.id.clone(), option.clone()));
-            }
-        }
-        required.sort_by(|a, b| {
-            a.2.alternatives
-                .len()
-                .cmp(&b.2.alternatives.len())
-                .then(a.0.cmp(&b.0))
-        });
-        for (_, id, option) in required {
-            if let Some(rule) = self.rules.iter().find(|r| r.id == id).cloned() {
-                self.fill_required(&rule, &option);
-            }
-        }
-        let mut choices: Vec<(usize, String, usize, bool, bool)> = vec![];
-        for (index, rule) in self.rules.iter().enumerate() {
-            if let Some(Effective::Kind {
-                kind:
-                    RuleKind::Choose {
-                        options,
-                        ranges,
-                        count,
-                        ..
-                    },
-                any_course,
-            }) = self.effective.get(&rule.id)
-            {
-                choices.push((
-                    index,
-                    rule.id.clone(),
-                    options.len(),
-                    !ranges.is_empty() || *any_course,
-                    count.is_some(),
-                ));
-            }
-        }
-        let mut plain: Vec<_> = choices.iter().filter(|c| !c.3).cloned().collect();
-        plain.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(&b.0)));
-        for (_, id, _, _, _) in plain {
-            if let Some(rule) = self.rules.iter().find(|r| r.id == id).cloned() {
-                self.fill_choice(&rule);
-            }
-        }
-        for (_, id, _, ranged, counts_courses) in &choices {
-            if *ranged && *counts_courses {
-                if let Some(rule) = self.rules.iter().find(|r| r.id == *id).cloned() {
-                    self.fill_choice(&rule);
+        // Stable sorts retain program order for equally constrained rules.
+        let mut required = vec![];
+        let mut choices = vec![];
+        for &rule in &self.rules {
+            let Some(Effective::Kind { kind, any_course }) = self.effective.get(&rule.id) else {
+                continue;
+            };
+            match kind {
+                RuleKind::Required(option) => required.push((option.alternatives.len(), rule)),
+                RuleKind::Choose {
+                    options,
+                    ranges,
+                    count,
+                    ..
+                } => {
+                    let priority = if ranges.is_empty() && !any_course {
+                        (0, options.len())
+                    } else if count.is_some() {
+                        (1, 0)
+                    } else {
+                        (2, 0)
+                    };
+                    choices.push((priority, rule));
                 }
+                RuleKind::GeneralElectives { .. } => {}
             }
         }
-        for (_, id, _, ranged, counts_courses) in &choices {
-            if *ranged && !*counts_courses {
-                if let Some(rule) = self.rules.iter().find(|r| r.id == *id).cloned() {
-                    self.fill_choice(&rule);
-                }
-            }
+        required.sort_by_key(|&(size, _)| size);
+        for (_, rule) in required {
+            self.fill_required(rule);
+        }
+        choices.sort_by_key(|&(priority, _)| priority);
+        for (_, rule) in choices {
+            self.fill_choice(rule);
         }
         self.rebalance();
         if self.ensure_best_matching() {
@@ -603,15 +573,15 @@ impl AuditEngine {
                 if self.is_met(&rule.id) {
                     continue;
                 }
-                match self.effective.get(&rule.id).cloned() {
+                match self.effective.get(&rule.id) {
                     Some(Effective::Kind {
-                        kind: RuleKind::Required(option),
+                        kind: RuleKind::Required(_),
                         ..
-                    }) => self.fill_required(&rule, &option),
+                    }) => self.fill_required(rule),
                     Some(Effective::Kind {
                         kind: RuleKind::Choose { .. },
                         ..
-                    }) => self.fill_choice(&rule),
+                    }) => self.fill_choice(rule),
                     _ => {}
                 }
             }
@@ -648,7 +618,7 @@ impl AuditEngine {
         let results = self
             .sections
             .iter()
-            .map(|section| SectionResult {
+            .map(|&section| SectionResult {
                 section: section.clone(),
                 groups: section
                     .groups
@@ -665,7 +635,6 @@ impl AuditEngine {
                     .collect(),
             })
             .collect();
-        let courses: Vec<CourseUse> = self.pool.values().cloned().collect();
         let concentration_chosen = self.concentration_id.as_ref().is_some_and(|id| {
             self.requirements
                 .concentrations()
@@ -683,13 +652,15 @@ impl AuditEngine {
             sections: results,
             general_electives,
             unused: self.remaining(),
-            completed_hours: courses
-                .iter()
+            completed_hours: self
+                .pool
+                .values()
                 .filter(|c| c.is_completed())
                 .map(|c| c.credits.max(0.0))
                 .sum(),
-            planned_hours: courses
-                .iter()
+            planned_hours: self
+                .pool
+                .values()
                 .filter(|c| !c.is_completed())
                 .map(|c| c.credits.max(0.0))
                 .sum(),
@@ -845,7 +816,14 @@ impl AuditEngine {
         }
     }
 
-    fn fill_required(&mut self, rule: &RequirementRule, option: &CourseOption) {
+    fn fill_required(&mut self, rule: &RequirementRule) {
+        let Some(Effective::Kind {
+            kind: RuleKind::Required(option),
+            ..
+        }) = self.effective.get(&rule.id)
+        else {
+            return;
+        };
         if !self
             .used
             .get(&rule.id)
@@ -971,14 +949,14 @@ impl AuditEngine {
     }
 
     fn rebalance(&mut self) {
-        let ids: Vec<String> = self.rules.iter().map(|r| r.id.clone()).collect();
-        for id in ids {
+        for rule in self.rules.clone() {
+            let id = &rule.id;
             let mut budget = 2000i32;
-            while !self.choice_is_satisfied(&id) {
+            while !self.choice_is_satisfied(id) {
                 let mut moved = false;
                 for steps in 0..=3 {
                     let avoid = HashSet::from([id.clone()]);
-                    if let Some(next) = self.adding(&id, 0.0, steps, &avoid, &mut budget) {
+                    if let Some(next) = self.adding(id, 0.0, steps, &avoid, &mut budget) {
                         *self = next;
                         moved = true;
                         break;
@@ -1017,7 +995,11 @@ impl AuditEngine {
             if avoiding.contains(&donor.id) || !self.choice_is_satisfied(&donor.id) {
                 continue;
             }
-            let uses = self.used.get(&donor.id).cloned().unwrap_or_default();
+            let uses = self
+                .used
+                .get(&donor.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             for use_ in uses {
                 if use_.credits < min_credits
                     || !self
@@ -1031,7 +1013,7 @@ impl AuditEngine {
                     return None;
                 }
                 *budget -= 1;
-                let Some(named) = self.single_match(&use_, rule_id) else {
+                let Some(named) = self.single_match(use_, rule_id) else {
                     continue;
                 };
                 let mut next = self.clone();
@@ -1065,11 +1047,15 @@ impl AuditEngine {
             if option.alternatives.len() <= 1 {
                 continue;
             }
-            let current = self.used.get(&donor.id).cloned().unwrap_or_default();
+            let current = self
+                .used
+                .get(&donor.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if current.is_empty() || current.iter().any(|u| u.by_substitution) {
                 continue;
             }
-            for use_ in &current {
+            for use_ in current {
                 if use_.credits < min_credits {
                     continue;
                 }
@@ -1277,10 +1263,7 @@ impl AuditEngine {
         use_.by_substitution = by_substitution;
         use_.satisfies = required.filter(|k| k != &use_.key);
         self.available.remove(id);
-        self.used
-            .entry(rule_id.to_string())
-            .or_default()
-            .append(&mut vec![use_]);
+        self.used.entry(rule_id.to_string()).or_default().push(use_);
     }
 
     fn row_use(&self, row: Uuid) -> Option<String> {
@@ -1335,10 +1318,9 @@ impl AuditEngine {
                     1
                 },
                 use_.map(|u| u.order).unwrap_or(i32::MAX),
-                id.to_string(),
             )
         };
-        rank(a).cmp(&rank(b))
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
     }
 
     fn assign(&self, alternative: &[CourseKey]) -> Vec<(CourseKey, String)> {
@@ -2007,10 +1989,14 @@ impl AuditEngine {
                 kind: RuleKind::Required(option),
                 ..
             }) => {
-                let uses = self.used.get(rule_id).cloned().unwrap_or_default();
-                let keys: HashSet<CourseKey> = uses
+                let uses = self
+                    .used
+                    .get(rule_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let keys: HashSet<_> = uses
                     .iter()
-                    .map(|u| u.satisfies.clone().unwrap_or_else(|| u.key.clone()))
+                    .map(|u| u.satisfies.as_ref().unwrap_or(&u.key))
                     .collect();
                 uses.iter().any(|u| u.by_substitution)
                     || option
@@ -2131,7 +2117,7 @@ impl AuditEngine {
             return false;
         }
         let mut order: Vec<usize> = (0..needs.len()).collect();
-        order.sort_by_key(|i| (fills_for(&needs[*i], all, 400).len(), *i));
+        order.sort_by_cached_key(|i| (fills_for(&needs[*i], all, 400).len(), *i));
         let mut state = SearchState {
             nodes: 0,
             best: None,
@@ -2188,7 +2174,7 @@ impl AuditEngine {
                 }
                 let mut units = vec![];
                 for alternative in &option.alternatives {
-                    for assignment in self.assignments_of(alternative, free) {
+                    for assignment in self.assignments_of(alternative, index) {
                         units.push(self.unit(&assignment, 0, index));
                     }
                 }
@@ -2215,7 +2201,7 @@ impl AuditEngine {
                         continue;
                     }
                     for alternative in &option.alternatives {
-                        for assignment in self.assignments_of(alternative, free) {
+                        for assignment in self.assignments_of(alternative, index) {
                             units.push(self.unit(&assignment, number as i32, index));
                         }
                     }
@@ -2271,13 +2257,12 @@ impl AuditEngine {
     fn assignments_of(
         &self,
         alternative: &[CourseKey],
-        free: &[String],
+        index: &HashMap<String, usize>,
     ) -> Vec<Vec<(CourseKey, String)>> {
-        let free_set: HashSet<&str> = free.iter().map(|s| s.as_str()).collect();
         let mut seen = HashSet::new();
         let named: Vec<CourseKey> = alternative
             .iter()
-            .filter(|k| seen.insert((*k).clone()))
+            .filter(|k| seen.insert(*k))
             .cloned()
             .collect();
         let mut results = vec![];
@@ -2287,7 +2272,7 @@ impl AuditEngine {
             engine: &AuditEngine,
             position: usize,
             named: &[CourseKey],
-            free_set: &HashSet<&str>,
+            index: &HashMap<String, usize>,
             results: &mut Vec<Vec<(CourseKey, String)>>,
             current: &mut Vec<(CourseKey, String)>,
             claimed: &mut HashSet<String>,
@@ -2305,7 +2290,7 @@ impl AuditEngine {
                 candidates.extend(engine.instances.get(&eq).cloned().unwrap_or_default());
             }
             for id in candidates {
-                if !free_set.contains(id.as_str()) || claimed.contains(&id) {
+                if !index.contains_key(id.as_str()) || claimed.contains(&id) {
                     continue;
                 }
                 current.push((key.clone(), id.clone()));
@@ -2314,7 +2299,7 @@ impl AuditEngine {
                     engine,
                     position + 1,
                     named,
-                    free_set,
+                    index,
                     results,
                     current,
                     claimed,
@@ -2327,7 +2312,7 @@ impl AuditEngine {
             self,
             0,
             &named,
-            &free_set,
+            index,
             &mut results,
             &mut current,
             &mut claimed,
@@ -2341,9 +2326,9 @@ impl AuditEngine {
         option: i32,
         index: &HashMap<String, usize>,
     ) -> Unit {
-        let uses: Vec<CourseUse> = pairs
+        let uses: Vec<_> = pairs
             .iter()
-            .filter_map(|(_, id)| self.pool.get(id).cloned())
+            .filter_map(|(_, id)| self.pool.get(id))
             .collect();
         let mut bits = CourseBits::default();
         for (_, id) in pairs {
