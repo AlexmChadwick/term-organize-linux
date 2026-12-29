@@ -71,7 +71,7 @@ cargo run --release -p termorganize
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-CI checks formatting, runs `cargo check` and Clippy on all workspace targets, runs the workspace tests and builds in release mode with the locked dependencies. It runs `termorganize --smoke` under Xvfb and the otherwise ignored background portal and divider reset tests in a D-Bus session under Xvfb. After the workspace build, `python3 packaging/test-install.py` checks the three staged layouts against `cargo tree` and repeats the per-user install in a temporary directory.
+CI checks formatting, runs `cargo check` and Clippy on all workspace targets, runs the workspace tests and builds in release mode with the locked dependencies. It runs `termorganize --smoke` under Xvfb and the otherwise ignored background portal and divider reset tests in a D-Bus session under Xvfb. After the workspace build, `python3 packaging/test-install.py` checks the three staged layouts against `cargo tree`, tests incomplete catalog sources, verifies both user service commands and repeats the per-user install in a temporary directory.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file by default.
 
@@ -94,7 +94,7 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 `packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage. All three layouts use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/RUST-NOTICES.txt` under the install prefix.
 
-For a per-user install, run these commands from the repository root. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The commands adjust the service templates to use that directory.
+For a per-user install, run these commands from the repository root. The installer requires both bundled catalog files before it starts the build. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service installer quotes the executable path for D-Bus and systemd, including home directories with spaces or ampersands.
 
 ```bash
 python3 packaging/install-app.py "$HOME/.local"
@@ -102,17 +102,14 @@ install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/ap
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
 install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini ~/.local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-mkdir -p ~/.local/share/dbus-1/services
-sed "s|/usr/bin/termorganize|$HOME/.local/bin/termorganize|" packaging/org.termorganize.TermOrganize.SearchProvider.service > ~/.local/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
+python3 packaging/install-user-service.py search-provider
 update-desktop-database ~/.local/share/applications
 ```
 
 For optional background checks, install `notify-send` (`libnotify-bin` on Ubuntu) and enable the user timer.
 
 ```bash
-mkdir -p ~/.config/systemd/user
-sed "s|/usr/bin/termorganize|$HOME/.local/bin/termorganize|" packaging/termorganize-seat-watch.service > ~/.config/systemd/user/termorganize-seat-watch.service
-cp packaging/termorganize-seat-watch.timer ~/.config/systemd/user/
+python3 packaging/install-user-service.py seat-watch
 systemctl --user daemon-reload
 systemctl --user enable --now termorganize-seat-watch.timer
 ```
