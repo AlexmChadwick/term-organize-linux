@@ -93,13 +93,21 @@ if [[ ! -x "$gtk_plugin" ]]; then
 fi
 
 appdir="$root/dist/AppDir"
+id=org.termorganize.TermOrganize
 rm -rf "$appdir"
 packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
+ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$appdir/$id.png"
+ln -s "$id.png" "$appdir/.DirIcon"
+
+# appimagetool looks for the old .appdata.xml name. Validate the installed
+# .metainfo.xml and its desktop entry together with AppStream instead.
+appstreamcli validate-tree --no-net "$appdir"
+export LDAI_NO_APPSTREAM=1
 
 # linuxdeploy expects the plugin name on PATH.
 export PATH="$tools:$PATH"
 export ARCH=x86_64
-export VERSION="$tag"
+export LINUXDEPLOY_OUTPUT_VERSION="$tag"
 export DEPLOY_GTK_VERSION=4
 export APPIMAGE_EXTRACT_AND_RUN=1
 export LDAI_OUTPUT="$root/$app_out"
@@ -110,8 +118,8 @@ rm -f "$app_out"
   "$linuxdeploy" --appimage-extract-and-run \
     --appdir "$appdir" \
     --executable "$appdir/usr/bin/termorganize" \
-    --desktop-file "$root/packaging/org.termorganize.TermOrganize.desktop" \
-    --icon-file "$root/packaging/org.termorganize.TermOrganize.svg" \
+    --desktop-file "$root/packaging/$id.desktop" \
+    --icon-file "$root/packaging/$id.svg" \
     --plugin gtk \
     --output appimage
 )
@@ -126,8 +134,11 @@ fi
 chmod +x "$app_out"
 packaging/verify-install.sh "$appdir/usr"
 test -x "$appdir/AppRun"
-test -s "$appdir/.DirIcon"
-cmp "$appdir/org.termorganize.TermOrganize.desktop" "$appdir/usr/share/applications/org.termorganize.TermOrganize.desktop"
+cmp "$appdir/.DirIcon" "$appdir/usr/share/icons/hicolor/256x256/apps/$id.png"
+desktop-file-validate "$appdir/$id.desktop"
+# appimagetool adds the package version to the top-level desktop entry.
+grep -Fxq "X-AppImage-Version=$tag" "$appdir/$id.desktop"
+grep -v '^X-AppImage-Version=' "$appdir/$id.desktop" | cmp - "$appdir/usr/share/applications/$id.desktop"
 
 echo "Built:"
 ls -lh "$flatpak_out" "$app_out"

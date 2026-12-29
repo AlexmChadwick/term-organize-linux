@@ -31,8 +31,12 @@ require_text "<project_license>AGPL-3.0-only</project_license>" "$metainfo"
 require_text "$notice" "$metainfo"
 
 cmp "packaging/$id.svg" "$icon"
-for size in 64 128; do
-  rsvg-convert -w "$size" -h "$size" "$icon" >/dev/null
+for size in 64 128 256; do
+  png="$share/icons/hicolor/${size}x${size}/apps/$id.png"
+  if ! LC_ALL=C file -b "$png" | grep -q "^PNG image data, $size x $size,"; then
+    echo "Invalid or missing icon $png" >&2
+    exit 1
+  fi
 done
 
 cmp LICENSE "$data/LICENSE.txt"

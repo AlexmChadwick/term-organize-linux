@@ -15,3 +15,8 @@ install -Dm644 crates/core/vendor/lzfse/LICENSE "$data/LICENSE-LZFSE.txt"
 install -Dm644 "packaging/$id.desktop" "$share/applications/$id.desktop"
 install -Dm644 "packaging/$id.metainfo.xml" "$share/metainfo/$id.metainfo.xml"
 install -Dm644 "packaging/$id.svg" "$share/icons/hicolor/scalable/apps/$id.svg"
+for size in 64 128 256; do
+  icons="$share/icons/hicolor/${size}x${size}/apps"
+  mkdir -p "$icons"
+  rsvg-convert -w "$size" -h "$size" "packaging/$id.svg" -o "$icons/$id.png"
+done

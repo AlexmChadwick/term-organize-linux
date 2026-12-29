@@ -112,7 +112,7 @@ The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and openin
 
 ## Check the Linux packages
 
-With the build dependencies above plus `appstream`, `desktop-file-utils`, `librsvg2-bin` and `flatpak-builder`, check the manifest and shared installation layout locally.
+With the build dependencies above plus `appstream`, `desktop-file-utils`, `librsvg2-bin`, `file` and `flatpak-builder`, check the manifest and shared installation layout locally.
 
 ```bash
 cargo build --locked --release -p termorganize
