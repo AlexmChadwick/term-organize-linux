@@ -211,12 +211,7 @@ impl Refresh {
     ) -> Result<Vec<WatchlistAlert>, String> {
         let (saved, (alerts, flags)) = store::update_merging(dir, data, stamp, |current| {
             let mut flags = missing.clone();
-            flags.retain(|id| {
-                current
-                    .watchlist
-                    .iter()
-                    .any(|item| item.id() == *id && matches_request(item, &data.watchlist))
-            });
+            retain_missing(&mut flags, &data.watchlist, &current.watchlist);
             let outcome = apply(
                 &current.watchlist,
                 requested,
@@ -288,6 +283,16 @@ fn matches_request(item: &WatchItem, requested: &[WatchItem]) -> bool {
     requested
         .iter()
         .any(|w| w.same_watch(item) && w.last_checked_at == item.last_checked_at)
+}
+
+/// A missing flag describes one check of one watch. An external save can
+/// replace a watch or advance its check while keeping the same term and CRN.
+pub fn retain_missing(flags: &mut HashSet<String>, previous: &[WatchItem], current: &[WatchItem]) {
+    flags.retain(|id| {
+        current
+            .iter()
+            .any(|item| item.id() == *id && matches_request(item, previous))
+    });
 }
 
 /// Apply a background check to watches still present and unchanged since dispatch.

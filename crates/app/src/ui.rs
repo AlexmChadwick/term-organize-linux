@@ -4714,7 +4714,7 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data = imported;
+            state.replace_data(imported);
             persist(&mut state);
         }
         refresh(&shell);
@@ -4883,9 +4883,29 @@ fn commit_seat_check(
     Ok(alerts)
 }
 
+impl State {
+    fn replace_data(&mut self, data: UserData) {
+        watchlist::retain_missing(
+            &mut self.missing_watch,
+            &self.data.watchlist,
+            &data.watchlist,
+        );
+        self.data = data;
+    }
+
+    fn reload_user_file(&mut self, dir: &std::path::Path) -> Result<bool, String> {
+        let Some((data, stamp)) = store::fold_external(dir, &self.data, &self.stamp)? else {
+            return Ok(false);
+        };
+        self.replace_data(data);
+        self.stamp = stamp;
+        Ok(true)
+    }
+}
+
 fn persist(state: &mut State) {
     if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
+        state.replace_data(data);
         state.stamp = stamp;
         sync_folder(&state.data);
     }
@@ -4965,19 +4985,13 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
             .reload_pane_share
             .set(content_pane_share(&shell_ref.content));
     }
-    let (data, stamp) = {
-        let shell = shell.borrow();
-        let state = shell.state.borrow();
-        (state.data.clone(), state.stamp.clone())
-    };
-    let Ok(Some((data, stamp))) = store::fold_external(&store::data_dir(), &data, &stamp) else {
+    let changed = shell
+        .borrow()
+        .state
+        .borrow_mut()
+        .reload_user_file(&store::data_dir());
+    if !matches!(changed, Ok(true)) {
         return;
-    };
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        state.data = data;
-        state.stamp = stamp;
     }
     refresh(shell);
 }
@@ -5713,6 +5727,87 @@ mod watch_tests {
             }))
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn timer_recovery_clears_only_the_advanced_missing_row_before_a_desktop_outage() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let catalog = index("202710", 0);
+        let mut data = UserData::default();
+        for term in ["202710", "202730"] {
+            data.watchlist.push(WatchItem {
+                term_code: term.into(),
+                ..WatchItem::seed(&catalog.catalog.sections[0])
+            });
+        }
+        store::save_user(&dir, &data).unwrap();
+        let (data, stamp) = store::load_stamped(&dir);
+        let mut state = initial_state(catalog, data, stamp);
+        let requested = state.data.watchlist.clone();
+        let missing = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![]));
+        missing
+            .commit(
+                &dir,
+                &requested,
+                1.,
+                &mut state.data,
+                &mut state.stamp,
+                &mut state.missing_watch,
+            )
+            .unwrap();
+        assert_eq!(state.missing_watch.len(), 2);
+
+        let (mut timer, mut stamp) = store::load_stamped_checked(&dir).unwrap();
+        let requested = timer.watchlist.clone();
+        let open = banner::LiveSeat::from(&index("202710", 2).catalog.sections[0]);
+        let recovery = watchlist::fetch(&requested, "", &[], |term, _| {
+            if term == "202710" {
+                Ok(vec![open.clone()])
+            } else {
+                Err("offline".into())
+            }
+        });
+        let alerts = recovery
+            .commit(
+                &dir,
+                &requested,
+                2.,
+                &mut timer,
+                &mut stamp,
+                &mut HashSet::new(),
+            )
+            .unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert!(state.reload_user_file(&dir).unwrap());
+        assert_eq!(state.missing_watch, HashSet::from([requested[1].id()]));
+        assert_eq!(state.stamp.hash, stamp.hash);
+        assert_eq!(state.data, timer);
+
+        // A partial outage still commits the second term.
+        let requested = state.data.watchlist.clone();
+        let outage = watchlist::fetch(&requested, "", &[], |term, _| {
+            if term == "202710" {
+                Err("offline".into())
+            } else {
+                Ok(vec![])
+            }
+        });
+        assert!(commit_seat_check(&dir, &mut state, &requested, &outage)
+            .unwrap()
+            .is_empty());
+        let row = &state.data.watchlist[0];
+        assert_eq!(row.last_checked_at, Some(2.));
+        assert_eq!(
+            watchlist::row_line(row, state.missing_watch.contains(&row.id()), 3.),
+            "2 open · just now"
+        );
+
+        let mut replacement = state.data.clone();
+        replacement.watchlist[1].added_at = 4.;
+        store::save_user(&dir, &replacement).unwrap();
+        assert!(state.reload_user_file(&dir).unwrap());
+        assert!(state.missing_watch.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
