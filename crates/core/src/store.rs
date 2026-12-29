@@ -703,7 +703,34 @@ fn parse_snapshot(text: &str, replace_history: bool) -> Result<UserData, String>
         }
     }
     require_export_fields(&value, &exported)?;
+    validate_row_ids(&value, &data)?;
     Ok(data)
+}
+
+fn validate_row_ids(input: &Value, data: &UserData) -> Result<(), String> {
+    // A degree row can be edited by ID alone, even across plans.
+    let mut degree_ids = HashSet::new();
+    for plan in &data.degree_plans {
+        let planned = plan.terms.iter().flat_map(|term| &term.courses);
+        for row in plan.completed.iter().chain(planned) {
+            if row.id.is_nil() || !degree_ids.insert(row.id) {
+                return Err("Empty or duplicate degree row ID".into());
+            }
+        }
+    }
+    // Schedule IDs are scoped to their plan. Inspect the supplied values
+    // because the legacy decoder repairs empty or repeated IDs on load.
+    for (index, plan) in data.plans.iter().enumerate() {
+        for (position, row) in plan.courses.iter().enumerate() {
+            let supplied = input["plans"][index]["courses"][position]["id"]
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok());
+            if supplied != Some(row.id) {
+                return Err("Empty or duplicate schedule row ID".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn require_export_fields(input: &Value, exported: &Value) -> Result<(), String> {
@@ -1626,6 +1653,61 @@ mod tests {
         let decoded = load_user_checked(&dir).unwrap();
         assert_eq!(decoded.degree_plans[0].id, local.degree_plans[0].id);
         assert!(decoded.degree_plans[0].terms.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacements_reject_ambiguous_row_ids_before_merging() {
+        use crate::model::{CourseKey, DegreePlanCourse, DegreePlanTerm, PlanSeason};
+
+        let dir = temp_dir("duplicate-rows");
+        let folder = dir.join("shared");
+        fs::create_dir(&folder).unwrap();
+        let path = Some(folder.display().to_string());
+        let mut local = UserData::default();
+        let mut plan = degree("First");
+        plan.completed
+            .push(DegreePlanCourse::other("Done", "", 4.0));
+        let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+        term.courses.push(DegreePlanCourse::other("Next", "", 3.0));
+        plan.terms.push(term);
+        local.add_degree_plan(plan);
+        let mut second = degree("Second");
+        second
+            .completed
+            .push(DegreePlanCourse::other("Other", "", 2.0));
+        local.add_degree_plan(second);
+        let id = local.create_plan("Week", "202710").id;
+        local.add_course(CourseKey::parse("CS 3000").unwrap(), id);
+        local.add_course(CourseKey::parse("CS 8982").unwrap(), id);
+        let valid = serde_json::to_value(&local).unwrap();
+        assert!(import_snapshot(&valid.to_string()).is_ok());
+
+        for (target, source) in [
+            (
+                "/degreePlans/0/terms/0/courses/0/id",
+                "/degreePlans/0/completed/0/id",
+            ),
+            (
+                "/degreePlans/1/completed/0/id",
+                "/degreePlans/0/terms/0/courses/0/id",
+            ),
+            ("/plans/0/courses/1/id", "/plans/0/courses/0/id"),
+        ] {
+            for bad in [
+                valid.pointer(source).unwrap().clone(),
+                uuid::Uuid::nil().to_string().into(),
+            ] {
+                let mut input = valid.clone();
+                *input.pointer_mut(target).unwrap() = bad;
+                let text = input.to_string();
+                assert!(import_snapshot(&text).is_err(), "{target}");
+                assert!(folder_snapshot(&text, &local).is_err(), "{target}");
+                fs::write(folder.join("user.json"), &text).unwrap();
+                assert!(FolderSync::configure(&dir, &local, true, path.clone()).is_err());
+                assert_eq!(fs::read_to_string(folder.join("user.json")).unwrap(), text);
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

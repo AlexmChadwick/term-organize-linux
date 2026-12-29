@@ -6,7 +6,7 @@
 //! Plans the two sides did not both edit are kept as edited. A plan both sides edited keeps
 //! the copy on disk, and the in-memory plan is saved beside it as "<name> (edited in app)".
 
-use crate::model::{DegreePlan, SchedulePlan, UserData};
+use crate::model::{DegreePlan, SchedulePlan, SubstitutionChange, UserData};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -15,12 +15,41 @@ pub const EDITED_IN_APP: &str = " (edited in app)";
 /// Combines `local` (the open app) with `disk` (the file now), using `baseline`
 /// (the file when the app loaded it) to see which side edited each value.
 pub fn merge(baseline: &UserData, local: &UserData, disk: &UserData) -> UserData {
+    // Schedule links identify degree rows across the whole file. Fork the
+    // degrees first, then redirect only the open app's side of each link.
+    let mut row_ids = HashMap::new();
+    let degree_plans = merge_plans(
+        &baseline.degree_plans,
+        &local.degree_plans,
+        &disk.degree_plans,
+        degree_ops(),
+        |plan| fork_degree_rows(plan, &mut row_ids),
+    );
+    let mut schedules = std::borrow::Cow::Borrowed(local.plans.as_slice());
+    if !row_ids.is_empty() {
+        for plan in schedules.to_mut() {
+            for row in &mut plan.courses {
+                remap_row(&mut row.degree_row_id, &row_ids);
+            }
+        }
+    }
+    let plans = merge_plans(
+        &baseline.plans,
+        &schedules,
+        &disk.plans,
+        schedule_ops(),
+        |plan| {
+            for row in &mut plan.courses {
+                row.id = Uuid::new_v4();
+            }
+        },
+    );
     UserData {
         version: local.version.max(disk.version),
         preferences: pick(&baseline.preferences, &local.preferences, &disk.preferences),
         saved: merge_rows(&baseline.saved, &local.saved, &disk.saved, saved_id),
         recents: merge_rows(&baseline.recents, &local.recents, &disk.recents, recent_id),
-        plans: merge_plans(&baseline.plans, &local.plans, &disk.plans, schedule_ops()),
+        plans,
         watchlist: merge_rows(
             &baseline.watchlist,
             &local.watchlist,
@@ -32,12 +61,7 @@ pub fn merge(baseline: &UserData, local: &UserData, disk: &UserData) -> UserData
             &local.search_history,
             &disk.search_history,
         ),
-        degree_plans: merge_plans(
-            &baseline.degree_plans,
-            &local.degree_plans,
-            &disk.degree_plans,
-            degree_ops(),
-        ),
+        degree_plans,
         dismissed_equivalences: merge_rows(
             &baseline.dismissed_equivalences,
             &local.dismissed_equivalences,
@@ -45,6 +69,28 @@ pub fn merge(baseline: &UserData, local: &UserData, disk: &UserData) -> UserData
             |item| item.clone(),
         ),
         plan_revisions: std::collections::BTreeMap::new(),
+    }
+}
+
+fn remap_row(link: &mut Option<Uuid>, row_ids: &HashMap<Uuid, Uuid>) {
+    if let Some(id) = link {
+        if let Some(replacement) = row_ids.get(id) {
+            *id = *replacement;
+        }
+    }
+}
+
+fn fork_degree_rows(plan: &mut DegreePlan, row_ids: &mut HashMap<Uuid, Uuid>) {
+    let planned = plan.terms.iter_mut().flat_map(|term| &mut term.courses);
+    for row in plan.completed.iter_mut().chain(planned) {
+        let old = row.id;
+        row.id = Uuid::new_v4();
+        row_ids.insert(old, row.id);
+    }
+    for substitution in &mut plan.substitutions {
+        if let SubstitutionChange::CountCourse(counted) = &mut substitution.change {
+            remap_row(&mut counted.row, row_ids);
+        }
     }
 }
 
@@ -151,6 +197,7 @@ fn merge_plans<T: Clone + PartialEq>(
     local: &[T],
     disk: &[T],
     ops: PlanOps<T>,
+    mut fork_rows: impl FnMut(&mut T),
 ) -> Vec<T> {
     let base_map = index_by(baseline, ops.id);
     let local_map = index_by(local, ops.id);
@@ -163,6 +210,7 @@ fn merge_plans<T: Clone + PartialEq>(
         if fork {
             (ops.set_id)(&mut copy, Uuid::new_v4());
             (ops.clear_primary)(&mut copy);
+            fork_rows(&mut copy);
             let desired = format!("{}{EDITED_IN_APP}", display(&(ops.name)(&copy)));
             let unique = unique_name(&desired, &mut names);
             (ops.set_name)(&mut copy, unique);

@@ -1118,6 +1118,103 @@ fn spring_only_course() -> CourseKey {
 }
 
 #[test]
+fn reconnect_keeps_mcp_and_desktop_credit_edits_on_their_own_fork() {
+    use termorganize_core::model::{
+        DegreePlan, DegreePlanTerm, RequirementSubstitution, SubstitutionChange,
+    };
+    use termorganize_core::planlogic::{set_chosen_credits, CreditEdit};
+
+    let dir = temp_dir("fork-credits");
+    let folder = dir.join("shared");
+    let path = Some(folder.display().to_string());
+    let key = CourseKey::parse("CS 8982").unwrap();
+    let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+    term.courses
+        .push(DegreePlanCourse::catalog(key.clone(), "Readings", 4.0));
+    let row = term.courses[0].id;
+    let completed = DegreePlanCourse::catalog(key.clone(), "Earlier", 1.0);
+    let completed_id = completed.id;
+    let plan = DegreePlan {
+        terms: vec![term],
+        completed: vec![completed],
+        substitutions: vec![RequirementSubstitution {
+            id: Uuid::new_v4(),
+            rule_id: "elective".into(),
+            rule_title: "Elective".into(),
+            change: SubstitutionChange::count_row(key.clone(), completed_id),
+            note: String::new(),
+            approved_on: None,
+            created_at: None,
+        }],
+        ..Default::default()
+    };
+    let mut local = UserData::default();
+    let original = local.add_degree_plan(plan);
+    let schedule = local.create_plan("Fall", "202710");
+    local.add_course(key, schedule.id);
+    local.plans[0].courses[0].degree_row_id = Some(row);
+    let mut other = local.clone();
+    set_chosen_credits(&mut local, CreditEdit::DegreeRow(row), 3.0);
+    set_chosen_credits(&mut other, CreditEdit::DegreeRow(row), 5.0);
+    store::save_user(&dir, &local).unwrap();
+    store::save_user(&folder, &other).unwrap();
+    let (mut sync, merged) = store::FolderSync::configure(&dir, &local, true, path).unwrap();
+    let (mut data, _) = store::save_merging(&dir, &merged, &store::read_stamp(&dir)).unwrap();
+    sync.push(&dir, &data).unwrap();
+    assert_eq!(data.degree_plans.len(), 2);
+    assert_eq!(data.plans.len(), 2);
+    assert_eq!(data.degree_plans[0].id, original);
+    assert_eq!(data.degree_plans[0].terms[0].courses[0].id, row);
+    assert_ne!(data.degree_plans[1].terms[0].courses[0].id, row);
+    assert_ne!(data.degree_plans[1].completed[0].id, completed_id);
+    assert_ne!(data.plans[0].courses[0].id, data.plans[1].courses[0].id);
+
+    let check = |data: &UserData, expected: [f64; 2]| {
+        for (index, credits) in expected.into_iter().enumerate() {
+            let degree = &data.degree_plans[index];
+            let course = &degree.terms[0].courses[0];
+            let linked = &data.plans[index].courses[0];
+            assert_eq!(linked.degree_row_id, Some(course.id));
+            assert_eq!(linked.credits, Some(credits));
+            assert_eq!(course.credits, credits);
+            let SubstitutionChange::CountCourse(counted) = &degree.substitutions[0].change else {
+                panic!("missing row substitution");
+            };
+            assert_eq!(counted.row, Some(degree.completed[0].id));
+        }
+    };
+    check(&store::load_user_checked(&folder).unwrap(), [5.0, 3.0]);
+    for (index, credits, expected) in [(0, 6.0, [6.0, 3.0]), (1, 2.0, [6.0, 2.0])] {
+        let id = data.degree_plans[index].id;
+        tools::set_credits(
+            &dir,
+            tools::SetCreditsArgs {
+                plan_id: id.to_string(),
+                term: "Fall 2026".into(),
+                subject: "CS".into(),
+                number: "8982".into(),
+                crn: None,
+                credits,
+                expected_revision: store::plan_revision(&data, id),
+            },
+        )
+        .unwrap();
+        data = store::load_user_checked(&dir).unwrap();
+        check(&data, expected);
+    }
+    let fork = data.degree_plans[1].terms[0].courses[0].id;
+    set_chosen_credits(&mut data, CreditEdit::DegreeRow(fork), 7.0);
+    check(&data, [6.0, 7.0]);
+    let edit = CreditEdit::ScheduleRow {
+        plan: data.plans[0].id,
+        row_id: data.plans[0].courses[0].id,
+    };
+    set_chosen_credits(&mut data, edit, 4.0);
+    check(&data, [4.0, 7.0]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn variable_credit_add_and_set_credits_follow_the_row_rules() {
     let found = tools::search_courses(tools::SearchArgs {
         term: "Fall 2026".into(),
