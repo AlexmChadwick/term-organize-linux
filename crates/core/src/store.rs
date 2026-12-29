@@ -390,6 +390,8 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
 
 #[cfg(test)]
 thread_local! {
+    static FAIL_PRIMARY_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_PRIMARY_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PRIMARY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -422,25 +424,95 @@ impl Published {
     }
 }
 
-/// Publish a complete file by renaming within its destination directory.
-/// Each writer owns its temporary file, even when syncing across processes.
-fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Published> {
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let result = (|| {
+/// A private file in the destination directory, ready for atomic rename.
+struct StagedFile {
+    path: PathBuf,
+}
+
+impl StagedFile {
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        let path = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let staged = Self { path };
+        #[cfg(test)]
+        if name == "user.json" && FAIL_PRIMARY_STAGE.replace(false) {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(io::Error::other("injected partial write"));
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, dir.join(name))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+        Ok(staged)
     }
-    result?;
-    Ok(Published::flush(dir, name))
+
+    fn publish(mut self, dir: &Path, name: &str) -> io::Result<Published> {
+        #[cfg(test)]
+        if name == "user.json" && FAIL_PRIMARY_RENAME.replace(false) {
+            return Err(io::Error::other("injected primary rename failure"));
+        }
+        fs::rename(&self.path, dir.join(name))?;
+        self.path.clear();
+        Ok(Published::flush(dir, name))
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Published> {
+    StagedFile::write(dir, name, bytes)?.publish(dir, name)
+}
+
+fn publish_with_backup(
+    dir: &Path,
+    staged: StagedFile,
+    previous: &[u8],
+) -> Result<Published, String> {
+    let backup = dir.join("user.json.bak");
+    let saved = dir.join(format!(".user.json.bak.{}.rollback", uuid::Uuid::new_v4()));
+    let replacement =
+        StagedFile::write(dir, "user.json.bak", previous).map_err(|error| error.to_string())?;
+    // Keep the previous backup inode until the primary rename succeeds.
+    // A failed rename must not need space to rewrite the recovery copy.
+    let had_backup = match fs::hard_link(&backup, &saved) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    let rotated = match replacement.publish(dir, "user.json.bak") {
+        Ok(rotated) => rotated,
+        Err(error) => {
+            if had_backup {
+                let _ = fs::remove_file(saved);
+            }
+            return Err(error.to_string());
+        }
+    };
+    let result = rotated
+        .confirm()
+        .and_then(|()| staged.publish(dir, "user.json").map_err(|e| e.to_string()));
+    if let Err(error) = result {
+        let restore = if had_backup {
+            fs::rename(&saved, &backup)
+        } else {
+            fs::remove_file(&backup)
+        };
+        restore.map_err(|e| format!("{error}. Could not restore the backup ({e})"))?;
+        Published::flush(dir, "user.json.bak").confirm()?;
+        return Err(error);
+    }
+    if had_backup {
+        let _ = fs::remove_file(saved);
+    }
+    result
 }
 
 fn commit_user(dir: &Path, data: &UserData) -> Result<(Vec<u8>, Published), String> {
@@ -452,18 +524,21 @@ fn commit_user(dir: &Path, data: &UserData) -> Result<(Vec<u8>, Published), Stri
     parse_snapshot(&text, true)?;
     let bytes = text.into_bytes();
     let path = dir.join("user.json");
-    match fs::read(&path) {
+    let previous = match fs::read(&path) {
         Ok(previous) if previous == bytes => {
             return Ok((bytes, Published::flush(dir, "user.json")));
         }
-        Ok(previous) => atomic_write(dir, "user.json.bak", &previous)
-            .map_err(|error| error.to_string())?
-            .confirm()?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(previous) => Some(previous),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
-    }
-    let mut published =
-        atomic_write(dir, "user.json", &bytes).map_err(|error| error.to_string())?;
+    };
+    let staged = StagedFile::write(dir, "user.json", &bytes).map_err(|e| e.to_string())?;
+    let mut published = match previous {
+        Some(previous) => publish_with_backup(dir, staged, &previous)?,
+        None => staged
+            .publish(dir, "user.json")
+            .map_err(|e| e.to_string())?,
+    };
     match fs::read(&path) {
         Ok(written) if written != bytes => {
             return Err("user.json changed while it was being saved".to_string());
@@ -2061,6 +2136,42 @@ mod tests {
         let (_, retried) = save_merging(&dir, &saved, &next).unwrap();
         assert!(retried.durability_warning.is_none());
         assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), old);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_primary_write_or_rename_preserves_the_original_pair() {
+        let dir = temp_dir("failed-primary");
+        let primary = dir.join("user.json");
+        let backup = dir.join("user.json.bak");
+        let mut data = UserData::default();
+        data.add_degree_plan(degree("A"));
+        save_user(&dir, &data).unwrap();
+        let a = fs::read(&primary).unwrap();
+        data.degree_plans[0].name = "B".into();
+        save_user(&dir, &data).unwrap();
+        let b = fs::read(&primary).unwrap();
+        assert_ne!(a, b);
+        let stamp = read_stamp(&dir);
+        data.search_history.push("C".repeat(8192));
+
+        for fail in [&FAIL_PRIMARY_STAGE, &FAIL_PRIMARY_RENAME] {
+            fail.set(true);
+            let error = save_merging(&dir, &data, &stamp).unwrap_err();
+            assert!(error.contains("injected"), "{error}");
+            assert_eq!(fs::read(&primary).unwrap(), b);
+            assert_eq!(fs::read(&backup).unwrap(), a);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        }
+
+        fs::remove_file(&backup).unwrap();
+        FAIL_PRIMARY_RENAME.set(true);
+        assert!(save_user(&dir, &data).is_err());
+        assert_eq!(fs::read(&primary).unwrap(), b);
+        assert!(!backup.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        save_user(&dir, &data).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b);
         fs::remove_dir_all(dir).unwrap();
     }
 
