@@ -305,6 +305,24 @@ impl<F: AttributeSource> AttributeRepository<F> {
         }
     }
 
+    /// An explicit retry can bypass the week-long negative cache for these keys
+    /// without discarding any confirmed attributes or other courses' results.
+    pub fn forget_missing(&mut self, keys: &[CourseKey]) {
+        self.load();
+        for key in keys {
+            let name = key.to_string();
+            if self
+                .entries
+                .get(&name)
+                .is_some_and(|entry| entry.codes.is_none())
+            {
+                self.entries.remove(&name);
+                self.dirty = true;
+            }
+        }
+        self.save();
+    }
+
     /// Answers available before starting any network requests.
     pub fn local_answers(
         &mut self,

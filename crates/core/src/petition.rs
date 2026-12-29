@@ -253,7 +253,7 @@ impl DegreePetitionQuestion {
         }
         let gained = self.satisfied_without_minimum - self.satisfied;
         let effect = if self.satisfied_without_minimum >= self.total {
-            "every requirement is met".to_string()
+            "every checked requirement is met".to_string()
         } else if gained == 1 {
             "1 more requirement is met".into()
         } else {

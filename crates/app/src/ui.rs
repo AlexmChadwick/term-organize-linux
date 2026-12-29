@@ -70,6 +70,7 @@ struct State {
     offering: OfferingHistory,
     course_notes: HashMap<CourseKey, CourseInfo>,
     attribute_lookups: HashMap<CourseKey, AttributeLookup>,
+    retry_attributes: HashSet<CourseKey>,
     loading_attributes: bool,
     term_codes: Vec<String>,
     term_labels: Vec<String>,
@@ -79,6 +80,20 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+}
+
+impl State {
+    fn retry_unresolved(&mut self, keys: &HashSet<CourseKey>) {
+        for key in keys {
+            if matches!(
+                self.attribute_lookups.get(key),
+                Some(AttributeLookup::Failed | AttributeLookup::NotFound)
+            ) {
+                self.attribute_lookups.remove(key);
+                self.retry_attributes.insert(key.clone());
+            }
+        }
+    }
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -239,6 +254,7 @@ fn initial_state(
         offering: OfferingHistory::empty(),
         course_notes: HashMap::new(),
         attribute_lookups: HashMap::new(),
+        retry_attributes: HashSet::new(),
         loading_attributes: false,
         term_codes: vec![],
         term_labels: vec![],
@@ -2807,6 +2823,16 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
         main.append(&group);
     }
+    if !snap.audit.retry.is_empty() {
+        let button = gtk::Button::with_label("Retry NUpath lookup");
+        let shell = shell.clone();
+        let keys = snap.audit.retry.clone();
+        button.connect_clicked(move |_| {
+            shell.borrow().state.borrow_mut().retry_unresolved(&keys);
+            refresh(&shell);
+        });
+        main.append(&button);
+    }
     main.append(&gap::equivalence_section(shell));
     main.append(&gap::petition_section(shell, &snap.audit));
     main.append(&heading_label("Semesters"));
@@ -2925,6 +2951,7 @@ struct AuditSnap {
     questions: Vec<DegreePetitionQuestion>,
     misses: Vec<String>,
     loading: HashSet<CourseKey>,
+    retry: HashSet<CourseKey>,
 }
 
 fn audit_snapshot(
@@ -2943,7 +2970,10 @@ fn audit_snapshot(
                 .into_iter()
                 .filter(|path| codes.contains(path.code()))
                 .collect(),
-            Some(AttributeLookup::NotFound | AttributeLookup::Failed) => continue,
+            Some(AttributeLookup::NotFound | AttributeLookup::Failed) => {
+                attributes.unresolved.insert(key);
+                continue;
+            }
             None => {
                 attributes.loading.insert(key);
                 continue;
@@ -2952,8 +2982,17 @@ fn audit_snapshot(
         attributes.nupaths.insert(key, paths);
     }
     let audit = DegreeAudit::run(plan, requirements, equivalences, &attributes);
+    let excluded = audit
+        .note_checks
+        .iter()
+        .any(|note| !note.counts && matches!(note.kind, NoteKind::Nupath));
+    let summary = if excluded {
+        "checked requirements met · NUpath unknown and excluded"
+    } else {
+        "requirements met"
+    };
     let mut lines = vec![format!(
-        "{}/{} requirements met · {:.0} completed hours, {:.0} planned",
+        "{}/{} {summary} · {:.0} completed hours, {:.0} planned",
         audit.satisfied_count(),
         audit.total_count(),
         audit.completed_hours,
@@ -3006,6 +3045,11 @@ fn audit_snapshot(
         lines,
         questions: petition::questions(plan, requirements, equivalences, Some(&audit)),
         misses,
+        retry: if excluded && attributes.loading.is_empty() {
+            attributes.unresolved
+        } else {
+            HashSet::new()
+        },
         loading: attributes.loading,
     }
 }
@@ -5887,6 +5931,85 @@ mod degree_tests {
             .misses
             .iter()
             .any(|line| line.contains("CS 4535 · Below CS 5000")));
+    }
+
+    #[test]
+    fn unresolved_nupath_stays_visible_until_a_retry_succeeds() {
+        let key = CourseKey::parse("CS 4100").unwrap();
+        let other = CourseKey::parse("CS 4200").unwrap();
+        for result in [AttributeLookup::Failed, AttributeLookup::NotFound] {
+            for keys in [vec![key.clone()], vec![key.clone(), other.clone()]] {
+                let plan = DegreePlan {
+                    completed: keys
+                        .iter()
+                        .map(|key| DegreePlanCourse::catalog(key.clone(), "", 4.0))
+                        .collect(),
+                    ..DegreePlan::default()
+                };
+                let id = plan.id;
+                let mut state = state_with_plan(plan);
+                let section = &mut state.requirements.get_mut(&id).unwrap().sections[0];
+                section.notes.truncate(1);
+                section.groups = serde_json::from_value(serde_json::json!([{
+                    "id": "courses",
+                    "rules": [{"id": "one", "label": "CS 4100",
+                        "kind": {"required": {"alternatives": [[key]]}}}]
+                }]))
+                .unwrap();
+                let expected: HashSet<_> = keys.iter().cloned().collect();
+                let pending = degree_snapshot(&state).audit;
+                assert_eq!(pending.loading, expected);
+                assert!(pending.lines[0]
+                    .starts_with("1/1 checked requirements met · NUpath unknown and excluded"));
+                assert!(pending.retry.is_empty());
+                for course in &keys {
+                    state
+                        .attribute_lookups
+                        .insert(course.clone(), result.clone());
+                }
+                let unresolved = degree_snapshot(&state).audit;
+                assert!(unresolved.loading.is_empty());
+                assert_eq!(unresolved.retry, expected);
+                assert_eq!(unresolved.lines[0], pending.lines[0]);
+                assert!(unresolved.lines[1].contains("no NUpath data for CS 4100"));
+                assert_eq!(
+                    unresolved
+                        .lines
+                        .iter()
+                        .filter(|line| line.starts_with("Unknown ·"))
+                        .count(),
+                    13
+                );
+                assert!(!unresolved
+                    .lines
+                    .iter()
+                    .any(|line| line.contains("Looking up")));
+
+                state.retry_unresolved(&unresolved.retry);
+                assert_eq!(state.retry_attributes, expected);
+                assert_eq!(degree_snapshot(&state).audit.loading, expected);
+                for course in keys {
+                    state.attribute_lookups.insert(
+                        course,
+                        AttributeLookup::Found {
+                            term: "202630".into(),
+                            codes: HashSet::from(["NCEX".into()]),
+                        },
+                    );
+                }
+                let recovered = degree_snapshot(&state).audit;
+                assert!(recovered.lines[0].starts_with("1/2 requirements met"));
+                assert!(recovered.loading.is_empty() && recovered.retry.is_empty());
+                assert!(recovered
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("Complete · Integration Experience (EX)")));
+                assert!(!recovered
+                    .lines
+                    .iter()
+                    .any(|line| line.starts_with("Unknown ·")));
+            }
+        }
     }
 
     #[test]

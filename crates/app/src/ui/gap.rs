@@ -290,6 +290,7 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
         state.attribute_lookups.clear();
+        state.retry_attributes.clear();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
         persist(&mut state);
@@ -1295,9 +1296,15 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
     let term = state.index.catalog.term.code.clone();
     let sections_updated_at = state.index.catalog.sections_updated_at;
     let keys: Vec<_> = loading.iter().cloned().collect();
+    let retry: Vec<_> = keys
+        .iter()
+        .filter(|key| state.retry_attributes.remove(*key))
+        .cloned()
+        .collect();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut repo = AttributeRepository::new(BannerClient::default(), store::data_dir());
+        repo.forget_missing(&retry);
         let local = repo.local_answers(&keys, &indexes);
         let remaining: Vec<_> = keys
             .into_iter()
@@ -1380,7 +1387,7 @@ fn local_history(indexes: &[CatalogIndex], keys: &[CourseKey]) -> OfferingHistor
 }
 
 fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
-    let (index, keys) = {
+    let (index, keys, retry) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let Some(plan) = state
@@ -1391,7 +1398,11 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
             toast(shell, "Open a degree plan first.");
             return;
         };
-        (state.index.clone(), plan_keys(plan))
+        (
+            state.index.clone(),
+            plan_keys(plan),
+            degree_snapshot(&state).audit.retry,
+        )
     };
     if keys.is_empty() {
         toast(shell, "Add a course before checking older terms.");
@@ -1442,9 +1453,7 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
                 state.offering = history;
-                state
-                    .attribute_lookups
-                    .retain(|_, result| *result != AttributeLookup::Failed);
+                state.retry_unresolved(&retry);
                 for (key, info) in notes {
                     state.course_notes.insert(key, info);
                 }

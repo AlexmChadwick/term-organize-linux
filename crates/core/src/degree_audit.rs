@@ -173,6 +173,9 @@ impl NoteCheck {
 pub struct DegreeCourseAttributes {
     pub nupaths: HashMap<CourseKey, HashSet<NuPath>>,
     pub loading: HashSet<CourseKey>,
+    /// Lookups finished without an answer. An empty set in `nupaths` means
+    /// the course was offered and is known to carry no NUpath codes.
+    pub unresolved: HashSet<CourseKey>,
 }
 
 impl DegreeCourseAttributes {
@@ -180,7 +183,7 @@ impl DegreeCourseAttributes {
         Self::default()
     }
     pub fn is_empty(&self) -> bool {
-        self.nupaths.is_empty() && self.loading.is_empty()
+        self.nupaths.is_empty() && self.loading.is_empty() && self.unresolved.is_empty()
     }
 }
 

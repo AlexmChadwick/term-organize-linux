@@ -1485,6 +1485,7 @@ fn attributes_of(table: &[(&str, Vec<NuPath>)], loading: &[&str]) -> DegreeCours
             .map(|(code, paths)| (key(code), paths.iter().copied().collect()))
             .collect(),
         loading: loading.iter().map(|code| key(code)).collect(),
+        unresolved: HashSet::new(),
     }
 }
 
@@ -2306,6 +2307,37 @@ fn searchesRecentTermsUntilACourseHasSections() {
     assert_eq!(again.lookup(&keys, &[loaded_index()]), results);
     assert_eq!(banner.calls.borrow().len(), call_count);
     let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn anExplicitRetryRechecksOnlyTheRequestedMissingCourse() {
+    let directory = std::env::temp_dir().join(format!("attributes-{}", Uuid::new_v4()));
+    let keys = [key("CS 4100"), key("CS 4200"), key("CS 4535")];
+    let first = FakeSections::new(&[("202710", &[("CS 4535", &[])])]);
+    let mut repo = AttributeRepository::new(first, &directory);
+    let answers = repo.lookup(&keys, &[]);
+    assert_eq!(answers[&keys[0]], AttributeLookup::NotFound);
+    assert_eq!(answers[&keys[1]], AttributeLookup::NotFound);
+
+    let healthy = FakeSections::new(&[("202710", &[("CS 4100", &["NCEX"])])]);
+    let mut retry = AttributeRepository::new(healthy.clone(), &directory);
+    assert_eq!(retry.local_answers(&keys, &[]), answers);
+    retry.forget_missing(&[keys[0].clone(), keys[2].clone()]);
+    let recovered = retry.lookup(&keys, &[]);
+    assert_eq!(
+        recovered[&keys[0]],
+        AttributeLookup::Found {
+            codes: HashSet::from(["NCEX".into()]),
+            term: "202710".into(),
+        }
+    );
+    assert_eq!(recovered[&keys[1]], AttributeLookup::NotFound);
+    assert_eq!(recovered[&keys[2]], answers[&keys[2]]);
+    assert_eq!(
+        *healthy.calls.borrow(),
+        vec![("202710".into(), vec![keys[0].clone()])]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
