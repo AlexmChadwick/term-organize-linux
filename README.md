@@ -77,7 +77,7 @@ Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog
 
 Each local save keeps the previous file in `user.json.bak`. If the app cannot decode `user.json`, it warns you and shows the backup when available. Changes cannot be saved while the file is invalid. Close the app and MCP server, preserve both files, then restore a known good copy as `user.json`. For a newer file version, use a compatible app version.
 
-In Settings, choose a separate folder, apply the path, and enable sync. Connecting to an existing folder combines its plans with yours before saving. If the same plan has different edits, the app keeps the folder version and a separate local edit marked "(edited in app)". Only matching local degree plans supply student fields and PDF filenames. Search history, folder settings and the export opt-in stay local.
+In Settings, enter a separate folder and apply the path before enabling sync. Clearing the path and applying it turns sync off. Connecting to an existing folder combines its plans with yours before saving. If the same plan has different edits, the app keeps the folder version and a separate local edit marked "(edited in app)". Only matching local degree plans supply student fields and PDF filenames. Search history, folder settings and the export opt-in stay local.
 
 The app keeps the folder identity and file hashes in `folder-sync.json` beside your local `user.json`. If the folder is unchanged, the next app save includes local edits made while the app was closed, including MCP edits and seat checks. A newer, complete folder snapshot replaces local collections on launch only when the local file still matches the last sync.
 

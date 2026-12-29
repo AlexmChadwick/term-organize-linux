@@ -35,8 +35,8 @@ mod gap;
 mod persistence;
 pub(crate) use gap::index_for_code;
 use persistence::{
-    dialog_parent, persist, persist_with_notice, read_import, save_error, save_notice,
-    selected_file,
+    configure_folder, dialog_parent, persist, persist_with_notice, read_import, save_error,
+    save_notice, selected_file, FolderChange,
 };
 
 const AREAS: &[(&str, &str)] = &[
@@ -4406,27 +4406,6 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
     select_area(shell, area);
 }
 
-fn configure_folder(state: &mut State, enabled: bool, path: Option<String>) -> bool {
-    let dir = store::data_dir();
-    let proposed = store::FolderSync::configure(&dir, &state.data, enabled, path);
-    let Ok((sync, next)) = proposed else {
-        save_error(
-            state,
-            "Cannot connect. Choose a separate folder with a valid user.json or an empty folder.",
-        );
-        return false;
-    };
-    let old_sync = std::mem::replace(&mut state.folder_sync, sync);
-    let previous = std::mem::replace(&mut state.data, next);
-    if !persist(state) {
-        state.data = previous;
-        state.folder_sync = old_sync;
-        return false;
-    }
-    state.generated.clear();
-    true
-}
-
 // Reset a rejected preference on the row only after releasing the state
 // borrow. GTK can emit another notification when the control is reset.
 fn change_setting<T: PartialEq + Clone>(
@@ -4597,8 +4576,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             }
             let saved = configure_folder(
                 &mut state.borrow_mut(),
-                row.is_active(),
-                prefs.folder_sync_path,
+                FolderChange::Toggle(row.is_active()),
             );
             if saved {
                 refresh(&shell);
@@ -4624,17 +4602,15 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     path_row.set_show_apply_button(true);
     path_row.connect_apply({
         let shell = shell.clone();
+        let sync_on = sync_on.clone();
         move |row| {
-            let text = row.text().trim().to_string();
             let state = shell.borrow().state.clone();
+            let saved = configure_folder(&mut state.borrow_mut(), FolderChange::Apply(&row.text()));
             let prefs = state.borrow().data.preferences.clone();
-            let path = (!text.is_empty()).then_some(text);
-            let enabled = prefs.folder_sync_enabled;
-            let saved = configure_folder(&mut state.borrow_mut(), enabled, path);
+            sync_on.set_active(prefs.folder_sync_enabled);
+            row.set_text(prefs.folder_sync_path.as_deref().unwrap_or_default());
             if saved {
                 refresh(&shell);
-            } else {
-                row.set_text(prefs.folder_sync_path.as_deref().unwrap_or_default());
             }
         }
     });

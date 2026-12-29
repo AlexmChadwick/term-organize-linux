@@ -783,13 +783,19 @@ pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
     folder_snapshot(text, local).unwrap_or_else(|_| local.clone())
 }
 
-fn sync_dir(data: &UserData) -> Option<&Path> {
+pub const FOLDER_PATH_REQUIRED: &str = "Apply a folder path before turning on folder sync.";
+
+fn sync_dir(data: &UserData) -> Result<Option<&Path>, String> {
     let prefs = &data.preferences;
-    prefs
+    if !prefs.folder_sync_enabled {
+        return Ok(None);
+    }
+    let path = prefs
         .folder_sync_path
         .as_deref()
-        .filter(|path| prefs.folder_sync_enabled && !path.trim().is_empty())
-        .map(Path::new)
+        .filter(|path| !path.trim().is_empty())
+        .ok_or(FOLDER_PATH_REQUIRED)?;
+    Ok(Some(Path::new(path)))
 }
 
 /// The exact folder file this client has reconciled, including its absence.
@@ -890,7 +896,10 @@ impl FolderSync {
     ) -> Result<(Self, UserData), String> {
         let mut next = local.clone();
         next.preferences.folder_sync_enabled = enabled;
-        next.preferences.folder_sync_path = path;
+        next.preferences.folder_sync_path = path.filter(|p| !p.trim().is_empty());
+        if enabled && next.preferences.folder_sync_path.is_none() {
+            return Err(FOLDER_PATH_REQUIRED.into());
+        }
         let mut sync = Self::default();
         if !enabled && next.preferences.folder_sync_path == local.preferences.folder_sync_path {
             return Ok((sync, next));
@@ -919,7 +928,7 @@ impl FolderSync {
         stamp: &FileStamp,
     ) -> Result<Option<UserData>, String> {
         self.observed = None;
-        let Some(dir) = sync_dir(local) else {
+        let Some(dir) = sync_dir(local)? else {
             return Ok(None);
         };
         let folder = LockedFolder::open(local_dir, dir)?;
@@ -961,7 +970,7 @@ impl FolderSync {
     }
 
     pub fn needs_reconnect(&self, local: &UserData) -> bool {
-        sync_dir(local).is_some() && self.observed.is_none()
+        local.preferences.folder_sync_enabled && self.observed.is_none()
     }
 
     /// A proposed pull must not authorize a future overwrite until the app
@@ -986,7 +995,7 @@ impl FolderSync {
     /// Compare and replace under one lock. Only advance this client's
     /// revision once the rename has actually published the new bytes.
     pub fn push(&mut self, local_dir: &Path, data: &UserData) -> Result<(), String> {
-        let Some(dir) = sync_dir(data) else {
+        let Some(dir) = sync_dir(data)? else {
             return Ok(());
         };
         let mut folder = LockedFolder::open(local_dir, dir)?;
@@ -1215,6 +1224,29 @@ mod tests {
         assert_eq!(names(&load_user_checked(&folder).unwrap()), ["Edited"]);
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
         assert_eq!(fs::read_to_string(dir.join("user.json")).unwrap(), local);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabled_sync_cannot_silently_skip_a_missing_or_blank_folder() {
+        let dir = temp_dir("no-folder");
+        for path in [None, Some(String::new()), Some("  \t ".into())] {
+            let mut local = UserData::default();
+            let error = FolderSync::configure(&dir, &local, true, path.clone()).unwrap_err();
+            assert_eq!(error, FOLDER_PATH_REQUIRED);
+            local.preferences.folder_sync_enabled = true;
+            local.preferences.folder_sync_path = path;
+            let mut sync = FolderSync::default();
+            assert_eq!(
+                sync.pull(&dir, &local, &FileStamp::empty()).unwrap_err(),
+                FOLDER_PATH_REQUIRED
+            );
+            assert_eq!(sync.push(&dir, &local).unwrap_err(), FOLDER_PATH_REQUIRED);
+            let (mut off, disabled) = FolderSync::configure(&dir, &local, false, None).unwrap();
+            assert!(!disabled.preferences.folder_sync_enabled);
+            off.push(&dir, &disabled).unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

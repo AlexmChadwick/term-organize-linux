@@ -34,6 +34,11 @@ pub(super) fn load_startup(
             warning = Some("Kept your local changes. Turn folder sync off and back on to merge.");
         }
         Ok(None) => {}
+        Err(error) if error == store::FOLDER_PATH_REQUIRED => {
+            // Older settings could leave the switch on without a folder.
+            data.preferences.folder_sync_enabled = false;
+            warning = Some(store::FOLDER_PATH_REQUIRED);
+        }
         Err(_) => {
             warning = Some("Cannot load folder sync data. Check the folder and reconnect to merge.")
         }
@@ -65,6 +70,60 @@ pub(super) fn load_startup(
         }
     }
     (data, stamp, folder_sync, warning)
+}
+
+pub(super) enum FolderChange<'a> {
+    Toggle(bool),
+    Apply(&'a str),
+}
+
+const FOLDER_CLEARED: &str = "Folder sync is off. Apply a folder path to turn it back on.";
+
+fn stage_folder_change(
+    dir: &Path,
+    local: &UserData,
+    change: FolderChange<'_>,
+) -> Result<(store::FolderSync, UserData, Option<&'static str>), &'static str> {
+    let prefs = &local.preferences;
+    let (enabled, path, notice) = match change {
+        FolderChange::Toggle(enabled) => (enabled, prefs.folder_sync_path.clone(), None),
+        FolderChange::Apply(text) if text.trim().is_empty() => (
+            false,
+            None,
+            prefs.folder_sync_enabled.then_some(FOLDER_CLEARED),
+        ),
+        FolderChange::Apply(text) => (
+            prefs.folder_sync_enabled,
+            Some(text.trim().to_owned()),
+            None,
+        ),
+    };
+    match store::FolderSync::configure(dir, local, enabled, path) {
+        Ok((sync, data)) => Ok((sync, data, notice)),
+        Err(error) if error == store::FOLDER_PATH_REQUIRED => Err(store::FOLDER_PATH_REQUIRED),
+        Err(_) => Err(
+            "Cannot connect. Choose a separate folder with a valid user.json or an empty folder.",
+        ),
+    }
+}
+
+pub(super) fn configure_folder(state: &mut State, change: FolderChange<'_>) -> bool {
+    let (sync, next, notice) = match stage_folder_change(&store::data_dir(), &state.data, change) {
+        Ok(settings) => settings,
+        Err(message) => {
+            save_error(state, message);
+            return false;
+        }
+    };
+    let old_sync = std::mem::replace(&mut state.folder_sync, sync);
+    let previous = std::mem::replace(&mut state.data, next);
+    if !persist_with_notice(state, notice) {
+        state.data = previous;
+        state.folder_sync = old_sync;
+        return false;
+    }
+    state.generated.clear();
+    true
 }
 
 pub(super) fn read_import(
@@ -278,6 +337,50 @@ mod tests {
         assert_eq!(store::load_user_checked(&dir).unwrap(), data);
         assert!(data.saved.is_empty() && data.degree_plans.is_empty());
         assert!(!data.preferences.include_student_in_export);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_switch_requires_an_applied_path_and_clearing_disables_it() {
+        let dir = test_dir();
+        let folder = dir.join("shared");
+        let text = folder.to_string_lossy();
+        let mut local = UserData::default();
+        let mut stamp = store::FileStamp::empty();
+        for path in [None, Some("   ".to_owned())] {
+            local.preferences.folder_sync_path = path;
+            assert_eq!(
+                stage_folder_change(&dir, &local, FolderChange::Toggle(true)).unwrap_err(),
+                store::FOLDER_PATH_REQUIRED
+            );
+            assert!(!local.preferences.folder_sync_enabled);
+            assert!(!dir.join("user.json").exists());
+        }
+        let (_, applied, _) =
+            stage_folder_change(&dir, &local, FolderChange::Apply(&text)).unwrap();
+        assert!(!applied.preferences.folder_sync_enabled);
+        let (mut sync, mut on, _) =
+            stage_folder_change(&dir, &applied, FolderChange::Toggle(true)).unwrap();
+        assert!(on.preferences.folder_sync_enabled);
+        assert_eq!(save_changes(&dir, &mut on, &mut stamp, &mut sync), Ok(None));
+        let published = fs::read(folder.join("user.json")).unwrap();
+        let (mut sync, mut off, notice) =
+            stage_folder_change(&dir, &on, FolderChange::Apply("  ")).unwrap();
+        assert_eq!(notice, Some(FOLDER_CLEARED));
+        assert_eq!(
+            save_changes(&dir, &mut off, &mut stamp, &mut sync),
+            Ok(None)
+        );
+        assert!(!off.preferences.folder_sync_enabled);
+        assert_eq!(off.preferences.folder_sync_path, None);
+        assert_eq!(store::load_user_checked(&dir).unwrap(), off);
+        assert_eq!(fs::read(folder.join("user.json")).unwrap(), published);
+
+        off.preferences.folder_sync_enabled = true;
+        store::save_user(&dir, &off).unwrap();
+        let (reopened, _, _, warning) = load_startup(&dir, "202710", &[]);
+        assert!(!reopened.preferences.folder_sync_enabled);
+        assert_eq!(warning, Some(store::FOLDER_PATH_REQUIRED));
         fs::remove_dir_all(dir).unwrap();
     }
 
