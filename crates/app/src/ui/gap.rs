@@ -906,38 +906,54 @@ pub fn attach_named_course_drag(widget: &impl IsA<gtk::Widget>) {
 }
 
 pub(super) fn append_dependents(shell: &Rc<RefCell<Shell>>, root: &gtk::Box, key: &CourseKey) {
-    const LIMIT: usize = 12;
     let dependents = shell.borrow().state.borrow().index.dependents(key);
+    let shell = shell.clone();
+    append_dependent_buttons(root, dependents, move |key| open_course_window(&shell, key));
+}
+
+fn append_dependent_buttons(
+    root: &gtk::Box,
+    dependents: Vec<CourseDependent>,
+    open: impl Fn(&CourseKey) + Clone + 'static,
+) {
+    const LIMIT: usize = 12;
     if dependents.is_empty() {
         return;
     }
     root.append(&heading_label("Leads to"));
     let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    draw_dependents(shell, &content, &dependents[..dependents.len().min(LIMIT)]);
+    draw_dependents(&content, &dependents[..dependents.len().min(LIMIT)], &open);
     root.append(&content);
     if dependents.len() > LIMIT {
         let show_all = gtk::Button::with_label(&format!("Show All {}", dependents.len()));
         show_all.set_halign(gtk::Align::Start);
-        show_all.connect_clicked({
-            let shell = shell.clone();
-            move |button| {
-                while let Some(child) = content.first_child() {
-                    content.remove(&child);
-                }
-                draw_dependents(&shell, &content, &dependents);
-                button.set_visible(false);
+        show_all.connect_clicked(move |button| {
+            while let Some(child) = content.first_child() {
+                content.remove(&child);
             }
+            let buttons = draw_dependents(&content, &dependents, &open);
+            // Resume at the first newly revealed course when Show All disappears.
+            buttons[LIMIT].grab_focus();
+            button.set_visible(false);
         });
         root.append(&show_all);
     }
 }
 
-fn draw_dependents(shell: &Rc<RefCell<Shell>>, content: &gtk::Box, dependents: &[CourseDependent]) {
+fn draw_dependents(
+    content: &gtk::Box,
+    dependents: &[CourseDependent],
+    open: &(impl Fn(&CourseKey) + Clone + 'static),
+) -> Vec<gtk::Button> {
+    let mut buttons = Vec::with_capacity(dependents.len());
     for group in dependents.chunk_by(|a, b| a.role == b.role) {
-        match group[0].role {
-            PrerequisiteRole::Required => content.append(&dim_label("Required")),
-            PrerequisiteRole::Option => content.append(&dim_label("One option")),
-            PrerequisiteRole::Unknown => {}
+        let role = match group[0].role {
+            PrerequisiteRole::Required => Some(("Required", "required prerequisite")),
+            PrerequisiteRole::Option => Some(("One option", "one option among its prerequisites")),
+            PrerequisiteRole::Unknown => None,
+        };
+        if let Some((caption, _)) = role {
+            content.append(&dim_label(caption));
         }
         let row = wrapping_box();
         for dependent in group {
@@ -947,10 +963,20 @@ fn draw_dependents(shell: &Rc<RefCell<Shell>>, content: &gtk::Box, dependents: &
                 via: None,
                 is_offered: dependent.is_offered,
             };
-            row.append(&chip(shell, &item));
+            let button = chip_button(&item, open.clone());
+            if let Some((_, description)) = role {
+                button.update_property(&[gtk::accessible::Property::Description(description)]);
+            }
+            // Only the button should be a tab stop, not its flow box wrapper.
+            let child = gtk::FlowBoxChild::new();
+            child.set_focusable(false);
+            child.set_child(Some(&button));
+            row.append(&child);
+            buttons.push(button);
         }
         content.append(&row);
     }
+    buttons
 }
 
 pub fn requisite_block(
@@ -1070,6 +1096,11 @@ fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind
 }
 
 fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
+    let shell = shell.clone();
+    chip_button(item, move |key| open_course_window(&shell, key)).upcast()
+}
+
+fn chip_button(item: &RequisiteItem, open: impl Fn(&CourseKey) + 'static) -> gtk::Button {
     let text = match &item.kind {
         ItemKind::Course(key) => {
             if let Some(via) = &item.via {
@@ -1095,12 +1126,9 @@ fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
         button.add_css_class("req-grey");
     }
     if let Some(key) = item.course_key().cloned() {
-        button.connect_clicked({
-            let shell = shell.clone();
-            move |_| open_course_window(&shell, &key)
-        });
+        button.connect_clicked(move |_| open(&key));
     }
-    button.upcast()
+    button
 }
 
 /// Small whole-number stepper. The label reads `Credits: 4 (1 to 8)`.
@@ -2827,6 +2855,93 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn focused_button(window: &gtk::Window, label: &str) -> gtk::Button {
+        let focused = gtk::prelude::GtkWindowExt::focus(window).expect("a focused widget");
+        let button = focused
+            .downcast::<gtk::Button>()
+            .expect("focus on a button");
+        assert_eq!(button.label().as_deref(), Some(label));
+        button
+    }
+
+    fn check_dependent(window: &gtk::Window, number: u32) -> gtk::Button {
+        use glib::translate::{from_glib_full, ToGlibPtr};
+
+        let button = focused_button(window, &format!("CS {number}"));
+        let expected = match number {
+            3000..=3005 => c"required prerequisite",
+            3006..=3012 => c"one option among its prerequisites",
+            _ => {
+                assert!(!gtk::test_accessible_has_property(
+                    &button,
+                    gtk::AccessibleProperty::Description
+                ));
+                return button;
+            }
+        };
+        // GTK's variadic test helper has no safe gtk-rs binding. Description
+        // takes a NUL-terminated string and returns an owned mismatch or NULL.
+        let mismatch: Option<glib::GString> = unsafe {
+            from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
+                button.upcast_ref::<gtk::Accessible>().to_glib_none().0,
+                gtk::ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                expected.as_ptr(),
+            ))
+        };
+        assert_eq!(mismatch, None, "description of CS {number}");
+        button
+    }
+
+    #[test]
+    #[ignore = "requires a display and GTK_A11Y=test"]
+    fn dependent_buttons_keep_roles_and_tab_order_across_show_all() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let before = gtk::Button::with_label("Before");
+        let after = gtk::Button::with_label("After");
+        root.append(&before);
+        let dependents = (3000..3014)
+            .map(|number| CourseDependent {
+                key: CourseKey::parse(&format!("CS {number}")).unwrap(),
+                role: match number {
+                    3000..=3005 => PrerequisiteRole::Required,
+                    3006..=3012 => PrerequisiteRole::Option,
+                    _ => PrerequisiteRole::Unknown,
+                },
+                is_offered: number != 3013,
+            })
+            .collect();
+        let opened = Rc::new(RefCell::new(None));
+        append_dependent_buttons(&root, dependents, {
+            let opened = opened.clone();
+            move |key| *opened.borrow_mut() = Some(key.clone())
+        });
+        root.append(&after);
+        window.set_child(Some(&root));
+        window.present();
+        gtk::test_widget_wait_for_draw(&window);
+        assert!(before.grab_focus());
+        for number in 3000..3012 {
+            assert!(root.child_focus(gtk::DirectionType::TabForward));
+            check_dependent(&window, number);
+        }
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        focused_button(&window, "Show All 14").emit_clicked();
+        gtk::test_widget_wait_for_draw(&window);
+        check_dependent(&window, 3012).emit_clicked();
+        assert_eq!(*opened.borrow(), CourseKey::parse("CS 3012"));
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        check_dependent(&window, 3013);
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        assert!(after.is_focus());
+        for number in (3000..3014).rev() {
+            assert!(root.child_focus(gtk::DirectionType::TabBackward));
+            check_dependent(&window, number);
+        }
+        window.close();
+    }
 
     #[test]
     fn lost_worker_reply_ends_loading_and_allows_retry() {

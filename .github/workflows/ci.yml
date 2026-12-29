@@ -34,6 +34,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Tests
         run: cargo test --workspace
+      - name: Dependent button accessibility and keyboard navigation
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test \
+            xvfb-run -a -s "-screen 0 1440x900x24" \
+            cargo test -p termorganize ui::gap::tests::dependent_buttons_keep_roles_and_tab_order_across_show_all -- --ignored --exact
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Release build
