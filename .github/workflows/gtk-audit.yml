@@ -42,13 +42,16 @@ jobs:
           cargo build --locked -p termorganize
           HOME=$(mktemp -d)
           export HOME
-          mkdir -p "$HOME/.config/gtk-4.0"
-          printf '[Settings]\ngtk-font-name=Sans 18\n' > "$HOME/.config/gtk-4.0/settings.ini"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          mkdir -p "$XDG_CONFIG_HOME/gtk-4.0"
+          # Session settings can override gtk-font-name in settings.ini.
+          printf 'window, popover { font-size: 18pt; }\n' > "$XDG_CONFIG_HOME/gtk-4.0/gtk.css"
           export GSK_RENDERER=cairo GDK_BACKEND=x11 ADW_DEBUG_HIGH_CONTRAST=1
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash -e -c '
             pulseaudio --start
             openbox &
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
+            gsettings set org.gnome.desktop.interface font-name "Sans 18"
             /usr/bin/python3 -u tests/gtk_audit.py "$CARGO_TARGET_DIR/debug/termorganize" /tmp/gtk-views
           '
       - name: Save the synthetic desktop for visual review

@@ -159,10 +159,17 @@ def traverse(app, viewer):
             action("generate")
             inspect(app, viewer, "Schedule preview", landmark="Meeting times")
             # The chart sits below the survey in the right pane at 18 pt.
-            subprocess.run(["xdotool", "mousemove", "1050", "610", "click",
-                            "--repeat", "45", "--delay", "40", "5"], check=True)
+            subprocess.run(["xdotool", "mousemove", "1050", "350", "click",
+                            "--repeat", "160", "--delay", "20", "5"], check=True)
             settle(1)
             capture("Week")
+            # Its 38em minimum height is about 912px at 18pt and 96dpi.
+            # Detect a desktop quietly reverting to the default text size.
+            week = next(item for item in walk(app) if item.getRole() == pyatspi.ROLE_IMAGE
+                        and item.name.startswith("Week view."))
+            width, height = week.queryComponent().getSize()
+            print("Rendered week size", width, height)
+            assert height >= 800, "large text was not applied to the week chart"
 
     keys("ctrl+comma")
     inspect(app, viewer, "Preferences", "Color scheme")
