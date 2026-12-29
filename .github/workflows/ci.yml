@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus \
             xdg-desktop-portal xdg-desktop-portal-gtk appstream desktop-file-utils \
-            flatpak-builder librsvg2-bin file shellcheck libglib2.0-bin xdotool imagemagick
+            flatpak-builder librsvg2-bin file shellcheck libglib2.0-bin
           sudo mkdir -p /workspace
           sudo touch /workspace/.native-build.lock
           sudo chown "$USER" /workspace/.native-build.lock
@@ -52,19 +52,21 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           shellcheck packaging/*.sh
           SH
-      - name: Release build and screenshots
+      - name: Live course and degree lookups on release PRs
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
         run: |
-          flock /workspace/.native-build.lock cargo build --locked --release
-          flock /workspace/.native-build.lock dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" \
-            packaging/capture-screenshots.sh /tmp/screenshots
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-screenshots
-          path: /tmp/screenshots/*.png
-          retention-days: 2
+          flock /workspace/.native-build.lock cargo test --locked -p termorganize-core --lib -- --ignored --test-threads=1
+      - name: Release build
+        run: flock /workspace/.native-build.lock cargo build --locked --release
       - name: Package layout, metadata, license texts, user services and reinstall
         run: |
           flock /workspace/.native-build.lock bash -euo pipefail <<'SH'
+          tag=$(python3 packaging/check-version.py)
+          packaging/write-release-notes.sh "$tag" | cmp - "docs/RELEASE_NOTES_${tag#v}.md"
+          if RELEASE_TAG=v0.0.0 python3 packaging/check-version.py; then
+            echo "release preflight accepted a mismatched tag" >&2
+            exit 1
+          fi
           python3 packaging/test-install.py
           python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
           flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null

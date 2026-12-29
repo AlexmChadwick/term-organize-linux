@@ -1,0 +1,60 @@
+# Term Organize v1.1.0 for Linux
+
+**Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.**
+
+Plan a semester offline using the Fall 2026 and Spring 2027 catalogs. Search shows waitlist availability and marks sections restricted to the College of Professional Studies. Calendar exports include final exams. Refresh seats online before relying on a snapshot.
+
+The [source for this build](https://github.com/AlexmChadwick/term-organize-linux/tree/v1.1.0) is available under AGPL-3.0-only. Course information is © Northeastern University and is outside that grant.
+
+## Verify the download
+
+Choose one x86_64 package below. Download it with `SHA256SUMS`, `SHA256SUMS.asc` and `term-organize-release-key.asc` to a clean directory. Check the signing fingerprint with the maintainer before trusting the key. Stop if any command fails.
+
+```bash
+(
+  set -eu
+  export GNUPGHOME
+  GNUPGHOME=$(mktemp -d)
+  trap 'rm -rf "$GNUPGHOME"' EXIT
+  fingerprint=52763E589A37573E2C755AE2A12052B3ED284C89
+  gpg --batch --import term-organize-release-key.asc
+  test "$(gpg --batch --with-colons --fingerprint | awk -F: '$1=="fpr" {print $10; exit}')" = "$fingerprint"
+  gpg --batch --export "$fingerprint" > "$GNUPGHOME/release.gpg"
+  gpgv --keyring "$GNUPGHOME/release.gpg" SHA256SUMS.asc SHA256SUMS
+  sha256sum --check --ignore-missing SHA256SUMS
+)
+```
+
+Confirm your chosen filename appears with `OK`. Only files present in the directory are checked.
+
+## Flatpak
+
+The bundle includes `pdftotext` for PDF import. Install the GNOME 51 runtime from Flathub and the app from the downloaded file.
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.gnome.Platform//51
+flatpak install --user ./TermOrganize-v1.1.0-x86_64.flatpak
+flatpak run org.termorganize.TermOrganize
+```
+
+## AppImage
+
+GTK and libadwaita are bundled. On Ubuntu 24.04, install `libfuse2t64` for mounting and `poppler-utils` for PDF import. To run without FUSE, use `--appimage-extract-and-run`.
+
+```bash
+chmod +x TermOrganize-v1.1.0-x86_64.AppImage
+./TermOrganize-v1.1.0-x86_64.AppImage
+```
+
+## Native tarball
+
+Keep the extracted `bin` and `share` directories together. The binary uses the host GTK 4.14 and libadwaita 1.5 or newer. On Ubuntu 24.04 run
+
+```bash
+sudo apt install libgtk-4-1 libadwaita-1-0 poppler-utils
+tar -xzf TermOrganize-v1.1.0-x86_64.tar.gz
+./TermOrganize-v1.1.0-x86_64/bin/termorganize
+```
+
+Install `libnotify-bin` for native seat notifications. These desktop packages do not include the optional MCP server.

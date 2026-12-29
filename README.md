@@ -8,6 +8,18 @@ Course information is copyright Northeastern University. This program is free so
 
 The notices in the app call this an independent Linux adaptation of [SearchNEU](https://github.com/sandboxnu/searchneu). The source offer in the app points at <https://github.com/AlexmChadwick/term-organize-linux>.
 
+## Install on Linux
+
+For now, use the [source build](#build-test-and-run). Version 1.1.0 is in preparation. The [release notes draft](docs/RELEASE_NOTES_1.1.0.md) explains how to verify and run an x86_64 bundle once it is available. Check [GitHub Releases](https://github.com/AlexmChadwick/term-organize-linux/releases) for published files.
+
+| Package | What to install |
+| --- | --- |
+| Flatpak file | Flatpak and GNOME Platform 51. The file includes the PDF importer. Flathub supplies the runtime. |
+| AppImage | GTK and libadwaita are included. Install FUSE 2 or use `--appimage-extract-and-run`. |
+| Native tarball | GTK 4.14 and libadwaita 1.5 or newer. Keep `bin` and `share` together after extraction. |
+
+The AppImage and native tarball use the host's `pdftotext` for PDF import. All three packages include the desktop app, both snapshots and license texts. Build the optional [MCP server](#local-mcp-server) separately.
+
 ## Privacy
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
@@ -64,14 +76,16 @@ You need a C compiler (the catalog decoder compiles the vendored LZFSE sources),
 On Ubuntu 24.04 these packages provide GTK 4.14 and libadwaita 1.5:
 
 ```bash
-sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev poppler-utils
-cargo test --workspace
-cargo run --release -p termorganize
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev poppler-utils desktop-file-utils python3
+export CARGO_TARGET_DIR=$(mktemp -d)
+cargo test --locked --workspace
+cargo run --locked --release -p termorganize
+cargo clean
 ```
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb.
+CI runs formatting, locked workspace checks, tests, Clippy with warnings denied, a release build, installation checks and a GTK layout smoke test under Xvfb. See the [release checklist](docs/RELEASE_CHECKLIST.md) for the commands.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
 
@@ -92,12 +106,14 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-`packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage. All three layouts use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/RUST-NOTICES.txt` under the install prefix.
+The native installation and all three packages use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/RUST-NOTICES.txt` under the install prefix.
 
 For a per-user install, run these commands from the repository root. The installer requires both bundled catalog files before it starts the build. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service installer quotes the executable path for D-Bus and systemd, including home directories with spaces or ampersands.
 
 ```bash
+export CARGO_TARGET_DIR=$(mktemp -d)
 python3 packaging/install-app.py "$HOME/.local"
+cargo clean
 install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/applications/org.termorganize.TermOrganize.desktop
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
@@ -121,17 +137,19 @@ The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and openin
 With the build dependencies above plus `appstream`, `desktop-file-utils`, `librsvg2-bin`, `file` and `flatpak-builder`, check the manifest and shared installation layout locally.
 
 ```bash
-cargo build --locked --release -p termorganize
+export CARGO_TARGET_DIR=$(mktemp -d)
+python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
 flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
 appdir=$(mktemp -d)
 packaging/install-app.sh "$appdir/usr"
 packaging/verify-install.sh "$appdir/usr"
 appstreamcli validate-tree --no-net "$appdir"
+cargo clean
 ```
 
-For the complete x86_64 bundles, install the system packages and Flatpak runtimes listed in [the release workflow](.github/workflows/release.yml), then run `packaging/build-release.sh`. It vendors locked crates, builds the Flatpak and runs linuxdeploy with the GTK 4 plugin. It checks each installation and leaves the unsigned bundles and `AppDir` in `dist/`. The script does not publish anything.
+For complete x86_64 builds, follow the [release checklist](docs/RELEASE_CHECKLIST.md). The Flatpak script fetches a pushed Git commit and the archives in `packaging/cargo-sources.json`, then builds with downloads disabled. The native script stages the tarball before running linuxdeploy with the GTK 4 plugin. Both scripts leave unsigned files in `dist/`.
 
-Both installations include the AGPL text, `NOTICE.md` and the LZFSE license under `share/termorganize` relative to `/app` or `AppDir/usr`. The Flatpak includes Poppler's `pdftotext` and its notices under `/app/share/licenses/poppler`. The AppImage uses `pdftotext` from the host.
+All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak includes Poppler's notices under `/app/share/licenses/poppler`.
 
 ## Local MCP server
 

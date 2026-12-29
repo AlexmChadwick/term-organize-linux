@@ -16,6 +16,3 @@ import -window "$win" "$out/search.png"
 xdotool key ctrl+2
 sleep 2
 import -window "$win" "$out/subjects.png"
-xdotool key ctrl+5
-sleep 2
-import -window "$win" "$out/rooms.png"
