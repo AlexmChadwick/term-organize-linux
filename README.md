@@ -62,7 +62,7 @@ Shortcuts:
 
 Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove its limit. For schedule credits, one value sets an exact target. Clear both the minimum and maximum and press Enter to remove the credit target. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
-In Preferences, **Import data** replaces your plans and other data from a complete version 1 JSON backup. It keeps your local student export setting, sync switch and sync folder path. Press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type.
+In Preferences, **Import data** replaces your plans and other data from a complete version 1 JSON backup. It keeps your local student export setting, sync switch and sync folder path. Press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type. If the local save fails, fix the write problem and press Enter again to retry the same path.
 
 ## Build, test, and run
 

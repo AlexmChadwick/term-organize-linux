@@ -4746,10 +4746,12 @@ fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
+    data_group.set_description(Some("Import keeps your export and sync settings. At launch, a newer copy in your sync folder replaces local data."));
     let include = adw::SwitchRow::new();
     include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
+    include.set_subtitle(
+        "Also include the audit filename in JSON exports. Folder sync always omits all three.",
+    );
     include.set_active(
         shell
             .borrow()
