@@ -383,6 +383,33 @@ fn malformed_clocks_do_not_supply_partial_limits_or_blocks() {
 }
 
 #[test]
+fn malformed_meridiems_do_not_leave_a_bare_clock() {
+    let base = existing_survey();
+    for text in [
+        "Done by 5 amx",
+        "Done by 5:3pmx",
+        "Nothing before 10 A.Mx",
+        "Work Tuesdays 6-8 pmx",
+        "Work Tuesdays 6-8 P.M2",
+        "Work Tuesdays 6 amx-8",
+        "No classes on Monday from 6pm to 8 pmx",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.filled_count(), 1, "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+    for text in ["Done by 5 and lunch", "Done by 5 p.m. and lunch"] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.latest_end.as_deref(), Some("17:00"), "{text}");
+        assert!(draft.applied(&base).lunch.is_some(), "{text}");
+    }
+}
+
+#[test]
 fn trailing_pm_can_finish_a_shift_anywhere_in_the_five_oclock_hour() {
     let base = existing_survey();
     for (text, start, end) in [

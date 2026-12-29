@@ -833,7 +833,9 @@ fn clock_string(minutes: i32) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\s*[ap]\.?m)?)\b";
+// Capture the whole meridiem token, even when malformed. Otherwise the
+// boundary after "5" in "5 amx" lets the regex skip the suffix entirely.
+const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\s*[ap]\.?m\w*)?)\b";
 const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
 const DAY_JOIN: &str = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*)";
 const DAY_TIME_SEP: &str = r"(?:\s+|\s*[,:]\s*)";
