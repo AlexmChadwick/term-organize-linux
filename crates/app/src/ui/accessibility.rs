@@ -2,12 +2,28 @@
 use super::*;
 
 pub(super) fn label(widget: &impl IsA<gtk::Accessible>, text: &str) {
-    // GtkButton's implicit label relation takes precedence over the explicit
-    // name. A day toggle would otherwise be announced as just "M" or "R".
-    if widget.is::<gtk::Button>() {
+    // GTK's implicit label relation takes precedence over the explicit name.
+    // It can expose just a day abbreviation or the drop-down's selected item.
+    if widget.is::<gtk::Button>() || widget.is::<gtk::DropDown>() {
         widget.reset_relation(gtk::AccessibleRelation::LabelledBy);
     }
     widget.update_property(&[gtk::accessible::Property::Label(text)]);
+    if let Some(menu) = widget.as_ref().dynamic_cast_ref::<gtk::DropDown>() {
+        // The inner toggle receives keyboard focus. Keep the selected value
+        // in its name, even when a new model replaces the current item.
+        let name = text.to_owned();
+        let update = move |menu: &gtk::DropDown| {
+            if let Some(button) = menu.first_child().and_downcast::<gtk::ToggleButton>() {
+                let title = match menu.selected_item().and_downcast::<gtk::StringObject>() {
+                    Some(item) => format!("{name}, {}", item.string()),
+                    None => name.clone(),
+                };
+                label(&button, &title);
+            }
+        };
+        update(menu);
+        menu.connect_selected_item_notify(update);
+    }
 }
 
 // A focused entry may expose its internal GtkText separately over AT-SPI.

@@ -137,6 +137,18 @@ fn free_rooms_names_the_day_menu_and_both_date_widgets() {
 
     let (days, date) = room_date_controls(3, "2026-09-16");
     assert_label(&days, c"Day");
+    assert!(!gtk::test_accessible_has_relation(
+        &days,
+        gtk::AccessibleRelation::LabelledBy
+    ));
+    let button = days
+        .first_child()
+        .and_downcast::<gtk::ToggleButton>()
+        .unwrap();
+    assert_label(&button, c"Day, Wednesday");
+    days.set_selected(5);
+    assert_label(&days, c"Day");
+    assert_label(&button, c"Day, Friday");
     assert_label(&date, c"Date, YYYY-MM-DD");
     assert_label(&date.delegate().unwrap(), c"Date, YYYY-MM-DD");
 }
