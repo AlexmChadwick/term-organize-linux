@@ -39,6 +39,8 @@ jobs:
       - name: Check keyboard traversal and speech at large text
         shell: flock /workspace/.native-build.lock bash -e {0}
         run: |
+          # Check the test targets against Ubuntu 24.04 and its GTK 4.14 API.
+          cargo check --locked --workspace --all-targets
           cargo build --locked -p termorganize
           HOME=$(mktemp -d)
           export HOME
@@ -63,4 +65,4 @@ jobs:
           retention-days: 1
       - name: Clean
         if: always()
-        run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core
+        run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core -p term-organize-mcp

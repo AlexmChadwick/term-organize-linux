@@ -2177,7 +2177,8 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     let search = gtk::SearchEntry::builder()
-        .placeholder_text("Building, like WVH")
+        .placeholder_text("Building code")
+        .tooltip_text("Building, like WVH")
         .text(&query)
         .build();
     focus::mark(&search, "rooms");
@@ -2215,6 +2216,21 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     root.upcast()
 }
 
+// A single long button can push the whole start pane past its left edge,
+// hiding part of the plan list as well. Let its label use another line.
+fn plan_button(title: &str) -> gtk::Button {
+    let label = gtk::Label::builder()
+        .label(title)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .justify(gtk::Justification::Center)
+        .build();
+    let button = gtk::Button::builder().child(&label).build();
+    button.add_css_class("text-button");
+    accessibility::label(&button, title);
+    button
+}
+
 fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let snapshot = schedule_snapshot(shell);
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
@@ -2223,7 +2239,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.set_margin_top(8);
     side.set_margin_start(8);
     side.set_margin_end(8);
-    let new_button = gtk::Button::with_label("New schedule");
+    let new_button = plan_button("New schedule");
     focus::mark(&new_button, "new-schedule");
     new_button.connect_clicked({
         let shell = shell.clone();
@@ -2774,13 +2790,13 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let side = gtk::Box::new(gtk::Orientation::Vertical, 6);
     side.set_margin_top(8);
     side.set_margin_start(8);
-    let new_button = gtk::Button::with_label("New degree plan");
+    let new_button = plan_button("New degree plan");
     focus::mark(&new_button, "new-degree");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_degree(&shell)
     });
-    let import = gtk::Button::with_label("Import PDF");
+    let import = plan_button("Import PDF");
     import.connect_clicked({
         let shell = shell.clone();
         move |_| import_degree(&shell)
@@ -2888,6 +2904,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     plan_title.add_css_class("title-1");
     plan_title.set_xalign(0.0);
     plan_title.set_wrap(true);
+    plan_title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     main.append(&plan_title);
     main.append(&dim_label(&snap.totals));
     if !snap.checks.is_empty() {

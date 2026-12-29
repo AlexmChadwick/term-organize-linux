@@ -37,7 +37,9 @@ pub fn install_css() {
     };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
-        ".req-chip { padding: 2px 4px; }
+        "label.heading { font-size: 1em; }
+         label.title-2 { font-size: 1.3em; }
+         .req-chip { padding: 2px 4px; }
          .req-grey { border: 1px dashed currentColor; }
          .week-chart { min-height: 38em; min-width: 43em; }
          .week-chart.weekends { min-width: 59em; }

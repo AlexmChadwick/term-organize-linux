@@ -352,6 +352,24 @@ fn keyboard_focus_reveals_results_below_oversized_filters() {
 
 #[gtk::test]
 #[ignore = "requires a display with GTK_A11Y=test"]
+fn plan_buttons_wrap_without_widening_the_plan_list() {
+    adw::init().unwrap();
+    let button = plan_button("New degree plan");
+    assert_label(&button, c"New degree plan");
+    assert_eq!(button.accessible_role(), gtk::AccessibleRole::Button);
+    let label = button.child().and_downcast::<gtk::Label>().unwrap();
+    let (minimum, natural, _, _) = label.measure(gtk::Orientation::Horizontal, -1);
+    assert!(minimum < natural);
+    let height = |width| label.measure(gtk::Orientation::Vertical, width).0;
+    assert!(height(minimum) > height(natural));
+    for title in ["New schedule", "New degree plan", "Import PDF"] {
+        let (min, preferred, _, _) = plan_button(title).measure(gtk::Orientation::Horizontal, -1);
+        assert!(min < preferred, "{title} cannot shrink");
+    }
+}
+
+#[gtk::test]
+#[ignore = "requires a display with GTK_A11Y=test"]
 fn equivalence_choices_include_both_courses() {
     let (yes, no) = gap::equivalence_buttons(
         &CourseKey::parse("CS 2000").unwrap(),
