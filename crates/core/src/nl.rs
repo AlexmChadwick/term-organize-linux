@@ -643,12 +643,17 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
         ))
         .unwrap()
     });
-    // Inspect only the words immediately after this daily unit. A later
-    // minimum in a different clause must not suppress an explicit cap.
+    // A punctuated qualifier must stand on its own. In "at most 3 classes
+    // a day, minimum 4 hours daily" the minimum introduces a new quantity.
     static LOWER_BOUND: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"^[ \t]*(?:\+|(?:min(?:imum)?|(?:at|as) a minimum|is (?:the|my) minimum|",
+        let qualifier = concat!(
+            r"(?:\+|(?:min(?:imum)?|(?:at|as) a minimum|is (?:the|my) minimum|",
             r"at least|or (?:more|higher|greater|above)|and (?:up|above)|plus)\b)",
+        );
+        let parenthetical = format!(r"(?:[,:-][ \t]*)?\([ \t]*{qualifier}[ \t]*\)");
+        let trailing = format!(r"[,:-][ \t]*{qualifier}[ \t]*(?:$|[,;.!?\n]|(?:and|but)\b)");
+        Regex::new(&format!(
+            r"^[ \t]*(?:{qualifier}|{parenthetical}|{trailing})"
         ))
         .unwrap()
     });

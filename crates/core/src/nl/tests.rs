@@ -571,6 +571,36 @@ fn trailing_minima_leave_independent_caps_intact() {
 }
 
 #[test]
+fn punctuated_minima_do_not_set_or_erase_daily_caps() {
+    let base = existing_survey();
+    for text in [
+        "3 classes a day, minimum",
+        "4 hours daily (minimum)",
+        "Three classes per day, at least",
+        "Four hours daily (or more)",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+
+    let mut expected = base.clone();
+    expected.max_minutes_per_day = Some(300);
+    for text in [
+        "3 classes a day, minimum, at most five hours daily",
+        "At most five hours daily and 4 hours daily (minimum)",
+        "4 hours daily (minimum), at most five hours daily",
+        "At most five hours daily, minimum 3 classes a day",
+        "At most five hours daily, at least 3 classes a day",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
+    }
+}
+
+#[test]
 fn daily_hour_caps_use_swift_quantity_cues() {
     assert!(matches!(
         interpret("eleven hours a day"),
