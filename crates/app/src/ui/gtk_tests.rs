@@ -116,25 +116,25 @@ fn detail_notices_follow_focus_and_survive_page_replacement() {
     course.window.destroy();
 }
 
+fn assert_label(widget: &impl IsA<gtk::Accessible>, expected: &std::ffi::CStr) {
+    // SAFETY: GTK's variadic test helper takes a C string for Label and
+    // returns either null on a match or an owned diagnostic string.
+    let mismatch: Option<glib::GString> = unsafe {
+        glib::translate::from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
+            widget.as_ref().as_ptr(),
+            gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+            expected.as_ptr(),
+        ))
+    };
+    assert!(
+        mismatch.is_none(),
+        "expected {expected:?}, got {mismatch:?}"
+    );
+}
+
 #[gtk::test]
 #[ignore = "requires a display with GTK_A11Y=test"]
 fn free_rooms_names_the_day_menu_and_both_date_widgets() {
-    fn assert_label(widget: &impl IsA<gtk::Accessible>, expected: &std::ffi::CStr) {
-        // SAFETY: GTK's variadic test helper takes a C string for Label and
-        // returns either null on a match or an owned diagnostic string.
-        let mismatch: Option<glib::GString> = unsafe {
-            glib::translate::from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
-                widget.as_ref().as_ptr(),
-                gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
-                expected.as_ptr(),
-            ))
-        };
-        assert!(
-            mismatch.is_none(),
-            "expected {expected:?}, got {mismatch:?}"
-        );
-    }
-
     let (days, date) = room_date_controls(3, "2026-09-16");
     assert_label(&days, c"Day");
     assert!(!gtk::test_accessible_has_relation(
@@ -151,4 +151,51 @@ fn free_rooms_names_the_day_menu_and_both_date_widgets() {
     assert_label(&button, c"Day, Friday");
     assert_label(&date, c"Date, YYYY-MM-DD");
     assert_label(&date.delegate().unwrap(), c"Date, YYYY-MM-DD");
+}
+
+#[gtk::test]
+#[ignore = "requires a display with GTK_A11Y=test"]
+fn room_list_follows_search_and_names_unsplit_time_ranges() {
+    adw::init().unwrap();
+    let room = RoomBar {
+        label: "Example 100".into(),
+        status: "Free until 9:00 AM".into(),
+        free: true,
+        free_spans: vec![420..540, 630..1320],
+        classes: vec![(540, 630, "CS 3000".into())],
+    };
+    let list = room_list::results(vec![room], Some(480), 3, "2026-09-16");
+    let row = list.row_at_index(0).unwrap();
+    assert_eq!(list.accessible_role(), gtk::AccessibleRole::List);
+    assert_eq!(row.accessible_role(), gtk::AccessibleRole::ListItem);
+    assert_label(&list, c"Room availability, Wednesday, 2026-09-16");
+    assert_label(&row, c"Example 100 at 8:00 AM, Free until 9:00 AM. Free 7:00 AM to 9:00 AM. CS 3000 9:00 AM to 10:30 AM. Free 10:30 AM to 10:00 PM");
+    assert!(has_label(
+        row.upcast_ref(),
+        "Free 7:00 AM to 9:00 AM. CS 3000 9:00 AM to 10:30 AM. Free 10:30 AM to 10:00 PM"
+    ));
+
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let search = gtk::SearchEntry::new();
+    let next = gtk::Button::with_label("Next");
+    page.append(&search);
+    page.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .build(),
+    );
+    page.append(&next);
+    let window = adw::Window::builder()
+        .content(&page)
+        .default_width(380)
+        .default_height(400)
+        .build();
+    activate(&window);
+    assert!(search.grab_focus());
+    assert!(page.child_focus(gtk::DirectionType::TabForward));
+    assert!(row.has_focus());
+    assert!(page.child_focus(gtk::DirectionType::TabForward));
+    assert!(next.has_focus());
+    window.destroy();
 }

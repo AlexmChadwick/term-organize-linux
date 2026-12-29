@@ -37,6 +37,7 @@ mod focus;
 mod gap;
 #[cfg(test)]
 mod gtk_tests;
+mod room_list;
 mod schedule_edits;
 mod validation;
 use feedback::{chosen_path, error_notice, toast};
@@ -2017,14 +2018,8 @@ struct RoomBar {
     label: String,
     status: String,
     free: bool,
-    free_spans: Vec<(i32, i32, bool)>,
+    free_spans: Vec<std::ops::Range<i32>>,
     classes: Vec<(i32, i32, String)>,
-}
-
-struct RoomCanvas {
-    dark: bool,
-    marker: Option<i32>,
-    rows: Vec<RoomBar>,
 }
 
 fn room_bars(shell: &Rc<RefCell<Shell>>) -> (i32, String, String, Vec<RoomBar>, Option<i32>) {
@@ -2050,7 +2045,7 @@ fn room_bars(shell: &Rc<RefCell<Shell>>) -> (i32, String, String, Vec<RoomBar>, 
             label: room.label(),
             status: status.summary(),
             free: status.is_free(),
-            free_spans: split_free(&stretches, marker),
+            free_spans: stretches,
             classes: bookings
                 .iter()
                 .map(|booking| (booking.start, booking.end, booking.course.to_string()))
@@ -2083,25 +2078,6 @@ fn today_marker(date: &str) -> Option<i32> {
         .then_some(minutes)
 }
 
-fn split_free(stretches: &[std::ops::Range<i32>], marker: Option<i32>) -> Vec<(i32, i32, bool)> {
-    let mut out = Vec::new();
-    for stretch in stretches {
-        let Some(marker) = marker else {
-            out.push((stretch.start, stretch.end, false));
-            continue;
-        };
-        if marker <= stretch.start {
-            out.push((stretch.start, stretch.end, false));
-        } else if marker >= stretch.end {
-            out.push((stretch.start, stretch.end, true));
-        } else {
-            out.push((stretch.start, marker, true));
-            out.push((marker, stretch.end, false));
-        }
-    }
-    out
-}
-
 fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
     let days = gtk::DropDown::from_strings(&[
         "Sunday",
@@ -2127,7 +2103,7 @@ fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
 
 fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let (day, query, date, bars, marker) = room_bars(shell);
-    let root = page_column("Free rooms", "Each bar is one room from 7:00 AM to 10:00 PM. Green is free. Gray is a class. A blue line marks the current time when the date is today.");
+    let root = page_column("Free rooms", "Each bar runs from 7:00 AM to 10:00 PM with hourly ticks. A vertical line marks the current time today. Use the arrow keys to browse rooms.");
     let controls = wrapping_box();
     let (days, date_entry) = room_date_controls(day, &date);
     days.connect_selected_notify({
@@ -2178,21 +2154,11 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     if bars.is_empty() {
         root.append(&dim_label("No rooms match. Try another building code."));
     } else {
-        let drawing = gtk::DrawingArea::new();
-        let height = 36 + bars.len() as i32 * 36;
-        drawing.set_content_height(height);
-        drawing.set_hexpand(true);
-        drawing.set_vexpand(true);
-        let dark = adw::StyleManager::default().is_dark();
-        let view = RoomCanvas {
-            dark,
-            marker,
-            rows: bars,
-        };
-        drawing.set_draw_func(move |_, cr, width, height| draw_rooms(cr, width, height, &view));
+        let results = room_list::results(bars, marker, day, &date);
         root.append(
             &gtk::ScrolledWindow::builder()
-                .child(&drawing)
+                .child(&results)
+                .hscrollbar_policy(gtk::PolicyType::Never)
                 .vexpand(true)
                 .build(),
         );
@@ -3295,112 +3261,6 @@ fn draw_week(
         let chars = ((col - 16.0) / 7.2).floor().max(1.0) as usize;
         let _ = cr.show_text(&short_text(&block.label, chars));
         let _ = cr.restore();
-    }
-}
-
-fn draw_rooms(cr: &gtk::cairo::Context, width: i32, height: i32, view: &RoomCanvas) {
-    let width = width as f64;
-    let _height = height as f64;
-    if view.dark {
-        cr.set_source_rgb(0.12, 0.12, 0.14);
-    } else {
-        cr.set_source_rgb(0.98, 0.98, 0.97);
-    }
-    let _ = cr.paint();
-    let inset = 14.0;
-    let label_w = 228.0;
-    let track_x = inset + label_w + 12.0;
-    let track_w = (width - track_x - inset).max(48.0);
-    let start = rooms::Moment::FIRST_CLASS;
-    let end = rooms::Moment::LAST_CLASS;
-    let span = f64::from(end - start);
-    let x_at = |minutes: i32| {
-        let clamped = minutes.clamp(start, end);
-        track_x + track_w * f64::from(clamped - start) / span
-    };
-    if view.dark {
-        cr.set_source_rgb(0.75, 0.75, 0.78);
-    } else {
-        cr.set_source_rgb(0.35, 0.35, 0.38);
-    }
-    cr.set_font_size(11.0);
-    cr.move_to(inset, 18.0);
-    let _ = cr.show_text("Room");
-    let step = if track_w < 520.0 { 2 } else { 1 };
-    let mut hour = start / 60;
-    let last_hour = end / 60;
-    while hour <= last_hour {
-        cr.move_to(x_at(hour * 60) - 10.0, 18.0);
-        let _ = cr.show_text(&hour_axis_label(hour));
-        hour += step;
-    }
-    for (index, row) in view.rows.iter().enumerate() {
-        let y = 30.0 + index as f64 * 36.0;
-        let bar_y = y + 8.0;
-        cr.set_font_size(13.0);
-        if view.dark {
-            cr.set_source_rgb(0.92, 0.92, 0.94);
-        } else {
-            cr.set_source_rgb(0.12, 0.12, 0.14);
-        }
-        cr.move_to(inset, y + 14.0);
-        let _ = cr.show_text(&short_text(&row.label, 16));
-        cr.set_font_size(11.0);
-        if row.free {
-            cr.set_source_rgb(0.16, 0.55, 0.32);
-        } else if view.dark {
-            cr.set_source_rgb(0.70, 0.70, 0.74);
-        } else {
-            cr.set_source_rgb(0.40, 0.40, 0.44);
-        }
-        cr.move_to(inset, y + 28.0);
-        let _ = cr.show_text(&short_text(&row.status, 36));
-        cr.set_source_rgba(0.5, 0.5, 0.5, 0.16);
-        cr.rectangle(track_x, bar_y, track_w, 18.0);
-        let _ = cr.fill();
-        for (from, to, past) in &row.free_spans {
-            let x0 = x_at(*from);
-            let alpha = if *past { 0.26 } else { 0.75 };
-            cr.set_source_rgba(0.20, 0.62, 0.32, alpha);
-            cr.rectangle(x0, bar_y, (x_at(*to) - x0).max(0.0), 18.0);
-            let _ = cr.fill();
-        }
-        cr.set_source_rgba(1.0, 1.0, 1.0, if view.dark { 0.18 } else { 0.55 });
-        cr.set_line_width(0.75);
-        let mut line_hour = start / 60 + 1;
-        while line_hour < last_hour {
-            let x = x_at(line_hour * 60);
-            cr.move_to(x, bar_y);
-            cr.line_to(x, bar_y + 18.0);
-            line_hour += 1;
-        }
-        let _ = cr.stroke();
-        for (from, to, course) in &row.classes {
-            let x0 = x_at(*from);
-            let block_w = (x_at(*to) - x0).max(0.0);
-            cr.set_source_rgba(0.45, 0.45, 0.48, 0.55);
-            cr.rectangle(x0, bar_y, block_w, 18.0);
-            let _ = cr.fill();
-            if block_w >= 46.0 {
-                if view.dark {
-                    cr.set_source_rgba(0.95, 0.95, 0.96, 0.85);
-                } else {
-                    cr.set_source_rgba(0.10, 0.10, 0.12, 0.75);
-                }
-                cr.set_font_size(9.0);
-                cr.move_to(x0 + 3.0, bar_y + 12.0);
-                let chars = ((block_w - 6.0) / 6.0).floor().max(1.0) as usize;
-                let _ = cr.show_text(&short_text(course, chars));
-            }
-        }
-        if let Some(marker) = view.marker {
-            if marker >= start && marker < end {
-                let x = x_at(marker);
-                cr.set_source_rgb(0.21, 0.48, 0.86);
-                cr.rectangle(x - 1.0, bar_y - 4.0, 2.0, 26.0);
-                let _ = cr.fill();
-            }
-        }
     }
 }
 
