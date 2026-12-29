@@ -502,13 +502,28 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_readers_commit_one_opening() {
+    fn simultaneous_readers_commit_once_after_owner_crash() {
+        const OWNER_DIR: &str = "TERMORGANIZE_TEST_LOCK_OWNER";
+        if let Some(dir) = std::env::var_os(OWNER_DIR) {
+            let _owner = store::UserLock::acquire(Path::new(&dir)).unwrap();
+            std::process::exit(42);
+        }
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let original = UserData {
             watchlist: vec![item(0, 42, Some(1.))],
             ..UserData::default()
         };
         store::save_user(&dir, &original).unwrap();
+        let owner = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watchlist::tests::simultaneous_readers_commit_once_after_owner_crash",
+            ])
+            .env(OWNER_DIR, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(owner.code(), Some(42));
+        assert!(dir.join("user.json.lock").is_file());
         let barrier = std::sync::Barrier::new(2);
         let reader = |time| {
             let (mut data, mut stamp) = store::load_stamped(&dir);
