@@ -112,4 +112,9 @@ The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library 
 `share/termorganize/LICENSE-LZFSE.txt`. HTTP uses the `ureq` crate. Neither is covered by the
 SearchNEU grant. The Rust dependencies and their versions are listed in `Cargo.lock`.
 
+The Flatpak includes `pdftotext` from [Poppler](https://poppler.freedesktop.org/).
+Its author list and GPL texts are in `share/licenses/poppler`. The Flatpak manifest
+identifies the exact source archive and build options. The AppImage uses the host's
+`pdftotext` when installed.
+
 Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.

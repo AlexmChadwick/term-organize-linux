@@ -20,7 +20,7 @@ sha256sum -c SHA256SUMS
 
 ## Install
 
-Flatpak (org.gnome.Platform 47):
+Flatpak (org.gnome.Platform 51, includes \`pdftotext\` for PDF import):
 
 \`\`\`bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
