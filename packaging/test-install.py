@@ -150,6 +150,30 @@ def check_user_services(home):
     assert timer.read_bytes() == (Path("packaging") / timer.name).read_bytes()
     print("Verified both service commands with a space and ampersand in HOME")
 
+    # Start the installed provider outside the source tree. A valid Exec line
+    # alone cannot catch a provider that aborts while constructing a reply.
+    share = home / ".local/share"
+    env.update(XDG_DATA_HOME=str(share), TERMORGANIZE_DATA=str(share / "termorganize"))
+    for method, args in (
+        ("GetInitialResultSet", ["['CS']"]),
+        ("GetSubsearchResultSet", ["['CS 3000']", "['CS', '3000']"]),
+        ("GetResultMetas", ["['CS 3000']"]),
+        ("GetResultMetas", ["[]"]),
+    ):
+        subprocess.run(
+            [
+                "dbus-run-session", "--", "gdbus", "call", "--session",
+                "--dest", "org.termorganize.TermOrganize.SearchProvider",
+                "--object-path", "/org/termorganize/SearchProvider",
+                "--method", f"org.gnome.Shell.SearchProvider2.{method}", *args,
+            ],
+            env=env,
+            cwd=home,
+            check=True,
+            timeout=30,
+        )
+    print("Activated the installed provider and received search and metadata replies")
+
 
 def check_install(tmp):
     check_incomplete_source(tmp)

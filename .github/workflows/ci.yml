@@ -29,7 +29,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus xdg-desktop-portal xdg-desktop-portal-gtk
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libglib2.0-bin poppler-utils pkg-config xvfb dbus xdg-desktop-portal xdg-desktop-portal-gtk
       - name: Format
         run: cargo fmt --all -- --check
       - name: Check all targets
@@ -40,7 +40,7 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Release build
         run: cargo build --locked --release
-      - name: Check staged licenses, catalogs and per-user reinstall
+      - name: Check staged licenses, catalogs, user services and reinstall
         run: python3 packaging/test-install.py
       - name: Layout smoke
         run: |
