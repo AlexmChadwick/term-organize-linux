@@ -64,6 +64,12 @@ impl ProgramCatalog {
         }
     }
 
+    /// Supply a page source for offline fixtures. A missing page returns Ok(None).
+    pub fn with_fetcher(mut self, get: fn(&str) -> Result<Option<String>, String>) -> Self {
+        self.get = get;
+        self
+    }
+
     pub fn editions(&self, estimate: CatalogEditions) -> CatalogEditions {
         let saved: Option<CatalogEditions> = read(&self.directory.join("editions.json"));
         if let Some(editions) = &saved {

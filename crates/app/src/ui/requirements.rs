@@ -30,11 +30,12 @@ pub(super) fn summary(plan: &DegreePlan, saved: Option<&ProgramRequirements>) ->
 pub(super) fn open(shell: &Rc<RefCell<Shell>>) {
     let shell_ref = shell.borrow();
     let state = shell_ref.state.borrow();
+    let active = active_degree_id(&state);
     let Some(plan) = state
         .data
         .degree_plans
         .iter()
-        .find(|p| Some(p.id) == active_degree_id(&state))
+        .find(|p| Some(p.id) == active)
     else {
         return;
     };
@@ -51,35 +52,61 @@ pub(super) fn open(shell: &Rc<RefCell<Shell>>) {
             {
                 let shell = shell.borrow();
                 let mut state = shell.state.borrow_mut();
-                let mut data = state.data.clone();
-                let plan = data
-                    .degree_plans
-                    .iter_mut()
-                    .find(|p| p.id == id)
-                    .ok_or("This plan no longer exists.")?;
-                program_setup::configure(plan, rules, concentration);
-                plan.updated_at = Some(now_secs().to_string());
-                let dir = store::data_dir();
-                let (saved, stamp) = store::save_merging(&dir, &data, &state.stamp)?;
+                let (saved, stamp) = save_selection(
+                    &store::data_dir(),
+                    &state.data,
+                    &state.stamp,
+                    id,
+                    rules,
+                    concentration,
+                )?;
                 state.data = saved;
                 state.stamp = stamp;
                 super::publish_folder(&state);
-                // A legacy per-plan file has no catalog selection in user.json. It
-                // must not turn checks back on after a restart.
-                if rules.is_none() {
-                    let path = legacy_path(&dir, id);
-                    if let Err(e) = std::fs::remove_file(path) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            return Err(format!("Could not remove the old requirements file: {e}"));
-                        }
-                    }
-                }
                 restore(&mut state);
             }
             refresh(&shell);
             Ok(())
         },
     );
+}
+
+fn save_selection(
+    dir: &std::path::Path,
+    data: &UserData,
+    stamp: &store::FileStamp,
+    id: Uuid,
+    rules: Option<&ProgramRequirements>,
+    concentration: Option<&str>,
+) -> Result<(UserData, store::FileStamp), String> {
+    let mut data = data.clone();
+    let plan = data
+        .degree_plans
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or("This plan no longer exists.")?;
+    program_setup::configure(plan, rules, concentration);
+    plan.updated_at = Some(now_secs().to_string());
+
+    // Retire the old per-plan copy when turning checks off. Without a year
+    // or path, a legacy file would otherwise re-enable checks at startup.
+    let legacy = legacy_path(dir, id);
+    let retired = legacy.with_extension(format!("{}.old", Uuid::new_v4()));
+    let retiring = rules.is_none() && legacy.is_file();
+    if retiring {
+        std::fs::rename(&legacy, &retired)
+            .map_err(|e| format!("Could not turn off checks: {e}"))?;
+    }
+    let result = store::save_merging(dir, &data, stamp);
+    if retiring {
+        if result.is_err() {
+            std::fs::rename(&retired, &legacy)
+                .map_err(|e| format!("Could not restore the old requirements file: {e}"))?;
+        } else {
+            let _ = std::fs::remove_file(retired);
+        }
+    }
+    result
 }
 
 fn legacy_path(dir: &std::path::Path, id: Uuid) -> PathBuf {
@@ -89,20 +116,27 @@ fn legacy_path(dir: &std::path::Path, id: Uuid) -> PathBuf {
 pub(super) fn restore(state: &mut State) {
     let dir = store::data_dir();
     let catalog = ProgramCatalog::new(&dir, now_secs());
-    state.requirements.clear();
-    for plan in &state.data.degree_plans {
-        let rules = match (plan.catalog_year, plan.catalog_program_path.as_deref()) {
-            (Some(year @ 1000..=9999), Some(path)) => {
-                catalog.saved_requirements(CatalogYear::new(year), path)
-            }
-            (None, None) => std::fs::read(legacy_path(&dir, plan.id))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
-            _ => None,
-        };
-        if let Some(rules) = rules {
-            state.requirements.insert(plan.id, rules);
+    state.requirements = state
+        .data
+        .degree_plans
+        .iter()
+        .filter_map(|plan| saved_for(&dir, &catalog, plan).map(|rules| (plan.id, rules)))
+        .collect();
+}
+
+fn saved_for(
+    dir: &std::path::Path,
+    catalog: &ProgramCatalog,
+    plan: &DegreePlan,
+) -> Option<ProgramRequirements> {
+    match (plan.catalog_year, plan.catalog_program_path.as_deref()) {
+        (Some(year @ 1000..=9999), Some(path)) => {
+            catalog.saved_requirements(CatalogYear::new(year), path)
         }
+        (None, None) => std::fs::read(legacy_path(dir, plan.id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        _ => None,
     }
 }
 
@@ -497,7 +531,7 @@ impl Setup {
                 form.program.set_sensitive(true);
                 form.updating.set(false);
                 form.choose_program();
-                if let Some(error) = error {
+                if let Some(error) = error.filter(|_| choices.selected.is_none()) {
                     form.message.set_text(&error);
                     form.retry.set_visible(true);
                 }
@@ -602,5 +636,224 @@ impl Setup {
             }
             Err(message) => self.message.set_text(&message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    const PAGE: &str = r#"<h2>Concentration in Systems</h2><table class="sc_courselist">
+        <tr><td class="codecol"><a class="bubblelink code">CS 3000</a></td>
+        <td>Example</td><td class="hourscol">4</td></tr></table>"#;
+
+    #[test]
+    fn legacy_rules_survive_a_failed_save_and_stay_off_after_confirmation() {
+        let dir = std::env::temp_dir().join(format!("legacy-{}", Uuid::new_v4()));
+        let mut data = UserData::default();
+        let id = data.add_degree_plan(DegreePlan::default());
+        let repo = ProgramCatalog::new(&dir, now_secs());
+        let path = legacy_path(&dir, id);
+        let program = CatalogProgram {
+            title: "Imported program".into(),
+            path: "undergraduate/example/".into(),
+        };
+        let rules =
+            program_parser::requirements_from_html(PAGE, CatalogYear::new(2024), program).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&rules).unwrap()).unwrap();
+        store::save_user(&dir, &data).unwrap();
+        let (data, stamp) = store::load_stamped(&dir);
+        assert_eq!(
+            saved_for(&dir, &repo, &data.degree_plans[0]),
+            Some(rules.clone())
+        );
+
+        let user = dir.join("user.json");
+        let original = fs::read(&user).unwrap();
+        fs::write(&user, b"{").unwrap();
+        assert!(save_selection(&dir, &data, &stamp, id, None, None).is_err());
+        assert_eq!(saved_for(&dir, &repo, &data.degree_plans[0]), Some(rules));
+        fs::write(&user, original).unwrap();
+        save_selection(&dir, &data, &stamp, id, None, None).unwrap();
+        assert!(saved_for(&dir, &repo, &store::load_user(&dir).degree_plans[0]).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn wait_for(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the dialog"
+            );
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn find_button(widget: &gtk::Widget, text: &str) -> Option<gtk::Button> {
+        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+            if button.label().as_deref() == Some(text) {
+                return Some(button.clone());
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(item) = child {
+            if let Some(button) = find_button(&item, text) {
+                return Some(button);
+            }
+            child = item.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires GTK and Xvfb"]
+    fn catalog_dialog_saves_only_the_previewed_program() {
+        adw::init().unwrap();
+        let window = adw::Window::builder()
+            .default_width(800)
+            .default_height(700)
+            .build();
+        window.present();
+        let dir = std::env::temp_dir().join(format!("setup-{}", Uuid::new_v4()));
+        let mut data = UserData::default();
+        let other = data.add_degree_plan(DegreePlan::default());
+        let id = data.add_degree_plan(DegreePlan {
+            program: Some("EX-BS".into()),
+            ..Default::default()
+        });
+        store::save_user(&dir, &data).unwrap();
+
+        static FAILED_ONCE: AtomicBool = AtomicBool::new(false);
+        let repo = ProgramCatalog::new(&dir, now_secs()).with_fetcher(|url| {
+            let html = match url.strip_prefix(CatalogEditions::SITE).unwrap() {
+                "archive/" => "Academic Catalog 2025-26 /archive/2024-2025/".to_string(),
+                "azindex/" | "archive/2024-2025/azindex/" => {
+                    r#"<a href="/undergraduate/example/">Example, BS (Boston)</a>
+                    <a href="/graduate/other/">Other, MS</a>"#
+                        .to_string()
+                }
+                "undergraduate/example/" if !FAILED_ONCE.swap(true, Ordering::SeqCst) => {
+                    return Err("Try later".into())
+                }
+                "undergraduate/example/" => PAGE.to_string(),
+                "archive/2024-2025/undergraduate/example/" => {
+                    PAGE.replace("Concentration in Systems", "Systems Concentration")
+                }
+                "graduate/other/" => PAGE.replace("Concentration in Systems", "Other"),
+                _ => return Err("No minimums for fixture".into()),
+            };
+            Ok(Some(html))
+        });
+        let open = || {
+            let (data, stamp) = store::load_stamped(&dir);
+            let plan = data
+                .degree_plans
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .clone();
+            let saved = saved_for(&dir, &repo, &plan);
+            let dir = dir.clone();
+            Setup::present(
+                &window,
+                &plan,
+                saved.as_ref(),
+                repo.clone(),
+                move |rules, concentration| {
+                    save_selection(&dir, &data, &stamp, id, rules, concentration).map(|_| ())
+                },
+            )
+        };
+        let before = fs::read(dir.join("user.json")).unwrap();
+        let form = open();
+        wait_for(|| form.retry.is_visible());
+        assert_eq!(form.message.text(), "Try later");
+        assert!(!form.save.is_sensitive());
+        form.retry.emit_clicked();
+        wait_for(|| form.save.is_sensitive());
+        assert_eq!(form.program.selected(), 1);
+        assert!(form.program.enables_search());
+        assert_eq!(
+            form.program.search_match_mode(),
+            gtk::StringFilterMatchMode::Substring
+        );
+        form.concentration.set_selected(1);
+        let dialog = window.visible_dialog().unwrap();
+        find_button(dialog.upcast_ref(), "Cancel")
+            .unwrap()
+            .emit_clicked();
+        wait_for(|| window.visible_dialog().is_none());
+        assert_eq!(fs::read(dir.join("user.json")).unwrap(), before);
+
+        let form = open();
+        wait_for(|| form.save.is_sensitive());
+        form.program.set_selected(3);
+        form.path
+            .set_text("archive/2024-2025/undergraduate/example/");
+        form.path.emit_activate();
+        assert!(!form.save.is_sensitive());
+        form.program.set_selected(1);
+        wait_for(|| form.save.is_sensitive());
+        form.concentration.set_selected(1);
+        // Both requests are queued on this thread. The year change must
+        // invalidate the first completion even if that page is already cached.
+        form.program.set_selected(2);
+        form.program.set_selected(1);
+        form.year.set_selected(1);
+        assert!(!form.save.is_sensitive());
+        wait_for(|| form.save.is_sensitive());
+        assert_eq!(form.year(), CatalogYear::new(2024));
+        assert_eq!(form.concentration.selected(), 1);
+        form.save.emit_clicked();
+        wait_for(|| window.visible_dialog().is_none());
+        let saved = store::load_user(&dir);
+        let plan = saved.degree_plans.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(plan.catalog_year, Some(2024));
+        assert_eq!(plan.catalog_program_title.as_deref(), Some("Example, BS"));
+        assert_eq!(
+            plan.concentration_id.as_deref(),
+            Some("systems-concentration")
+        );
+        assert!(saved
+            .degree_plans
+            .iter()
+            .find(|p| p.id == other)
+            .unwrap()
+            .catalog_year
+            .is_none());
+        let rules = saved_for(&dir, &repo, plan).unwrap();
+        assert_eq!(rules.year, CatalogYear::new(2024));
+        assert!(summary(plan, Some(&rules)).contains("Systems"));
+
+        let form = open();
+        wait_for(|| form.save.is_sensitive());
+        assert_eq!(form.year.selected(), 1);
+        assert_eq!(form.concentration.selected(), 1);
+        let dialog = window.visible_dialog().unwrap();
+        find_button(dialog.upcast_ref(), "Turn off requirement checks...")
+            .unwrap()
+            .emit_clicked();
+        wait_for(|| {
+            window
+                .visible_dialog()
+                .is_some_and(|d| d.is::<adw::AlertDialog>())
+        });
+        let alert = window.visible_dialog().unwrap();
+        find_button(alert.upcast_ref(), "Turn Off")
+            .unwrap()
+            .emit_clicked();
+        wait_for(|| window.visible_dialog().is_none());
+        let saved = store::load_user(&dir);
+        let plan = saved.degree_plans.iter().find(|p| p.id == id).unwrap();
+        assert!(plan.catalog_year.is_none());
+        assert!(saved_for(&dir, &repo, plan).is_none());
+        window.close();
+        fs::remove_dir_all(dir).unwrap();
     }
 }
