@@ -283,8 +283,9 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         let shell_ref = shell.borrow();
         let mut state = shell_ref.state.borrow_mut();
         state.data.preferences.selected_term_code = Some(code.clone());
-        planlogic::clamp_saved_credits(&mut state.data, &index.catalog.courses);
+        planlogic::clamp_saved_credits(&mut state.data, &code, &index.catalog.courses);
         state.index = index;
+        state.plan = current_plan_id(&state);
         state.generated.clear();
         state.course = None;
         state.offering = OfferingHistory::empty();
@@ -836,14 +837,6 @@ fn render_missing_course(
     let root = page_root();
 
     let bar = wrapping_box();
-    let save = gtk::Button::with_label("Save");
-    save.connect_clicked({
-        let shell = shell.clone();
-        let key = key.clone();
-        move |_| save_course(&shell, &key)
-    });
-    bar.append(&save);
-
     let (term_code, term_name) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
@@ -853,6 +846,7 @@ fn render_missing_course(
         )
     };
 
+    bar.append(&save_course_button(shell, &term_code, key));
     bar.append(&catalog_link_button(key, &term_code));
     root.append(&bar);
 
@@ -2893,6 +2887,8 @@ mod tests {
         catalog::save_cached(&index(a, 1).catalog).unwrap();
         catalog::save_cached(&index(b, 2).catalog).unwrap();
         let mut data = UserData::default();
+        let plan_b = data.create_plan("Spring", b);
+        let plan_a = data.create_plan("Fall", a);
         data.preferences.selected_term_code = Some(a.into());
         data.preferences.has_completed_onboarding = true;
         store::save(&data).unwrap();
@@ -2944,11 +2940,34 @@ mod tests {
             assert_eq!(source.catalog.term.code, a);
             assert!(course_index(&state.index, "209910").is_none());
         }
-        install_course_refresh(&shell, a, &key, index(a, 4).catalog)
+        let mut refreshed = index(a, 4).catalog;
+        refreshed.courses[0].min_credits = 1.;
+        refreshed.courses[0].max_credits = 3.;
+        refreshed.courses[0].credit_hours = Some(2.);
+        install_course_refresh(&shell, a, &key, refreshed)
             .unwrap()
             .unwrap();
         watch_both([4, 3]);
         assert_eq!(shell.borrow().state.borrow().index.catalog.term.code, b);
+        assert_eq!(shell.borrow().state.borrow().plan, Some(plan_b.id));
+        for action in ["save-course", "add-to-schedule"] {
+            find_named(windows[0].upcast_ref(), action)
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+        }
+        let saved = store::load_user_checked(&dir).unwrap();
+        assert_eq!(saved.saved.len(), 1);
+        assert_eq!(saved.saved[0].term_code, a);
+        assert_eq!(saved.saved[0].key, key);
+        assert_eq!(saved.plans.len(), 2);
+        assert_eq!(saved.plans[0], plan_b);
+        assert_eq!(saved.plans[1].id, plan_a.id);
+        assert_eq!(saved.plans[1].courses.len(), 1);
+        assert_eq!(saved.plans[1].courses[0].key, key);
+        assert_eq!(saved.plans[1].courses[0].credits, Some(2.));
+        assert_eq!(schedule_snapshot(&shell).plan.unwrap(), plan_b);
         let first = shell.borrow().lookups.borrow_mut().begin(a, &key).unwrap();
         let second = shell.borrow().lookups.borrow_mut().begin(b, &key).unwrap();
         windows[0].close();
@@ -2956,6 +2975,18 @@ mod tests {
         assert!(second.wanted());
         windows[1].close();
         assert!(!second.wanted());
+
+        let watch = WatchItem {
+            term_code: a.into(),
+            ..WatchItem::seed(&index(a, 4).catalog.sections[0])
+        };
+        open_watch(&shell, &watch);
+        assert_eq!(shell.borrow().state.borrow().index.catalog.term.code, a);
+        assert_eq!(
+            current_plan_id(&shell.borrow().state.borrow()),
+            Some(plan_a.id)
+        );
+        assert_eq!(schedule_snapshot(&shell).plan.unwrap().id, plan_a.id);
     }
 
     #[test]

@@ -264,7 +264,7 @@ fn present(
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
     let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
+    planlogic::clamp_saved_credits(&mut data, &index.catalog.term.code, &index.catalog.courses);
     if data != loaded {
         if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
             data = saved;
@@ -273,7 +273,7 @@ fn present(
     }
     pull_folder(&mut data);
     let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
+    planlogic::clamp_saved_credits(&mut data, &index.catalog.term.code, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
         if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
             data = saved;
@@ -1130,10 +1130,19 @@ fn course_list(
             } else {
                 entries.push(menu_action("Save", {
                     let shell = shell.clone();
+                    let term = shell
+                        .borrow()
+                        .state
+                        .borrow()
+                        .index
+                        .catalog
+                        .term
+                        .code
+                        .clone();
                     let row = row_menu.clone();
                     move || {
                         if let Some(key) = CourseKey::parse(&row.widget_name()) {
-                            save_course(&shell, &key);
+                            save_course(&shell, &term, &key);
                         }
                     }
                 }));
@@ -1310,12 +1319,7 @@ fn listed_course_page(
     root.set_margin_end(18);
     root.set_margin_bottom(8);
     let bar = wrapping_box();
-    let save = gtk::Button::with_label("Save");
-    save.connect_clicked({
-        let shell = shell.clone();
-        let key = course.key();
-        move |_| save_course(&shell, &key)
-    });
+    let save = save_course_button(shell, term, &course.key());
     let refresh_sections = gtk::Button::with_label("Refresh sections");
     refresh_sections.connect_clicked({
         let shell = shell.clone();
@@ -1324,10 +1328,12 @@ fn listed_course_page(
         move |_| gap::load_live_course(&shell, &term, &key, true)
     });
     let add = gtk::Button::with_label("Add to schedule");
+    add.set_widget_name("add-to-schedule");
     add.connect_clicked({
         let shell = shell.clone();
-        let key = course.key();
-        move |_| add_course_to_plan(&shell, &key)
+        let term = term.to_owned();
+        let course = course.clone();
+        move |_| add_listed_course(&shell, &term, &course, None)
     });
     bar.append(&save);
     bar.append(&add);
@@ -2514,17 +2520,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         .filter(|p| p.term_code == term)
         .map(|p| (p.id, p.name.clone(), p.courses.len(), p.is_primary))
         .collect::<Vec<_>>();
-    let plan = state
-        .plan
-        .and_then(|id| state.data.plans.iter().find(|p| p.id == id).cloned())
-        .or_else(|| {
-            state
-                .data
-                .plans
-                .iter()
-                .find(|p| p.term_code == term)
-                .cloned()
-        });
+    let plan = plan_for_term(&state, &term).cloned();
     let courses = plan
         .as_ref()
         .map(|p| {
@@ -2643,19 +2639,20 @@ fn active_degree_id(state: &State) -> Option<Uuid> {
     shown_degree_plan_id(state.degree, &state.data.degree_plans)
 }
 
+fn plan_for_term<'a>(state: &'a State, term: &str) -> Option<&'a SchedulePlan> {
+    let mut plans = state
+        .data
+        .plans
+        .iter()
+        .filter(|plan| plan.term_code == term);
+    plans
+        .clone()
+        .find(|plan| Some(plan.id) == state.plan)
+        .or_else(|| plans.next())
+}
+
 fn current_plan_id(state: &State) -> Option<Uuid> {
-    let term = &state.index.catalog.term.code;
-    state
-        .plan
-        .filter(|id| state.data.plans.iter().any(|p| p.id == *id))
-        .or_else(|| {
-            state
-                .data
-                .plans
-                .iter()
-                .find(|p| &p.term_code == term)
-                .map(|p| p.id)
-        })
+    plan_for_term(state, &state.index.catalog.term.code).map(|plan| plan.id)
 }
 
 fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -3607,31 +3604,36 @@ fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
 }
 
 fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) {
-    let known = shell.borrow().state.borrow().index.course(key).is_some();
-    let chosen_credits = shell
-        .borrow()
-        .state
-        .borrow()
-        .index
-        .course(key)
-        .and_then(|course| {
-            course
-                .is_variable_credit()
-                .then_some(course.default_credits())
-        });
-    if !known {
+    let (term, course) = {
+        let shell_ref = shell.borrow();
+        let state = shell_ref.state.borrow();
+        (
+            state.index.catalog.term.code.clone(),
+            state.index.course(key).cloned(),
+        )
+    };
+    let Some(course) = course else {
         toast(shell, "That course isn’t in this term");
         return;
-    }
+    };
+    add_listed_course(shell, &term, &course, crn);
+}
+
+fn add_listed_course(shell: &Rc<RefCell<Shell>>, term: &str, course: &Course, crn: Option<&str>) {
+    let key = course.key();
+    let chosen_credits = course
+        .is_variable_credit()
+        .then_some(course.default_credits());
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
-        if current_plan_id(&state).is_none() {
+        let id = if let Some(plan) = plan_for_term(&state, term) {
+            plan.id
+        } else {
             let plan = SchedulePlan {
                 id: Uuid::new_v4(),
                 name: "My schedule".into(),
-                term_code: term,
+                term_code: term.into(),
                 courses: vec![],
                 selected_crns: vec![],
                 filters: ScheduleFilters::default(),
@@ -3641,15 +3643,18 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                 created_at: now_secs(),
                 updated_at: now_secs(),
             };
-            let id = state.data.add_schedule(plan);
-            state.plan = Some(id);
-        }
-        let id = current_plan_id(&state).unwrap();
-        if let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) {
+            state.data.add_schedule(plan)
+        };
+        if let Some(plan) = state
+            .data
+            .plans
+            .iter_mut()
+            .find(|p| p.id == id && p.term_code == term)
+        {
             let existing = plan
                 .courses
                 .iter()
-                .filter(|course| &course.key == key)
+                .filter(|course| course.key == key)
                 .map(|course| course.pinned_crn.as_deref())
                 .collect::<Vec<_>>();
             if planlogic::repeated_course_allowed(existing, crn) {
@@ -3673,10 +3678,13 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                 plan.updated_at = now_secs();
             }
         }
-        state.generated.clear();
+        if state.index.catalog.term.code == term {
+            state.plan = Some(id);
+            state.generated.clear();
+        }
         persist(&mut state);
     }
-    toast(shell, &format!("Added {key}"));
+    toast(shell, &format!("Added {key} to term {term}"));
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -4243,11 +4251,22 @@ fn import_pdf(path: &std::path::Path) -> Result<DegreePlan, String> {
         .map_err(|e| e.to_string())
 }
 
-fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+fn save_course_button(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) -> gtk::Button {
+    let save = gtk::Button::with_label("Save");
+    save.set_widget_name("save-course");
+    save.connect_clicked({
+        let shell = shell.clone();
+        let term = term.to_owned();
+        let key = key.clone();
+        move |_| save_course(&shell, &term, &key)
+    });
+    save
+}
+
+fn save_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
         if !state
             .data
             .saved
@@ -4255,7 +4274,7 @@ fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             .any(|s| s.term_code == term && s.key == *key)
         {
             state.data.saved.push(SavedCourse {
-                term_code: term,
+                term_code: term.into(),
                 key: key.clone(),
                 saved_at: now_secs(),
             });
