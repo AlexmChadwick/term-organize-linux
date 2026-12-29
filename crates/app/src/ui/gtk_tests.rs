@@ -336,3 +336,50 @@ fn keyboard_focus_reveals_results_below_oversized_filters() {
     assert!(adjustment.value() > 0.0);
     window.destroy();
 }
+
+#[gtk::test]
+#[ignore = "requires a display with GTK_A11Y=test"]
+fn equivalence_choices_include_both_courses() {
+    let (yes, no) = gap::equivalence_buttons(
+        &CourseKey::parse("CS 2000").unwrap(),
+        &CourseKey::parse("CS 3000").unwrap(),
+    );
+    assert_label(&yes, c"Yes, CS 2000 counts as CS 3000");
+    assert_label(&no, c"No, CS 2000 does not count as CS 3000");
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn browse_list_keeps_arrow_navigation_and_tabs_out_of_the_list() {
+    adw::init().unwrap();
+    let list = focus::browse_list();
+    let first = subject_row("A", "Example");
+    let second = subject_row("B", "Another example");
+    list.append(&first);
+    list.append(&second);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let next = gtk::Button::with_label("Sort");
+    page.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .build(),
+    );
+    page.append(&next);
+    let window = adw::Window::builder()
+        .content(&page)
+        .default_width(380)
+        .default_height(400)
+        .build();
+    activate(&window);
+    assert!(second.grab_focus());
+    assert!(list.child_focus(gtk::DirectionType::Up));
+    assert!(first.has_focus());
+    // GTK 4.14 handles actual key events in the controller. The desktop
+    // audit sends Tab on that version. GTK 4.18 also handles child_focus.
+    if list.find_property("tab-behavior").is_some() {
+        assert!(page.child_focus(gtk::DirectionType::TabForward));
+        assert!(next.has_focus());
+    }
+    window.destroy();
+}

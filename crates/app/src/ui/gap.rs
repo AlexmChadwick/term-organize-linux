@@ -783,6 +783,7 @@ fn render_missing_course(
 
     let bar = wrapping_box();
     let save = gtk::Button::with_label("Save");
+    accessibility::label(&save, &format!("Save {key}"));
     save.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
@@ -1090,6 +1091,7 @@ pub fn credit_spin(
     };
     let label = gtk::Label::new(Some(&label_text(value)));
     label.add_css_class("dim-label");
+    label.set_wrap(true);
     label.set_xalign(0.0);
     let spin = gtk::SpinButton::with_range(low.ceil(), high.floor().max(low.ceil()), 1.0);
     focus::mark(&spin, &format!("credits-{id}"));
@@ -1728,6 +1730,7 @@ fn petition_card(
     let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
     card.add_css_class("card");
     card.add_css_class("semester-card");
+    accessibility::label(&card, &question.question());
     card.append(&heading_label(&question.question()));
     card.append(&selectable(&question.explanation()));
     let minimum = CourseNumberChoice::suggested_minimum(&question.ranges, None);
@@ -2524,6 +2527,8 @@ fn day_picker(
 ) -> (adw::PreferencesRow, Rc<Vec<(gtk::ToggleButton, DaySet)>>) {
     let toggle = Rc::new(toggle);
     let row = adw::PreferencesRow::new();
+    row.set_title(title);
+    row.set_focusable(false);
     row.set_activatable(false);
     row.set_selectable(false);
     let inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -2566,6 +2571,7 @@ fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRo
     let id = block.id;
     let row = adw::SwitchRow::new();
     focus::mark(&row, &format!("block-{id}"));
+    row.set_use_markup(false);
     row.set_title(&block.label);
     row.set_subtitle(&block.list_detail());
     row.set_active(block.is_enabled);
@@ -2665,6 +2671,17 @@ fn unbroken(key: &CourseKey) -> String {
     format!("{}\u{00A0}{}", key.subject, key.number)
 }
 
+pub(super) fn equivalence_buttons(
+    taken: &CourseKey,
+    counts_as: &CourseKey,
+) -> (gtk::Button, gtk::Button) {
+    let yes = gtk::Button::with_label("Yes, it counts");
+    let no = gtk::Button::with_label("No");
+    accessibility::label(&yes, &format!("Yes, {taken} counts as {counts_as}"));
+    accessibility::label(&no, &format!("No, {taken} does not count as {counts_as}"));
+    (yes, no)
+}
+
 pub fn equivalence_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let prompts = equivalence_prompts(shell);
@@ -2686,8 +2703,7 @@ pub fn equivalence_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             card.append(&selectable(&evidence));
         }
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let yes = gtk::Button::with_label("Yes, it counts");
-        let no = gtk::Button::with_label("No");
+        let (yes, no) = equivalence_buttons(&taken, &counts_as);
         yes.connect_clicked({
             let shell = shell.clone();
             let taken = taken.clone();

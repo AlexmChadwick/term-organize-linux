@@ -270,7 +270,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }));
     load_saved_requirements(&state);
 
-    let sidebar = gtk::ListBox::new();
+    let sidebar = focus::browse_list();
     sidebar.add_css_class("navigation-sidebar");
     accessibility::label(&sidebar, "Views");
     sidebar.set_selection_mode(gtk::SelectionMode::Single);
@@ -1231,6 +1231,7 @@ fn course_list(
     );
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
+    view.set_tab_behavior(gtk::ListTabBehavior::Item);
     view.set_single_click_activate(false);
     view.set_enable_rubberband(false);
     view.set_can_focus(true);
@@ -1597,6 +1598,7 @@ fn section_list(
     accessibility::label(&view, &format!("Sections for {course_title}"));
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
+    view.set_tab_behavior(gtk::ListTabBehavior::Item);
     view.set_single_click_activate(false);
     view.set_enable_rubberband(false);
     view.set_can_focus(true);
@@ -1785,7 +1787,7 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     };
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     install_proportional_pane(&paned, page_pane_share(shell, 0.32));
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
     list.add_css_class("navigation-sidebar");
     list.set_widget_name("to-list-subjects");
     accessibility::label(&list, "Subjects");
@@ -1946,7 +1948,7 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     root.append(&entry);
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
     accessibility::label(&list, "Professor results");
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
@@ -2224,7 +2226,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         move |_| new_schedule(&shell)
     });
     side.append(&new_button);
-    let plans = gtk::ListBox::new();
+    let plans = focus::browse_list();
     plans.set_widget_name("to-list-schedules");
     accessibility::label(&plans, "Schedule plans");
     plans.add_css_class("navigation-sidebar");
@@ -2488,7 +2490,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             "{} schedules",
             snapshot.total_label
         )));
-        let list = gtk::ListBox::new();
+        let list = focus::browse_list();
         list.add_css_class("boxed-list");
         list.set_widget_name("to-list-generated");
         accessibility::label(&list, "Generated schedules");
@@ -2781,7 +2783,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     side.append(&new_button);
     side.append(&import);
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
     list.add_css_class("navigation-sidebar");
     list.set_widget_name("to-list-degrees");
     accessibility::label(&list, "Degree plans");
@@ -4611,6 +4613,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     alerts.add(&auto);
     let minutes = adw::SpinRow::with_range(5.0, 120.0, 5.0);
     minutes.set_title("Minutes between seat checks");
+    accessibility::entry_label(&minutes, "Minutes between seat checks");
     minutes.set_value(
         shell
             .borrow()

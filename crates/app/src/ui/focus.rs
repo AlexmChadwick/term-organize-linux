@@ -6,6 +6,46 @@ pub(super) fn mark(widget: &impl IsA<gtk::Widget>, id: &str) {
     widget.set_widget_name(&format!("to-focus-{id}"));
 }
 
+/// A list of plain rows in its own scroller. Arrow keys move within the
+/// list. Tab leaves it without stepping through hundreds of other results.
+/// Lists with interactive controls in their rows keep normal GTK traversal.
+pub(super) fn browse_list() -> gtk::ListBox {
+    let list = gtk::ListBox::new();
+    // GtkListBox gained the equivalent of GtkListView's tab behavior in 4.18.
+    if list.find_property("tab-behavior").is_some() {
+        list.set_property("tab-behavior", gtk::ListTabBehavior::Item);
+        return list;
+    }
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(|controller, key, _, modifiers| {
+        use gtk::gdk::{Key, ModifierType};
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        let direction = match key {
+            Key::Tab if modifiers.is_empty() => gtk::DirectionType::TabForward,
+            Key::ISO_Left_Tab | Key::Tab if modifiers == ModifierType::SHIFT_MASK => {
+                gtk::DirectionType::TabBackward
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        let Some(list) = controller.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        if list.focus_child().is_some_and(|row| row.has_focus()) {
+            if let Some(scroll) = list
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .and_downcast::<gtk::ScrolledWindow>()
+            {
+                scroll.emit_move_focus_out(direction);
+                return glib::Propagation::Stop;
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    list.add_controller(keys);
+    list
+}
+
 fn primary(area: i32) -> &'static str {
     match area {
         0 => "to-focus-search",
@@ -27,6 +67,14 @@ pub(super) fn enter(shell: &Shell) {
         widget.grab_focus();
         if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
             entry.select_region(0, -1);
+        } else if let Some(view) = widget.downcast_ref::<gtk::ListView>() {
+            // Ctrl+3 can land on the list itself before its rows are realized.
+            // Give Enter and the row menu an actual course to act on.
+            if let Some(selection) = view.model().and_downcast::<gtk::SingleSelection>() {
+                if selection.selected() != gtk::INVALID_LIST_POSITION {
+                    view.scroll_to(selection.selected(), gtk::ListScrollFlags::FOCUS, None);
+                }
+            }
         }
     }
 }

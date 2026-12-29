@@ -33,7 +33,7 @@ pub(super) fn results(
     day: i32,
     date: &str,
 ) -> gtk::ListBox {
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
     list.set_widget_name("to-list-rooms");
     list.add_css_class("boxed-list");
     accessibility::label(
