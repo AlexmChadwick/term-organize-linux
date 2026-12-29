@@ -21,7 +21,7 @@ The server does not use the network, does not log in, and does not return studen
 
 Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
 
-The server removes personal addresses from instructor names before formatting them. If an `@` remains outside a verified address, the server returns an empty `name` and still checks the separate `email` field.
+The server removes personal addresses from instructor names before formatting them. If an `@` remains outside a verified address, the server returns an empty `name` and still checks the separate `email` field. For example, in `"Ada,\u00a0@neu.edu"` the nonbreaking space leaves the address without a local part, so the server returns an empty name.
 
 ## Run
 

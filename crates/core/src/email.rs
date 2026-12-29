@@ -22,7 +22,7 @@ pub fn is_northeastern_address(address: &str) -> bool {
         return false;
     };
     !local.is_empty()
-        && local.bytes().all(is_local_byte)
+        && local.chars().all(is_local_char)
         && domain.is_ascii()
         && (domain.eq_ignore_ascii_case("northeastern.edu")
             || domain.eq_ignore_ascii_case("neu.edu"))
@@ -220,12 +220,7 @@ fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
         let mut start = index;
         let at = match bytes[index] {
             b'@' => {
-                while start > 0
-                    && is_local_byte(bytes[start - 1])
-                    && !bytes[..start].ends_with(fullwidth_comma)
-                {
-                    start -= 1;
-                }
+                start = text[..index].trim_end_matches(is_local_char).len();
                 Some(index)
             }
             b'"' => at_after_quoted_local(bytes, start),
@@ -253,33 +248,14 @@ fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
     spans
 }
 
-/// RFC 5322 atext plus dot, and any non-ASCII byte so a local part is never cut
-/// short at a UTF-8 sequence.
-fn is_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || byte >= 0x80
-        || matches!(
-            byte,
-            b'.' | b'!'
-                | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'/'
-                | b'='
-                | b'?'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-        )
+/// RFC 5322 atext plus dot. Keep non-ASCII characters except the fullwidth
+/// comma and the Unicode whitespace that display_name trims.
+fn is_local_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        ch.is_ascii_alphanumeric() || ".!#$%&'*+-/=?^_`{|}~".contains(ch)
+    } else {
+        ch != '，' && !ch.is_whitespace()
+    }
 }
 
 fn is_domain_delimiter(byte: u8) -> bool {
@@ -318,6 +294,22 @@ mod tests {
         assert!(!is_northeastern_address("x@va.gov"));
         assert!(!is_northeastern_address("x@notnortheastern.edu"));
         assert!(!is_northeastern_address("not an email"));
+    }
+
+    #[test]
+    fn unicode_whitespace_separates_unquoted_local_parts() {
+        for space in ['\u{00a0}', '\u{2003}', '\u{202f}', '\u{3000}'] {
+            let missing_local = format!("Ada{space}@neu.edu");
+            assert!(!is_northeastern_address(&missing_local));
+            assert!(addresses_in(&missing_local).is_empty());
+            assert_eq!(redact_instructor_name(&missing_local), "");
+
+            let field = format!("Ada{space}Jörg@neu.edu");
+            assert_eq!(
+                retain_northeastern_addresses(&field).as_deref(),
+                Some("Jörg@neu.edu")
+            );
+        }
     }
 
     #[test]

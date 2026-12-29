@@ -291,6 +291,19 @@ mod tests {
     }
 
     #[test]
+    fn section_json_suppresses_a_name_with_only_whitespace_before_the_at_sign() {
+        let section: CourseSection = serde_json::from_value(json!({
+            "crn": "1", "subject": "CS", "number": "1",
+            "instructors": [{"name": "Ada,\u{00a0}@neu.edu", "email": "faculty@neu.edu"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            section_json(&section)["instructors"],
+            json!([{"name": "", "email": "faculty@neu.edu"}])
+        );
+    }
+
+    #[test]
     fn instructor_output_suppresses_names_with_unverified_addresses() {
         let mut instructor = Instructor {
             name: r#"Ada work@neu.edu "private box"@[192.0.2.1]"#.into(),
