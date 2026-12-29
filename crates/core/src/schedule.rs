@@ -205,6 +205,33 @@ pub struct GeneratedSchedule {
 }
 
 impl GeneratedSchedule {
+    // New favorites use sorted CRNs. An imported plan can store them in course order.
+    fn matches_combination(&self, crns: &[String]) -> bool {
+        if crns == self.sorted_crns {
+            return true;
+        }
+        if crns.len() != self.sorted_crns.len() || crns.is_sorted() {
+            return false;
+        }
+        let mut sorted = crns.to_vec();
+        sorted.sort();
+        sorted == self.sorted_crns
+    }
+
+    pub fn is_favorite(&self, plan: &SchedulePlan) -> bool {
+        plan.favorite_combinations
+            .iter()
+            .any(|crns| self.matches_combination(crns))
+    }
+
+    pub fn set_favorite(&self, plan: &mut SchedulePlan, favorite: bool) {
+        plan.favorite_combinations
+            .retain(|crns| !self.matches_combination(crns));
+        if favorite && !self.sorted_crns.is_empty() {
+            plan.favorite_combinations.push(self.sorted_crns.clone());
+        }
+    }
+
     pub fn from_sections(sections: &[CourseSection], preferences: &SchedulePreferences) -> Self {
         let mut buildings = BuildingTable::default();
         let mut intervals = vec![];
@@ -3953,6 +3980,114 @@ fn locked_input(
     input
 }
 
+// A missing legacy selection cannot be attributed to one of several topics.
+// For a single row, Swift keeps the lock unless another course accounts for
+// a known selection. Generation and Use This Schedule must agree on this.
+fn missing_legacy_pin<'a>(
+    plan: &'a SchedulePlan,
+    course: &PlanCourse,
+    index: &crate::index::CatalogIndex,
+) -> Option<&'a str> {
+    if plan
+        .courses
+        .iter()
+        .any(|other| other.id != course.id && other.key == course.key)
+        || plan.selected_crns.iter().any(|crn| {
+            index
+                .section_crn(crn)
+                .is_some_and(|section| section.course_key() != course.key)
+        })
+    {
+        return None;
+    }
+    plan.selected_crns
+        .iter()
+        .find(|crn| index.section_crn(crn).is_none())
+        .map(String::as_str)
+}
+
+/// Fill only unchosen rows, in plan order. Resolve legacy choices before
+/// adding anything so a new selection cannot unlock a missing one.
+pub fn adopt_generated_schedule(
+    plan: &mut SchedulePlan,
+    crns: &[String],
+    index: &crate::index::CatalogIndex,
+) -> usize {
+    if plan.term_code != index.catalog.term.code {
+        return 0;
+    }
+    let mut available: Vec<_> = plan
+        .courses
+        .iter()
+        .zip(pinned_sections(plan, Some(index)))
+        .map(|(row, selected)| {
+            selected.is_empty()
+                && crate::planlogic::chosen_crn(row.pinned_crn.as_deref()).is_none()
+                && missing_legacy_pin(plan, row, index).is_none()
+        })
+        .collect();
+    let mut added = 0;
+    for crn in crns {
+        let Some(section) = index.section_crn(crn) else {
+            continue;
+        };
+        if plan.selected_crns.contains(crn)
+            || plan.courses.iter().any(|row| {
+                crate::planlogic::chosen_crn(row.pinned_crn.as_deref()) == Some(crn.as_str())
+            })
+        {
+            continue;
+        }
+        let key = section.course_key();
+        if let Some(i) = plan
+            .courses
+            .iter()
+            .zip(&available)
+            .position(|(row, open)| *open && row.key == key)
+        {
+            plan.courses[i].pinned_crn = Some(crn.clone());
+            plan.selected_crns.push(crn.clone());
+            available[i] = false;
+            added += 1;
+        }
+    }
+    added
+}
+
+/// A repeated course needs a distinct pin on every row. Only a standalone
+/// row can return to letting the generator choose its section.
+pub fn clear_section(
+    plan: &mut SchedulePlan,
+    row_id: uuid::Uuid,
+    index: &crate::index::CatalogIndex,
+) -> bool {
+    let Some(i) = plan.courses.iter().position(|row| row.id == row_id) else {
+        return false;
+    };
+    let row = &plan.courses[i];
+    if plan.term_code != index.catalog.term.code
+        || plan
+            .courses
+            .iter()
+            .any(|other| other.id != row_id && other.key == row.key)
+    {
+        return false;
+    }
+    let pin = crate::planlogic::chosen_crn(row.pinned_crn.as_deref());
+    let before = plan.selected_crns.len();
+    plan.selected_crns.retain(|crn| {
+        Some(crn.as_str()) != pin
+            && index
+                .section_crn(crn)
+                .is_none_or(|s| s.course_key() != row.key)
+    });
+    let changed = pin.is_some() || plan.selected_crns.len() != before;
+    if changed {
+        plan.courses[i].pinned_crn = None;
+    }
+    changed
+}
+
 pub fn inputs_for(
     plan: &SchedulePlan,
     index: &crate::index::CatalogIndex,
@@ -3964,7 +4099,7 @@ pub fn inputs_for(
         .map(|section| section.crn.clone())
         .collect();
     let mut inputs = Vec::new();
-    for (row_index, (course, selected)) in plan.courses.iter().zip(pins).enumerate() {
+    for (course, selected) in plan.courses.iter().zip(pins) {
         let topics = index
             .course(&course.key)
             .is_some_and(|listed| listed.special_topics);
@@ -3978,26 +4113,9 @@ pub fn inputs_for(
                 }
             }
         } else if selected.is_empty() {
-            let siblings =
-                plan.courses.iter().enumerate().any(|(other_index, other)| {
-                    other_index != row_index && other.key == course.key
-                });
-            if !siblings {
-                let listed_elsewhere = plan.selected_crns.iter().any(|crn| {
-                    index
-                        .section_crn(crn)
-                        .is_some_and(|section| section.course_key() != course.key)
-                });
-                if !listed_elsewhere {
-                    if let Some(missing) = plan
-                        .selected_crns
-                        .iter()
-                        .find(|crn| index.section_crn(crn).is_none())
-                    {
-                        inputs.push(locked_input(course, index, missing));
-                        continue;
-                    }
-                }
+            if let Some(missing) = missing_legacy_pin(plan, course, index) {
+                inputs.push(locked_input(course, index, missing));
+                continue;
             }
         }
         if !selected.is_empty() {
@@ -4030,12 +4148,14 @@ pub fn favorites_of(
     index: &crate::index::CatalogIndex,
     preferences: &SchedulePreferences,
 ) -> Vec<GeneratedSchedule> {
-    let order: HashMap<CourseKey, usize> = plan
-        .courses
-        .iter()
-        .enumerate()
-        .map(|(i, course)| (course.key.clone(), i))
-        .collect();
+    if plan.term_code != index.catalog.term.code {
+        return vec![];
+    }
+    let mut order = HashMap::new();
+    for (i, course) in plan.courses.iter().enumerate() {
+        order.entry(course.key.clone()).or_insert(i);
+    }
+    let mut seen = HashSet::new();
     let mut out = vec![];
     for crns in plan.favorite_combinations.iter().rev() {
         let sections: Vec<CourseSection> = crns
@@ -4057,7 +4177,10 @@ pub fn favorites_of(
                 .copied()
                 .unwrap_or(usize::MAX)
         });
-        out.push(GeneratedSchedule::from_sections(&ordered, preferences));
+        let favorite = GeneratedSchedule::from_sections(&ordered, preferences);
+        if seen.insert(favorite.sorted_crns.clone()) {
+            out.push(favorite);
+        }
     }
     out
 }
