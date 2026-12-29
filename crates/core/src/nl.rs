@@ -963,8 +963,12 @@ fn bare_hour(clock: &str) -> bool {
 
 fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
     let mut start = minutes_from_clock(from)?;
-    let end = minutes_from_clock(to)?;
-    if bare_hour(from) && start < 12 * 60 && to.contains('p') {
+    let mut end = minutes_from_clock(to)?;
+    if from.contains('a') && bare_hour(to) && end < start {
+        // An explicit morning start anchors a shift like "9am-5:30".
+        // Leave equal, zero-padded and explicit endpoints as written.
+        end += 12 * 60;
+    } else if bare_hour(from) && start < 12 * 60 && to.contains('p') {
         // Share PM when it gives an increasing interval (6-8pm). Otherwise
         // allow a morning start for 9-5:30pm or 11-1pm, but reject 8-6pm.
         let afternoon = start + 12 * 60;

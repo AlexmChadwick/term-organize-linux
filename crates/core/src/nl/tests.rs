@@ -402,6 +402,40 @@ fn trailing_pm_can_finish_a_shift_anywhere_in_the_five_oclock_hour() {
 }
 
 #[test]
+fn explicit_morning_shifts_can_have_a_bare_afternoon_finish() {
+    let base = existing_survey();
+    let mut lunch_only = base.clone();
+    lunch_only.lunch = Some(LunchBreak::default());
+    for (range, start, end) in [
+        ("9am-5", 540, 1020),
+        ("9am-5:30", 540, 1050),
+        ("9:15 a.m. to 5:59", 555, 1079),
+        ("9am-11", 540, 660),
+    ] {
+        let draft = interpret(&format!("Work Tuesdays {range}, lunch")).unwrap();
+        assert_eq!(draft.filled_count(), 2, "{range}");
+        let mut p = draft.applied(&base);
+        let block = p.blocked_times.pop().unwrap();
+        assert_eq!(block.label, "Work");
+        assert_eq!(block.days, DaySet::TUESDAY);
+        assert_eq!((block.start, block.end), (start, end), "{range}");
+        assert_eq!(p, lunch_only, "{range}");
+    }
+    for range in [
+        "9am-5am",
+        "9am-9",
+        "9am-9am",
+        "9am-05",
+        "9am-05:30",
+        "09:00-5",
+    ] {
+        let draft = interpret(&format!("Work Tuesdays {range}, lunch")).unwrap();
+        assert_eq!(draft.blocked_times, None, "{range}");
+        assert_eq!(draft.applied(&base), lunch_only, "{range}");
+    }
+}
+
+#[test]
 fn direct_drafts_repair_equal_morning_endpoints_like_swift() {
     let draft = PreferencesDraft {
         blocked_times: Some(vec![DraftBlock {
