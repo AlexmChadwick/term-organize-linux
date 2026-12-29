@@ -18,7 +18,7 @@ jobs:
           sudo touch /workspace/.native-build.lock
           sudo chown "$USER" /workspace/.native-build.lock
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb xdotool openbox at-spi2-core orca accerciser python3-pyatspi
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb xdotool openbox pulseaudio at-spi2-core orca accerciser python3-pyatspi
       - name: Check keyboard traversal and speech at large text
         shell: flock /workspace/.native-build.lock bash -e {0}
         run: |
@@ -28,6 +28,7 @@ jobs:
           printf '[Settings]\ngtk-font-name=Sans 18\n' > "$HOME/.config/gtk-4.0/settings.ini"
           export GSK_RENDERER=cairo GDK_BACKEND=x11 ADW_DEBUG_HIGH_CONTRAST=1
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash -e -c '
+            pulseaudio --start
             openbox &
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
             /usr/bin/python3 -u tests/gtk_audit.py "$CARGO_TARGET_DIR/debug/termorganize"

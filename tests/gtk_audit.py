@@ -11,6 +11,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Atspi", "2.0")
+gi.require_version("Wnck", "3.0")
 from gi.repository import GLib
 import pyatspi
 from accerciser.node import Node
@@ -56,25 +57,45 @@ def walk(root):
             yield from walk(child)
 
 
-def inspect(app, viewer, view):
+def inspect(app, viewer, view, details=True):
     controls = []
+    focused = []
     for item in walk(app):
         states = item.getState()
         role = item.getRoleName()
         if states.contains(pyatspi.STATE_FOCUSED):
             viewer.node.acc = item
             viewer.onAccChanged(item)
-            print(view, "focus", viewer.label_role.get_text()[:240])
-        if states.contains(pyatspi.STATE_FOCUSABLE) or role in ("image", "heading", "list box"):
-            controls.append((role, item.name))
-    print(view, len(controls), "controls and landmarks", controls[:46])
+            focused.append(viewer.label_role.get_text())
+        if states.contains(pyatspi.STATE_FOCUSABLE) or role in ("image", "heading", "list"):
+            controls.append((role, item.name[:100]))
+    print(view, "focus", focused)
+    if details:
+        print(view, len(controls), "controls and landmarks", controls[24:50], controls[-16:])
+    return focused
+
+
+def action(name):
+    subprocess.run(["gdbus", "call", "--session", "--dest", "org.termorganize.TermOrganize",
+                    "--object-path", "/org/termorganize/TermOrganize/window/1", "--method",
+                    "org.gtk.Actions.Activate", name, "[]", "{}"], check=True)
+    settle(1)
+
+
+def stop(process):
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def audit(executable, folder):
     (folder / "user.json").write_text(json.dumps(fixture()))
     log = folder / "orca.log"
     reader = subprocess.Popen(["orca", "--debug-file", str(log)])
-    settle(3)
+    settle(4)
     try:
         node = Node(None)
     except TypeError:
@@ -91,46 +112,47 @@ def audit(executable, folder):
         assert app and reader.poll() is None, "Missing application or screen reader"
         settle(1)
         inspect(app, viewer, "Welcome")
-        keys("Return")
+        keys("Escape")
+        settle(1)
         for index, view in enumerate(("Search", "Subjects", "Saved", "Professors", "Rooms",
                                       "Schedules", "Degrees", "Watchlist"), 1):
             keys(f"ctrl+{index}")
+            settle(0.4)
             inspect(app, viewer, view)
             keys("Tab")
-            inspect(app, viewer, view + " Tab")
+            inspect(app, viewer, view + " Tab", False)
             keys("shift+Tab")
             if index in (3, 4):
+                keys("ctrl+3" if index == 3 else "ctrl+4")
                 if index == 4:
                     keys("Tab")
                 keys("Return")
+                settle(1)
+                inspect(app, viewer, view + " detail")
                 if app.childCount > 1:
-                    inspect(app, viewer, view + " detail")
                     keys("alt+F4")
             if index == 5:
-                keys("Tab", "Tab")
-                inspect(app, viewer, "Room results")
+                keys("ctrl+5", "Tab", "Down")
+                inspect(app, viewer, "Room results", False)
             if index == 6:
-                keys("Tab", "Tab", "Return")
+                action("generate")
                 inspect(app, viewer, "Schedule preview")
         keys("ctrl+comma")
         inspect(app, viewer, "Preferences")
         keys("alt+F4")
-        subprocess.run(["gdbus", "call", "--session", "--dest", "org.termorganize.TermOrganize",
-                        "--object-path", "/org/termorganize/TermOrganize/window/1", "--method",
-                        "org.gtk.Actions.Activate", "about", "[]", "{}"])
-        settle(1)
+        action("about")
         inspect(app, viewer, "About")
         assert reader.poll() is None
     finally:
-        process.terminate()
-        reader.terminate()
-        process.wait(timeout=10)
-        reader.wait(timeout=10)
+        stop(reader)
+        stop(process)
         if log.exists():
             lines = log.read_text(errors="replace").splitlines()
+            print("Orca log lines", len(lines))
             for line in lines:
-                if "SPEECH OUTPUT" in line:
-                    print(line[:180])
+                if "SPEECH OUTPUT" in line or "SPEECH:" in line:
+                    print(line[:220])
+            print("End of Orca log", [line[:150] for line in lines[-5:]])
 
 
 with tempfile.TemporaryDirectory() as tmp:
