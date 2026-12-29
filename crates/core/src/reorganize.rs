@@ -6,19 +6,19 @@
 //! [`crate::reorder::suggestions`] moves blocking courses out of one semester and can append a
 //! semester. This pass does not. It only moves a course into another term the plan already has,
 //! using the catalogs handed to it (for the MCP server, the bundled Fall 2026 and Spring 2027
-//! snapshots) as the offering history.
+//! snapshots) to confirm sections for each move.
 
 use crate::index::CatalogIndex;
 use crate::model::{
     CourseKey, DegreePlan, DegreePlanCourse, PlanSeason, Requisite, ScheduleFilters,
     SchedulePreferences, Term,
 };
-use crate::offering::{self, OfferingHistory};
+use crate::offering;
 use crate::schedule::{self, Limits, ScheduleCourseInput, ScheduleSort};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 
 const MAX_MOVES: usize = 32;
-pub const NOTE: &str = "Courses move only among terms already on the plan, so the plan does not gain a semester after the last one. Offering checks use the catalogs passed in (the bundled snapshots for the MCP server). This whole-plan pass is separate from the one-semester reorder. A chosen CRN stays on its course. A pinned course moves only when the destination catalog has that same CRN; otherwise it stays and is unresolved.";
+pub const NOTE: &str = "Courses move only among terms already on the plan. A destination needs a confirmed section in its own catalog. Terms without a matching catalog stay unchanged. This whole-plan pass is separate from the one-semester reorder. A pinned course moves only when the destination catalog has the same CRN. Otherwise it stays and is unresolved.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTerm {
@@ -76,8 +76,6 @@ pub struct DegreeReorganize {
 #[derive(Clone)]
 struct WorkTerm {
     label: String,
-    season: PlanSeason,
-    year: i32,
     sort: i64,
     exact: Option<usize>,
     courses: Vec<SlotCourse>,
@@ -123,7 +121,6 @@ pub fn catalog_for_term(
 }
 
 pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOutcome {
-    let history = history_from(catalogs);
     let mut terms = Vec::new();
     let mut notes = vec![NOTE.to_string()];
     for slot in plan {
@@ -134,20 +131,26 @@ pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOut
             ));
             terms.push(WorkTerm {
                 label: slot.term.clone(),
-                season: PlanSeason::Fall,
-                year: 0,
                 sort: i64::MAX,
                 exact: None,
                 courses: slot.courses.clone(),
             });
             continue;
         };
-        let exact = catalog_for_term(catalogs, parsed.season, parsed.year)
-            .and_then(|found| catalogs.iter().position(|index| std::ptr::eq(index, found)));
+        // A Banner code identifies one specific snapshot, even when another
+        // college has a catalog for the same season and year.
+        let exact = catalogs.iter().position(|index| {
+            let term = &index.catalog.term;
+            match &parsed.code {
+                Some(code) => term.code == *code,
+                None => {
+                    term.calendar_year() == parsed.year
+                        && offering::plan_season(term.season()) == parsed.season
+                }
+            }
+        });
         terms.push(WorkTerm {
             label: slot.term.clone(),
-            season: parsed.season,
-            year: parsed.year,
             // Winter precedes spring and Summer A precedes full summer even
             // though each pair shares a start month.
             sort: (i64::from(parsed.year) * 12 + i64::from(parsed.season.start_month())) * 4
@@ -162,7 +165,6 @@ pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOut
     move_unoffered(
         &mut terms,
         catalogs,
-        &history,
         &mut moves,
         &mut unresolved,
         &mut notes,
@@ -170,7 +172,6 @@ pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOut
     move_clashes(
         &mut terms,
         catalogs,
-        &history,
         &mut moves,
         &mut unresolved,
         &mut notes,
@@ -219,14 +220,25 @@ pub fn reorganize_degree_plan(plan: &DegreePlan, catalogs: &[CatalogIndex]) -> D
             notes: outcome.notes,
         };
     }
-    let mut pool: Vec<DegreePlanCourse> = plan
+    // Keep untouched terms intact, including custom rows and repeated course IDs.
+    let changed: Vec<_> = outcome
         .terms
         .iter()
-        .flat_map(|term| term.courses.iter().filter(|course| course.key.is_some()))
+        .enumerate()
+        .filter(|(index, slot)| **slot != slots[*index])
+        .collect();
+    let mut pool: Vec<DegreePlanCourse> = changed
+        .iter()
+        .flat_map(|(index, _)| {
+            plan.terms[*index]
+                .courses
+                .iter()
+                .filter(|course| course.key.is_some())
+        })
         .cloned()
         .collect();
     let mut next = plan.clone();
-    for (index, slot) in outcome.terms.iter().enumerate() {
+    for (index, slot) in changed {
         let mut rebuilt: Vec<DegreePlanCourse> = plan.terms[index]
             .courses
             .iter()
@@ -245,33 +257,6 @@ pub fn reorganize_degree_plan(plan: &DegreePlan, catalogs: &[CatalogIndex]) -> D
         moves: outcome.moves,
         unresolved: outcome.unresolved,
         notes: outcome.notes,
-    }
-}
-
-fn history_from(catalogs: &[CatalogIndex]) -> OfferingHistory {
-    let mut checked_terms: Vec<String> = catalogs
-        .iter()
-        .map(|index| index.catalog.term.code.clone())
-        .collect();
-    checked_terms.sort();
-    checked_terms.dedup();
-    let mut offered: BTreeMap<CourseKey, BTreeSet<String>> = BTreeMap::new();
-    let mut keys = BTreeSet::new();
-    for index in catalogs {
-        let code = index.catalog.term.code.clone();
-        for course in &index.catalog.courses {
-            keys.insert(course.key());
-        }
-        for section in &index.catalog.sections {
-            let key = section.course_key();
-            keys.insert(key.clone());
-            offered.entry(key).or_default().insert(code.clone());
-        }
-    }
-    OfferingHistory {
-        checked_terms,
-        offered,
-        checked_keys: Some(keys),
     }
 }
 
@@ -306,34 +291,22 @@ fn take_matching_course(
     Some(pool.remove(position))
 }
 
-fn is_offered(
-    key: &CourseKey,
-    term: &WorkTerm,
-    catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
-) -> bool {
-    if term.year == 0 {
-        return true;
-    }
-    if let Some(index) = term.exact.map(|index| &catalogs[index]) {
-        return !index.sections_for(key).is_empty();
-    }
-    history.is_likely_offered(key, term.season).unwrap_or(true)
-}
-
 fn move_unoffered(
     terms: &mut [WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     moves: &mut Vec<CourseMove>,
     unresolved: &mut Vec<UnresolvedCourse>,
     notes: &mut Vec<String>,
 ) {
     for index in 0..terms.len() {
+        // Missing evidence is not a reason to move a course out of a term.
+        let Some(source) = terms[index].exact.map(|i| &catalogs[i]) else {
+            continue;
+        };
         let mut course_index = 0;
         while course_index < terms[index].courses.len() && moves.len() < MAX_MOVES {
             let key = course_key(&terms[index].courses[course_index]);
-            if is_offered(&key, &terms[index], catalogs, history) {
+            if !source.sections_for(&key).is_empty() {
                 course_index += 1;
                 continue;
             }
@@ -341,15 +314,7 @@ fn move_unoffered(
                 "{} {} has no sections in {}.",
                 key.subject, key.number, terms[index].label
             );
-            if let Err(blocked) = relocate(
-                terms,
-                catalogs,
-                history,
-                index,
-                course_index,
-                &reason,
-                moves,
-            ) {
+            if let Err(blocked) = relocate(terms, catalogs, index, course_index, &reason, moves) {
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
                     number: key.number,
@@ -366,7 +331,6 @@ fn move_unoffered(
 fn move_clashes(
     terms: &mut [WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     moves: &mut Vec<CourseMove>,
     unresolved: &mut Vec<UnresolvedCourse>,
     notes: &mut Vec<String>,
@@ -376,15 +340,9 @@ fn move_clashes(
             break;
         }
         if let Some((term_index, course_index, reason)) = first_crn_clash(terms, catalogs) {
-            if let Err(blocked) = relocate(
-                terms,
-                catalogs,
-                history,
-                term_index,
-                course_index,
-                &reason,
-                moves,
-            ) {
+            if let Err(blocked) =
+                relocate(terms, catalogs, term_index, course_index, &reason, moves)
+            {
                 let key = course_key(&terms[term_index].courses[course_index]);
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
@@ -397,15 +355,9 @@ fn move_clashes(
             continue;
         }
         if let Some((term_index, course_index, reason)) = first_generated_clash(terms, catalogs) {
-            if let Err(blocked) = relocate(
-                terms,
-                catalogs,
-                history,
-                term_index,
-                course_index,
-                &reason,
-                moves,
-            ) {
+            if let Err(blocked) =
+                relocate(terms, catalogs, term_index, course_index, &reason, moves)
+            {
                 let key = course_key(&terms[term_index].courses[course_index]);
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
@@ -532,7 +484,6 @@ fn first_generated_clash(
 fn relocate(
     terms: &mut [WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     from: usize,
     course_index: usize,
     reason: &str,
@@ -544,7 +495,7 @@ fn relocate(
     let course = terms[from].courses[course_index].clone();
     let key = course_key(&course);
     let incoming = course.crn.as_deref();
-    let dest = destination(terms, catalogs, history, from, &key, incoming)?;
+    let dest = destination(terms, catalogs, from, &key, incoming)?;
     if crate::planlogic::chosen_crn(incoming).is_some()
         && crn_for_destination(&course, &key, &terms[dest], catalogs).is_none()
     {
@@ -571,22 +522,25 @@ fn relocate(
 fn destination(
     terms: &[WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     from: usize,
     key: &CourseKey,
     incoming: Option<&str>,
 ) -> Result<usize, String> {
     let origin = terms[from].sort;
-    let mut candidates: Vec<usize> = (0..terms.len()).filter(|index| *index != from).collect();
+    let mut candidates: Vec<usize> = (0..terms.len())
+        .filter(|&index| {
+            index != from
+                && terms[index]
+                    .exact
+                    .is_some_and(|i| !catalogs[i].sections_for(key).is_empty())
+        })
+        .collect();
     candidates.sort_by_key(|index| {
         let target = terms[*index].sort;
         (target <= origin, target.abs_diff(origin))
     });
     let mut blocked: Option<String> = None;
     for index in candidates {
-        if !is_offered(key, &terms[index], catalogs, history) {
-            continue;
-        }
         let existing: Vec<Option<&str>> = terms[index]
             .courses
             .iter()
@@ -606,7 +560,7 @@ fn destination(
     }
     Err(blocked.unwrap_or_else(|| {
         format!(
-            "{} {} stays in {} because no other term on the plan offers it.",
+            "{} {} stays in {} because no other eligible term on the plan has a confirmed section.",
             key.subject, key.number, terms[from].label
         )
     }))
@@ -842,6 +796,57 @@ mod tests {
     }
 
     #[test]
+    fn undated_terms_and_seasonal_estimates_cannot_supply_or_receive_courses() {
+        let fall = catalog("202710", "Fall 2026", &[]);
+        let spring = catalog_requiring(
+            "202730",
+            "Spring 2027",
+            &[("CS", "2510", "1", 540, 600, None)],
+        );
+        let catalogs = [fall, spring];
+        let course = SlotCourse {
+            subject: "CS".into(),
+            number: "2510".into(),
+            crn: None,
+        };
+        for label in ["TBD", "Winter 2027", "Spring 2028"] {
+            let plan = [
+                PlanSlot {
+                    term: "Fall 2026".into(),
+                    courses: vec![course.clone()],
+                },
+                PlanSlot {
+                    term: label.into(),
+                    courses: vec![],
+                },
+            ];
+            let outcome = reorganize(&plan, &catalogs);
+            assert_eq!(outcome.terms, plan);
+            assert!(outcome.moves.is_empty());
+            assert_eq!(outcome.unresolved.len(), 1);
+            assert_eq!(outcome.unresolved[0].number, "2510");
+        }
+
+        // No Fall 2026 sections does not prove the course is absent in Fall 2027.
+        for label in ["TBD", "Fall 2027"] {
+            let plan = [
+                PlanSlot {
+                    term: label.into(),
+                    courses: vec![course.clone()],
+                },
+                PlanSlot {
+                    term: "Spring 2027".into(),
+                    courses: vec![],
+                },
+            ];
+            let outcome = reorganize(&plan, &catalogs);
+            assert_eq!(outcome.terms, plan);
+            assert!(outcome.moves.is_empty());
+            assert!(outcome.unresolved.is_empty());
+        }
+    }
+
+    #[test]
     fn leaves_the_course_when_the_plan_has_no_term_that_offers_it() {
         let fall = catalog(
             "202710",
@@ -1056,8 +1061,16 @@ mod tests {
             4.0,
         );
         let id = course.id;
+        let unverified = crate::model::DegreePlanTerm {
+            courses: vec![
+                DegreePlanCourse::catalog(course.key.clone().unwrap(), "Repeat", 4.0),
+                DegreePlanCourse::other("Elective", "", 4.0),
+            ],
+            ..crate::model::DegreePlanTerm::new(PlanSeason::Fall, 2025)
+        };
         let mut plan = DegreePlan {
             terms: vec![
+                unverified.clone(),
                 crate::model::DegreePlanTerm {
                     courses: vec![course],
                     ..crate::model::DegreePlanTerm::new(PlanSeason::Fall, 2026)
@@ -1068,6 +1081,7 @@ mod tests {
         };
         plan.sort_terms();
         let result = reorganize_degree_plan(&plan, &[fall, spring]);
+        assert_eq!(result.plan.terms[0], unverified);
         assert_eq!(result.moves.len(), 1);
         let spring = result
             .plan

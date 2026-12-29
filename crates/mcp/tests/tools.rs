@@ -455,6 +455,34 @@ fn read_only_hides_writes_and_annotations_match_the_spec() {
 }
 
 #[test]
+fn inline_reorganization_requires_a_matching_destination_snapshot() {
+    for destination in ["TBD", "Winter 2027", "Spring 2028", "202734"] {
+        let plan = serde_json::json!({"terms": [
+            {"term": "202710", "courses": [{"subject": "CS", "number": "4805"}]},
+            {"term": destination, "courses": []}
+        ]});
+        let outcome = tools::reorganize_plan(
+            std::path::Path::new("."),
+            tools::ReorganizeArgs {
+                plan_id: None,
+                plan: Some(serde_json::from_value(plan.clone()).unwrap()),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome["plan"], plan, "{destination}");
+        assert_eq!(outcome["moves"], serde_json::json!([]));
+        let unresolved = outcome["unresolved"].as_array().unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0]["subject"], "CS");
+        assert_eq!(unresolved[0]["number"], "4805");
+        assert!(unresolved[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed"));
+    }
+}
+
+#[test]
 fn shared_reorganize_fixture_matches_the_bundled_catalog() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/mcp-reorganize-fixture.json");

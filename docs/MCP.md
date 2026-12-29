@@ -192,9 +192,9 @@ Each section includes the get_course fields plus `subject` and `number`.
 
 ### reorganize_plan
 
-Either `{ "plan_id": "uuid" }` or `{ "plan": { "terms": [{ "term": "202710", "courses": [{ "subject": "CS", "number": "2510" }] }] } }`.
+Pass `{ "plan_id": "uuid" }` or an inline plan such as `{ "plan": { "terms": [{ "term": "202710", "courses": [{ "subject": "CS", "number": "4805" }] }, { "term": "202730", "courses": [] }] } }`.
 
-This tool runs the whole-plan pass in `crates/core/src/reorganize.rs`. A course can move only to another term already on the plan that offers it. The pass uses the two bundled snapshots. The separate one-semester reorder can add a semester.
+This tool runs the whole-plan pass in `crates/core/src/reorganize.rs`. A course can move only to another term already on the plan with at least one section in that term's bundled snapshot. The snapshots cover Fall 2026 (`202710`) and Spring 2027 (`202730`). A Banner code must match exactly. Unrecognized terms such as `TBD` and dates without a snapshot stay unchanged. The pass never uses seasonal estimates. If a move is needed but no eligible destination has a confirmed section, the course stays put and appears in `unresolved`. The separate one-semester reorder can add a semester.
 
 A prerequisite on the plan must occur strictly before its dependent. When a course has several pinned sections, the earliest occurrence can satisfy a later course, regardless of the order of the input terms. Each moved row must meet its own prerequisites at the proposed destination. Courses outside the plan may already be completed, transferred, or covered by AP credit, so they do not constrain moves. The MCP pass ignores corequisites. A refused course stays put and appears in `unresolved`.
 
@@ -202,7 +202,7 @@ A prerequisite on the plan must occur strictly before its dependent. When a cour
 {
   "moves": [{ "subject": "CS", "number": "4805", "from_term": "202710", "to_term": "202730", "reason": "CS 4805 has no sections in 202710." }],
   "unresolved": [],
-  "plan": { "terms": [{ "term": "202730", "courses": [{ "subject": "CS", "number": "4805" }] }] }
+  "plan": { "terms": [{ "term": "202710", "courses": [] }, { "term": "202730", "courses": [{ "subject": "CS", "number": "4805" }] }] }
 }
 ```
 
