@@ -34,7 +34,9 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Schedules.** Add courses, mark which ones are required, and generate. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
 
-**Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
+**Degree plans.** Import a degree-audit "View Plan" PDF or choose **New Degree Plan** (Shift+Ctrl+N). Start from your primary plan, another plan, or an empty plan. **Include courses from My Schedule** adds the primary schedule for each term that has not ended. To start completely blank, choose **Empty plan** if you have a previous plan and turn off the switch. Review the semester totals and courses before choosing **Create**. Copies keep the saved requirements and leave student and PDF details on the original plan.
+
+You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
 
 **Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
 
