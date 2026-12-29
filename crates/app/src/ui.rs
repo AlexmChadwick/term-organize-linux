@@ -4631,7 +4631,6 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
     populate_settings(shell, &window);
-    window.present();
 }
 
 fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow) {
@@ -4844,12 +4843,8 @@ fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow
     privacy.set_subtitle(legal::PRIVACY_NOTICE);
     about.add(&privacy);
     page.add(&about);
-    let previous = window.visible_page();
     window.add(&page);
-    window.set_visible_page(&page);
-    if let Some(previous) = previous {
-        window.remove(&previous);
-    }
+    window.present();
     scheme.grab_focus();
 }
 
@@ -4940,6 +4935,9 @@ fn apply_backup(shell: &Rc<RefCell<Shell>>, imported: Option<UserData>) {
     refresh(shell);
     let settings = shell.borrow().preferences.upgrade();
     if let Some(window) = settings.filter(|window| window.is_visible()) {
+        if let Some(page) = window.visible_page() {
+            window.remove(&page);
+        }
         populate_settings(shell, &window);
     }
     toast(shell, "Data imported");

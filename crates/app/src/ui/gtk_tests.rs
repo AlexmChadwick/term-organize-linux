@@ -159,10 +159,18 @@ fn free_rooms_names_the_day_menu_and_both_date_widgets() {
 
 fn test_shell(initial: UserData) -> Rc<RefCell<Shell>> {
     adw::init().unwrap();
-    let app = adw::Application::builder()
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(None::<&gio::Cancellable>).unwrap();
+    // GTK tests share one GTK thread and one D-Bus connection. Register once.
+    thread_local! {
+        static APP: adw::Application = {
+            let app = adw::Application::builder()
+                .application_id("org.termorganize.WidgetTests")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.connect_startup(install_actions);
+            app.register(None::<&gio::Cancellable>).unwrap();
+            app
+        };
+    }
     let dir = std::env::temp_dir().join(format!("termorganize-{}", Uuid::new_v4()));
     store::save_user(&dir, &initial).unwrap();
     let (data, stamp) = store::load_stamped(&dir);
@@ -175,8 +183,10 @@ fn test_shell(initial: UserData) -> Rc<RefCell<Shell>> {
         }]
     }))
     .unwrap();
-    let shell = build_shell(&app, CatalogIndex::build(catalog), data, stamp, dir);
+    let shell = APP.with(|app| build_shell(app, CatalogIndex::build(catalog), data, stamp, dir));
     select_area(&shell, 2);
+    let window = shell.borrow().window.clone();
+    activate(&window);
     shell
 }
 
@@ -232,6 +242,7 @@ fn import_refreshes_open_settings_without_granting_export_or_sync_consent() {
     let shell = test_shell(local);
     open_settings(&shell);
     let window = shell.borrow().preferences.upgrade().unwrap();
+    activate(&window);
     let dir = shell.borrow().user_dir.clone();
     let remote = dir.join("unapproved");
     let mut backup = UserData::default();
@@ -369,6 +380,7 @@ fn sync_folder_preference_rolls_back_until_local_save_succeeds() {
     let dir = shell.borrow().user_dir.clone();
     open_settings(&shell);
     let window = shell.borrow().preferences.upgrade().unwrap();
+    activate(&window);
     let page = window.visible_page().unwrap();
     let row = preference(page.upcast_ref(), "Sync folder path")
         .unwrap()
@@ -395,7 +407,6 @@ fn reload_keeps_focus_on_the_same_professor_after_reordering() {
     let shell = test_shell(UserData::default());
     select_area(&shell, 3);
     let window = shell.borrow().window.clone();
-    activate(&window);
     let list = || {
         find_named(window.upcast_ref(), "to-list-professors")
             .unwrap()
