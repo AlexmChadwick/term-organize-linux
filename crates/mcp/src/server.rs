@@ -76,10 +76,18 @@ fn invalid_arguments() -> CallToolResponse {
 }
 
 fn finish(result: Result<serde_json::Value, ToolError>) -> CallToolResult {
+    let failed = result.is_err();
+    let mut body = match result {
+        // The store supplies local paths and diagnostics, never plan text.
+        // An account directory containing @ can look like an entire address.
+        Err(error) if error.error == "storage_error" => {
+            return CallToolResult::structured_error(error.to_value());
+        }
+        Err(error) => error.to_value(),
+        Ok(value) => value,
+    };
     // Free text in titles, plan labels and diagnostics can contain addresses
     // too. Filter before rmcp creates the text copy of structuredContent.
-    let failed = result.is_err();
-    let mut body = result.unwrap_or_else(|error| error.to_value());
     redact_json_emails(&mut body);
     if failed {
         CallToolResult::structured_error(body)

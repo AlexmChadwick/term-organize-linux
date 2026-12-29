@@ -19,7 +19,11 @@ struct Client {
 
 impl Client {
     fn start(args: &[&str]) -> Self {
-        let dir = std::env::temp_dir().join(format!("termorganize-mcp-{}", uuid::Uuid::new_v4()));
+        // Exercise paths like those of domain-joined Linux accounts.
+        let dir = std::env::temp_dir().join(format!(
+            "termorganize-mcp-{}@corp.example.com",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir(&dir).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_term-organize-mcp"))
             .env_remove("TERM_ORGANIZE_MCP_READONLY")
@@ -221,6 +225,26 @@ fn read_only_call_returns_read_only_and_hides_writes() {
         assert_eq!(body["error"]["code"], "read_only");
     }
     assert!(!client.dir.join("user.json").exists());
+    client.finish();
+}
+
+#[test]
+fn storage_errors_keep_the_path_and_reason_without_echoing_file_contents() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let path = client.dir.join("user.json");
+    let broken = r#"{"name":"PRIVATE_MARKER@example.org","#;
+    std::fs::write(&path, broken).unwrap();
+    for result in [
+        client.call(2, "list_plans", json!({})),
+        client.call(3, "create_plan", json!({"name":"New plan"})),
+    ] {
+        assert_eq!(result["error"]["code"], "storage_error");
+        let message = result["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&format!("{} is malformed JSON", path.display())));
+        assert!(!message.contains("PRIVATE_MARKER"));
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
     client.finish();
 }
 
