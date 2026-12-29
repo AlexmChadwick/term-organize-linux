@@ -240,6 +240,28 @@ impl BannerFaculty {
     }
 }
 
+impl BannerSection {
+    /// A count alone establishes whether seats are held. Available places alone
+    /// do not tell us how many people are waiting.
+    pub(crate) fn waitlist_counts(&self) -> Result<(i32, Option<i32>), String> {
+        let (capacity, count, left) = (self.wait_capacity, self.wait_count, self.wait_available);
+        if [capacity, count, left].into_iter().flatten().any(|n| n < 0) {
+            return Err("Banner returned negative waitlist counts".into());
+        }
+        match (capacity, count, left) {
+            (None | Some(0), None, None) => Ok((0, Some(0))),
+            (None, Some(count), left) => Ok((count, left)),
+            (Some(cap), Some(count), left)
+                if count <= cap && left.is_none_or(|n| n == cap - count) =>
+            {
+                Ok((count, Some(cap - count)))
+            }
+            (Some(cap), None, Some(left)) if left <= cap => Ok((cap - left, Some(left))),
+            _ => Err("Banner returned incomplete or inconsistent waitlist counts".into()),
+        }
+    }
+}
+
 pub fn make_sections(
     banner: &[BannerSection],
     previous: &HashMap<String, CourseSection>,
@@ -283,6 +305,21 @@ pub fn make_sections(
                 .into_iter()
                 .filter(|crn| crn != &section.course_reference_number)
                 .collect();
+            // Catalogs still need the section for scheduling when the queue
+            // is ambiguous. Only advertise seats that are confirmed available.
+            let (seats_remaining, waitlist_capacity, waitlist_count, waitlist_remaining) =
+                match section.waitlist_counts() {
+                    Ok((count, room)) => (
+                        section
+                            .cross_list_available
+                            .or(section.seats_available)
+                            .unwrap_or(0),
+                        section.wait_capacity.unwrap_or(0),
+                        count,
+                        room.unwrap_or(0),
+                    ),
+                    Err(_) => (0, 0, 0, 0),
+                };
             CourseSection {
                 crn: section.course_reference_number.clone(),
                 subject: section.subject.clone(),
@@ -294,14 +331,11 @@ pub fn make_sections(
                     .cross_list_capacity
                     .or(section.maximum_enrollment)
                     .unwrap_or(0),
-                seats_remaining: section
-                    .cross_list_available
-                    .or(section.seats_available)
-                    .unwrap_or(0),
+                seats_remaining,
                 enrollment: section.cross_list_count.or(section.enrollment).unwrap_or(0),
-                waitlist_capacity: section.wait_capacity.unwrap_or(0),
-                waitlist_count: section.wait_count.unwrap_or(0),
-                waitlist_remaining: section.wait_available.unwrap_or(0),
+                waitlist_capacity,
+                waitlist_count,
+                waitlist_remaining,
                 class_type: entities(
                     section
                         .schedule_type_description

@@ -1638,28 +1638,10 @@ pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<L
     live_counts(course_sections(&value, &key)?)
 }
 
-/// A count alone establishes whether seats are held. Available places alone
-/// do not tell us how many people are waiting.
-fn waitlist_counts(row: &BannerSection) -> Result<(i32, Option<i32>), String> {
-    let (capacity, count, left) = (row.wait_capacity, row.wait_count, row.wait_available);
-    if [capacity, count, left].into_iter().flatten().any(|n| n < 0) {
-        return Err("Banner returned negative waitlist counts".into());
-    }
-    match (capacity, count, left) {
-        (None | Some(0), None, None) => Ok((0, Some(0))),
-        (None, Some(count), left) => Ok((count, left)),
-        (Some(cap), Some(count), left) if count <= cap && left.is_none_or(|n| n == cap - count) => {
-            Ok((count, Some(cap - count)))
-        }
-        (Some(cap), None, Some(left)) if left <= cap => Ok((cap - left, Some(left))),
-        _ => Err("Banner returned incomplete or inconsistent waitlist counts".into()),
-    }
-}
-
 fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
     rows.into_iter()
         .map(|row| {
-            let (waitlist_count, waitlist_remaining) = waitlist_counts(&row)?;
+            let (waitlist_count, waitlist_remaining) = row.waitlist_counts()?;
             Ok(LiveSeat {
                 course_key: CourseKey {
                     subject: row.subject,
@@ -1961,6 +1943,79 @@ mod tests {
                 request.headers.contains("cookie: jsessionid=fixture"),
                 path.ends_with("/searchResults")
             );
+        }
+    }
+
+    #[test]
+    fn watch_seeded_from_refreshed_queue_alerts_on_the_first_clear_check() {
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let queued = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+             "seatsAvailable":2,"waitCapacity":10,"waitAvailable":7}]}"#,
+        );
+        let clear = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+             "seatsAvailable":2,"waitCapacity":10,"waitAvailable":10}]}"#,
+        );
+        let (client, server) = tcp_fixture([
+            session,
+            queued,
+            ("200 OK", "", r#"{"fmt":[]}"#),
+            ("404 Not Found", "", ""),
+            session,
+            clear,
+        ]);
+        let mut catalog: TermCatalog = serde_json::from_value(serde_json::json!({
+            "version":1,"term":{"code":"202710","bannerDescription":"Fall"},
+            "courses":[{"subject":"CS","number":"3000","title":"Example"}],
+            "sections":[],"subjects":[],"attributes":[],"campuses":[]
+        }))
+        .unwrap();
+        let key = CourseKey::parse("CS 3000").unwrap();
+        assert!(client.refresh_course(&mut catalog, &key, 1.).unwrap());
+        let section = &catalog.sections[0];
+        assert_eq!((section.seats_remaining, section.waitlist_count), (2, 3));
+        let items = [WatchItem {
+            term_code: catalog.term.code.clone(),
+            ..WatchItem::seed(section)
+        }];
+        assert_eq!(items[0].last_seats_remaining, 0);
+        assert_eq!(items[0].last_waitlist_remaining, 7);
+        let result = watchlist::fetch(
+            &items,
+            &catalog.term.code,
+            &catalog.sections,
+            |term, keys| client.live_seats_for_keys(term, keys),
+        );
+        server.join().unwrap();
+        let outcome = result.compare(&items, 2.);
+        assert_eq!(outcome.alerts.len(), 1);
+        assert_eq!(outcome.alerts[0].kind, watchlist::AlertKind::Seats);
+        assert_eq!(outcome.alerts[0].seats_remaining, 2);
+        assert!(result.compare(&outcome.items, 3.).alerts.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_queue_cannot_seed_an_open_watch() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        for fields in [
+            r#""waitAvailable":7"#,
+            r#""waitCapacity":10"#,
+            r#""waitCapacity":10,"waitCount":0,"waitAvailable":7"#,
+        ] {
+            let body = format!(
+                r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2,{fields}}}]}}"#
+            );
+            let rows = course_sections(&serde_json::from_str(&body).unwrap(), &key).unwrap();
+            let sections = catalog::make_sections(&rows, &HashMap::new());
+            assert!(!sections[0].is_open());
+            assert_eq!(WatchItem::seed(&sections[0]).last_seats_remaining, 0);
         }
     }
 
