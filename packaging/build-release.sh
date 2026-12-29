@@ -75,9 +75,6 @@ flatpak-builder --user --disable-rofiles-fuse --force-clean --delete-build-dirs 
   "$build" "$src/packaging/org.termorganize.TermOrganize.yml"
 flatpak build-bundle --arch=x86_64 "$repo" "$flatpak_out" org.termorganize.TermOrganize
 
-echo "Building the host release binary"
-cargo build --release --locked --offline
-
 app_out="dist/TermOrganize-${tag}-x86_64.AppImage"
 echo "Building ${app_out}"
 tools="dist/.tools"
@@ -97,15 +94,8 @@ fi
 
 appdir="dist/AppDir"
 rm -rf "$appdir"
-mkdir -p \
-  "$appdir/usr/bin" \
-  "$appdir/usr/share/termorganize/catalog" \
-  "$appdir/usr/share/icons/hicolor/scalable/apps" \
-  "$appdir/usr/share/applications" \
-  "$appdir/usr/share/metainfo"
-install -Dm755 target/release/termorganize "$appdir/usr/bin/termorganize"
-install -Dm644 data/catalog/term-*.catalog -t "$appdir/usr/share/termorganize/catalog/"
-install -Dm644 data/legal/LICENSE.txt "$appdir/usr/share/termorganize/LICENSE.txt"
+CARGO_NET_OFFLINE=true python3 packaging/install-app.py "$appdir/usr"
+mkdir -p "$appdir/usr/share/applications"
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml \
   "$appdir/usr/share/metainfo/org.termorganize.TermOrganize.metainfo.xml"
 install -Dm644 packaging/org.termorganize.TermOrganize.svg \
