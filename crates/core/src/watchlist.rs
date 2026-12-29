@@ -306,7 +306,9 @@ pub fn apply(
             continue;
         }
         missing_watch.remove(&item.id());
-        let found = sections.iter().find(|s| s.crn == item.crn);
+        let found = sections
+            .iter()
+            .find(|s| s.crn == item.crn && s.course_key() == item.course_key);
         let Some(section) = found else {
             let mut kept = item.clone();
             kept.last_checked_at = Some(checked_at);
@@ -405,6 +407,7 @@ mod tests {
 
     fn live_seat(queued: i32) -> LiveSeat {
         LiveSeat {
+            course_key: CourseKey::parse("CS 3000").unwrap(),
             crn: "12726".into(),
             seats_remaining: 2,
             seat_capacity: 42,

@@ -1617,6 +1617,7 @@ impl crate::course_info::CourseInfoSource for BannerClient {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSeat {
+    pub course_key: CourseKey,
     pub crn: String,
     pub seats_remaining: i32,
     pub waitlist_remaining: i32,
@@ -1657,6 +1658,10 @@ fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
         .map(|row| {
             let (waitlist_count, waitlist_remaining) = waitlist_counts(&row)?;
             Ok(LiveSeat {
+                course_key: CourseKey {
+                    subject: row.subject,
+                    number: row.course_number,
+                },
                 crn: row.course_reference_number,
                 seats_remaining: row
                     .cross_list_available
@@ -1681,19 +1686,21 @@ pub fn sections_with_live_seats(
     watched: &[(String, CourseKey)],
     seats: &[LiveSeat],
 ) -> Vec<CourseSection> {
-    let by_crn: HashMap<&str, &LiveSeat> =
-        seats.iter().map(|seat| (seat.crn.as_str(), seat)).collect();
+    let by_section: HashMap<_, _> = seats
+        .iter()
+        .map(|seat| ((&seat.course_key, &seat.crn), seat))
+        .collect();
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (crn, key) in watched {
-        let Some(seat) = by_crn.get(crn.as_str()) else {
+        let Some(seat) = by_section.get(&(key, crn)) else {
             continue;
         };
         let mut section = snapshot
             .iter()
-            .find(|section| &section.crn == crn)
+            .find(|section| &section.crn == crn && &section.course_key() == key)
             .cloned()
-            .unwrap_or_else(|| section_from_seat(crn, key, seat));
+            .unwrap_or_else(|| section_from_seat(seat));
         section.seats_remaining = seat.seats_remaining;
         section.waitlist_remaining = seat.waitlist_remaining;
         section.waitlist_count = seat.waitlist_count;
@@ -1706,11 +1713,11 @@ pub fn sections_with_live_seats(
     out
 }
 
-fn section_from_seat(crn: &str, key: &CourseKey, seat: &LiveSeat) -> CourseSection {
+fn section_from_seat(seat: &LiveSeat) -> CourseSection {
     CourseSection {
-        crn: crn.to_string(),
-        subject: key.subject.clone(),
-        number: key.number.clone(),
+        crn: seat.crn.clone(),
+        subject: seat.course_key.subject.clone(),
+        number: seat.course_key.number.clone(),
         title: String::new(),
         section_number: String::new(),
         part_of_term: String::new(),
@@ -2239,6 +2246,43 @@ mod tests {
     }
 
     #[test]
+    fn crn_reassigned_to_another_course_does_not_open_the_original_watch() {
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let empty = ("200 OK", "", r#"{"success":true,"data":[]}"#);
+        let other = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3500","seatsAvailable":9},
+            {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3500","seatsAvailable":2}
+        ]}"#,
+        );
+        let (client, server) = tcp_fixture([session, empty, session, other]);
+        let first = present_watch();
+        let second = WatchItem {
+            crn: "2".into(),
+            course_key: CourseKey::parse("CS 3500").unwrap(),
+            ..first.clone()
+        };
+        let items = [first, second];
+        // Both cached rows still describe CS 3000.
+        let snapshot = [section_shell("1", 0, 40), section_shell("2", 0, 40)];
+        let result = watchlist::fetch(&items, "202710", &snapshot, |term, keys| {
+            client.live_seats_for_keys(term, keys)
+        });
+        server.join().unwrap();
+        assert!(result.errors.is_empty());
+        let outcome = watchlist::compare(&items, &result.live, 2.);
+        assert_eq!(outcome.missing_ids, [items[0].id()]);
+        assert_eq!(outcome.items[0].last_seats_remaining, 0);
+        assert_eq!(outcome.items[1].last_seats_remaining, 2);
+        assert_eq!(outcome.alerts.len(), 1);
+        assert_eq!(outcome.alerts[0].course_key, items[1].course_key);
+        assert_eq!(outcome.alerts[0].crn, "2");
+        assert_eq!(outcome.alerts[0].section_name, "Section 01");
+    }
+
+    #[test]
     fn live_seat_json_keeps_exact_course() {
         let json = r#"{"success":true,"totalCount":2,"data":[
             {"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","seatsAvailable":3,"waitCapacity":1,"waitAvailable":1,"maximumEnrollment":40},
@@ -2515,6 +2559,7 @@ mod tests {
             ),
         ];
         let seats = vec![LiveSeat {
+            course_key: CourseKey::parse("CS 3000").unwrap(),
             crn: "12726".into(),
             seats_remaining: 4,
             waitlist_remaining: 1,
