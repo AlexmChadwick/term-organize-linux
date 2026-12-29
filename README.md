@@ -92,7 +92,7 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-`packaging/` has a `.desktop` file, a metainfo file, an icon, a GNOME Shell search-provider service, a seat-watch systemd user timer, and a Flatpak manifest. `packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage on this machine. Installing the desktop files for your user:
+`packaging/` contains the desktop entry, AppStream metadata, icon, GNOME Shell search provider, seat-watch systemd user timer and Flatpak manifest. To install the desktop files for your user, run
 
 ```bash
 install -Dm755 target/release/termorganize ~/.local/bin/termorganize
@@ -109,6 +109,23 @@ update-desktop-database ~/.local/share/applications || true
 ```
 
 The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and opening a PDF with Term Organize.
+
+## Check the Linux packages
+
+With the build dependencies above plus `appstream`, `desktop-file-utils`, `librsvg2-bin` and `flatpak-builder`, check the manifest and shared installation layout locally.
+
+```bash
+cargo build --locked --release -p termorganize
+flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
+appdir=$(mktemp -d)
+packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
+packaging/verify-install.sh "$appdir/usr"
+appstreamcli validate-tree --no-net "$appdir"
+```
+
+For the complete x86_64 bundles, install the system packages and Flatpak runtimes listed in [the release workflow](.github/workflows/release.yml), then run `packaging/build-release.sh`. It vendors locked crates, builds the Flatpak and runs linuxdeploy with the GTK 4 plugin. It checks each installation and leaves the unsigned bundles and `AppDir` in `dist/`. The script does not publish anything.
+
+Both installations include the AGPL text, `NOTICE.md` and the LZFSE license under `share/termorganize` relative to `/app` or `AppDir/usr`. The Flatpak includes Poppler's `pdftotext` and its notices under `/app/share/licenses/poppler`. The AppImage uses `pdftotext` from the host.
 
 ## Local MCP server
 

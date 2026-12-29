@@ -29,7 +29,11 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus xdg-desktop-portal xdg-desktop-portal-gtk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus \
+            xdg-desktop-portal xdg-desktop-portal-gtk appstream desktop-file-utils \
+            flatpak-builder librsvg2-bin shellcheck
       - name: Format
         run: cargo fmt --all -- --check
       - name: Tests
@@ -38,6 +42,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Release build
         run: cargo build --release
+      - name: Package layout and metadata
+        run: |
+          shellcheck packaging/*.sh
+          flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
+          appdir=$(mktemp -d)
+          packaging/install-app.sh target/release/termorganize "$appdir/usr"
+          packaging/verify-install.sh "$appdir/usr"
+          appstreamcli validate-tree --no-net "$appdir"
       - name: Layout smoke
         run: |
           mkdir -p /tmp/termorganize-smoke

@@ -52,13 +52,7 @@ build=$(mktemp -d)
 trap 'rm -rf "$src" "$repo" "$build"' EXIT
 
 echo "Vendoring crates into a clean tree"
-rsync -a \
-  --exclude /target \
-  --exclude /.git \
-  --exclude /dist \
-  --exclude /vendor \
-  --exclude /.flatpak-builder \
-  ./ "$src/"
+rsync -a Cargo.toml Cargo.lock LICENSE NOTICE.md crates data packaging "$src/"
 test -f "$src/crates/core/vendor/lzfse/src/lzfse_decode.c"
 (
   cd "$src"
@@ -73,6 +67,9 @@ echo "Building ${flatpak_out}"
 flatpak-builder --user --disable-rofiles-fuse --force-clean --delete-build-dirs \
   --repo="$repo" --arch=x86_64 \
   "$build" "$src/packaging/org.termorganize.TermOrganize.yml"
+packaging/verify-install.sh "$build/files"
+test -x "$build/files/bin/pdftotext"
+test -s "$build/files/share/licenses/poppler/COPYING"
 flatpak build-bundle --arch=x86_64 "$repo" "$flatpak_out" org.termorganize.TermOrganize
 
 echo "Building the host release binary"
@@ -127,6 +124,10 @@ if [[ ! -f "$app_out" ]]; then
   mv "$found" "$app_out"
 fi
 chmod +x "$app_out"
+packaging/verify-install.sh "$appdir/usr"
+test -x "$appdir/AppRun"
+test -s "$appdir/.DirIcon"
+cmp "$appdir/org.termorganize.TermOrganize.desktop" "$appdir/usr/share/applications/org.termorganize.TermOrganize.desktop"
 
 echo "Built:"
 ls -lh "$flatpak_out" "$app_out"

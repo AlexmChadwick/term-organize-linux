@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            flatpak flatpak-builder rsync gnupg \
+            flatpak flatpak-builder rsync gnupg appstream \
             libgtk-4-dev libadwaita-1-dev \
             dpkg-dev librsvg2-bin librsvg2-dev gobject-introspection \
             patchelf file wget ca-certificates desktop-file-utils pkg-config
