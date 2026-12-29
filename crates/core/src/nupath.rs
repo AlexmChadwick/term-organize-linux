@@ -490,22 +490,26 @@ impl<F: AttributeSource> AttributeRepository<F> {
     }
 }
 
-/// Newest loaded term that has sections of `key`, using the course's attribute codes.
+/// Pick the newest schedule with sections for this key, regardless of the open
+/// search term. For duplicate terms keep the first (live) schedule.
 pub fn from_loaded(key: &CourseKey, indexes: &[CatalogIndex]) -> Option<AttributeLookup> {
-    for index in indexes {
-        if index.sections_for(key).is_empty() {
-            continue;
-        }
-        let codes = index
-            .course(key)
-            .map(|course| course.attributes.iter().cloned().collect())
-            .unwrap_or_default();
-        return Some(AttributeLookup::Found {
-            codes,
-            term: index.catalog.term.code.clone(),
-        });
-    }
-    None
+    let index = indexes
+        .iter()
+        .filter(|index| {
+            index
+                .sections_by_course
+                .get(key)
+                .is_some_and(|rows| !rows.is_empty())
+        })
+        .min_by_key(|index| std::cmp::Reverse(&index.catalog.term.code))?;
+    let codes = index
+        .course(key)
+        .map(|course| course.attributes.iter().cloned().collect())
+        .unwrap_or_default();
+    Some(AttributeLookup::Found {
+        codes,
+        term: index.catalog.term.code.clone(),
+    })
 }
 
 fn attribute_window(terms: &[Term], months: i32) -> Vec<Term> {

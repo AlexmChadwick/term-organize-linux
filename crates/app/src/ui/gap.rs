@@ -376,6 +376,9 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                     state.index.with_course_refresh(&key, update).map(|index| {
                         let saved = catalog::save_cached(&index.catalog);
                         state.index = index;
+                        if live {
+                            state.attribute_lookups.remove(&key);
+                        }
                         state.generated.clear();
                         state.picked = 0;
                         saved
@@ -1290,6 +1293,7 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
     // before asking Banner about courses absent from every loaded term.
     state.loading_attributes = true;
     let term = state.index.catalog.term.code.clone();
+    let sections_updated_at = state.index.catalog.sections_updated_at;
     let keys: Vec<_> = loading.iter().cloned().collect();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1319,7 +1323,9 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
             let shell_ref = shell.borrow();
             let mut state = shell_ref.state.borrow_mut();
             state.loading_attributes = !done;
-            if state.index.catalog.term.code == term {
+            if state.index.catalog.term.code == term
+                && state.index.catalog.sections_updated_at == sections_updated_at
+            {
                 state.attribute_lookups.extend(answers);
                 if done {
                     // A lost worker reply must not restart the request on every redraw.

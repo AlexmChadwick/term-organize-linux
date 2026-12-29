@@ -2902,13 +2902,7 @@ fn degree_snapshot(state: &State) -> DegreeSnap {
         .requirements
         .get(&plan.id)
         .map_or_else(AuditSnap::default, |requirements| {
-            audit_snapshot(
-                plan,
-                requirements,
-                &equivalences,
-                &state.index,
-                &state.attribute_lookups,
-            )
+            audit_snapshot(plan, requirements, &equivalences, &state.attribute_lookups)
         });
     DegreeSnap {
         plans,
@@ -2937,26 +2931,22 @@ fn audit_snapshot(
     plan: &DegreePlan,
     requirements: &ProgramRequirements,
     equivalences: &CourseEquivalences,
-    index: &CatalogIndex,
     lookups: &HashMap<CourseKey, AttributeLookup>,
 ) -> AuditSnap {
     let keys = gap::plan_keys(plan).into_iter().collect();
     let mut attributes = DegreeCourseAttributes::default();
     for key in equivalences.expand(&keys) {
-        // Current catalog data wins even after a live course refresh.
-        let paths = if let Some(course) = index.course(&key) {
-            course.nupaths().into_iter().collect()
-        } else {
-            match lookups.get(&key) {
-                Some(AttributeLookup::Found { codes, .. }) => NuPath::ALL
-                    .into_iter()
-                    .filter(|path| codes.contains(path.code()))
-                    .collect(),
-                Some(AttributeLookup::NotFound | AttributeLookup::Failed) => continue,
-                None => {
-                    attributes.loading.insert(key);
-                    continue;
-                }
+        // Ask the repository even for open-term courses. A newer loaded term
+        // may have different attributes, including a known empty set.
+        let paths = match lookups.get(&key) {
+            Some(AttributeLookup::Found { codes, .. }) => NuPath::ALL
+                .into_iter()
+                .filter(|path| codes.contains(path.code()))
+                .collect(),
+            Some(AttributeLookup::NotFound | AttributeLookup::Failed) => continue,
+            None => {
+                attributes.loading.insert(key);
+                continue;
             }
         };
         attributes.nupaths.insert(key, paths);
@@ -5736,16 +5726,33 @@ fn background_commandline(command: &[String]) -> glib::Variant {
 mod degree_tests {
     use super::*;
 
+    fn practicum_index(term: &str, codes: &[&str]) -> CatalogIndex {
+        CatalogIndex::build(
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "term": {"code": term, "bannerDescription": "Example"},
+                "courses": [{"subject": "CS", "number": "4535", "title": "Practicum",
+                             "attributes": codes}],
+                "sections": [{"subject": "CS", "number": "4535", "crn": "1", "attributes": codes}],
+                "subjects": [], "attributes": [], "campuses": []
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn resolve_loaded(state: &mut State, others: &[CatalogIndex]) {
+        let keys: Vec<_> = degree_snapshot(state).audit.loading.into_iter().collect();
+        let mut indexes = vec![state.index.clone()];
+        indexes.extend_from_slice(others);
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut repo = AttributeRepository::new(BannerClient::default(), dir);
+        state
+            .attribute_lookups
+            .extend(repo.local_answers(&keys, &indexes));
+    }
+
     fn state_with_plan(plan: DegreePlan) -> State {
-        let catalog = serde_json::from_value(serde_json::json!({
-            "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
-            "courses": [{"subject": "CS", "number": "4535", "title": "Practicum",
-                         "attributes": ["NCEX"]}],
-            "sections": [], "subjects": [], "attributes": [], "campuses": []
-        }))
-        .unwrap();
         let mut state = initial_state(
-            CatalogIndex::build(catalog),
+            practicum_index("202710", &["NCEX"]),
             UserData::default(),
             store::FileStamp::empty(),
             vec![],
@@ -5764,12 +5771,55 @@ mod degree_tests {
     }
 
     #[test]
+    fn audit_uses_the_newest_term_with_sections_regardless_of_search_term() {
+        let key = CourseKey::parse("CS 4535").unwrap();
+        let mut state = state_with_plan(DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(key.clone(), "Practicum", 4.0)],
+            ..DegreePlan::default()
+        });
+        let fall = practicum_index("202710", &[]);
+        let spring = practicum_index("202730", &["NCEX"]);
+        let mut summer = practicum_index("202740", &[]).catalog;
+        summer.sections.clear();
+        let no_sections = CatalogIndex::build(summer);
+        for (selected, other) in [(&fall, &spring), (&spring, &fall)] {
+            state.index = selected.clone();
+            state.attribute_lookups.clear();
+            assert!(degree_snapshot(&state).audit.loading.contains(&key));
+            resolve_loaded(&mut state, &[other.clone(), no_sections.clone()]);
+            let snap = degree_snapshot(&state).audit;
+            assert!(snap.loading.is_empty());
+            assert!(snap
+                .lines
+                .iter()
+                .any(|line| line.starts_with("Complete · Integration Experience (EX)")));
+            assert!(snap.lines.iter().any(|line| line
+                .starts_with("Complete · Integration Experience is satisfied through co-op")));
+        }
+
+        state.attribute_lookups.clear();
+        resolve_loaded(&mut state, &[fall, practicum_index("202740", &[])]);
+        let snap = degree_snapshot(&state).audit;
+        assert!(snap.loading.is_empty());
+        assert!(snap
+            .lines
+            .iter()
+            .any(|line| line.starts_with("Missing · Integration Experience (EX)")));
+        assert!(snap
+            .lines
+            .iter()
+            .any(|line| line
+                .starts_with("Missing · Integration Experience is satisfied through co-op")));
+    }
+
+    #[test]
     fn displayed_audit_counts_only_the_planned_experience_retake() {
         let key = CourseKey::parse("CS 4535").unwrap();
         let mut state = state_with_plan(DegreePlan {
             completed: vec![DegreePlanCourse::catalog(key.clone(), "Practicum", 0.0)],
             ..DegreePlan::default()
         });
+        resolve_loaded(&mut state, &[]);
         let before = degree_snapshot(&state).audit;
         assert!(before.loading.is_empty());
         assert!(before.lines[0].starts_with("0/2 requirements met"));
@@ -5824,6 +5874,7 @@ mod degree_tests {
                     }}}
                 ]
             }])).unwrap();
+        resolve_loaded(&mut state, &[]);
         let snap = degree_snapshot(&state).audit;
         assert!(snap.lines[0].starts_with("1/4 requirements met"));
         assert_eq!(snap.questions.len(), 1);

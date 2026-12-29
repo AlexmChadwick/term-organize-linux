@@ -607,7 +607,21 @@ pub fn apply_course_refresh(
             .cmp(&b.course_key())
             .then(a.section_number.cmp(&b.section_number))
     });
-    if !catalog.courses.iter().any(|c| &c.key() == course) && !banner.is_empty() {
+    if let Some(listed) = catalog.courses.iter_mut().find(|c| &c.key() == course) {
+        // Keep the course-level union in sync with the refreshed sections,
+        // including retained topics and the case where the last code went away.
+        let mut codes: Vec<_> = catalog
+            .sections
+            .iter()
+            .filter(|section| section.subject == course.subject && section.number == course.number)
+            .flat_map(|section| &section.attributes)
+            .filter(|code| *code != HONORS_ATTRIBUTE)
+            .cloned()
+            .collect();
+        codes.sort();
+        codes.dedup();
+        listed.attributes = codes;
+    } else {
         let (stubs, _) = stub_courses(banner);
         catalog.courses.extend(stubs);
         catalog.courses.sort_by_key(|course| course.key());
