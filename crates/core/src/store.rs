@@ -1644,6 +1644,12 @@ mod tests {
                     .unwrap()
                     .remove(key);
                 let text = partial.to_string();
+                if path == "/plans/0" && key == "preferences" {
+                    // Schedule preferences are optional as a whole.
+                    assert!(import_snapshot(&text).is_ok());
+                    assert!(folder_snapshot(&text, &local).is_ok());
+                    continue;
+                }
                 assert!(import_snapshot(&text).is_err(), "{path}/{key}");
                 assert!(folder_snapshot(&text, &local).is_err(), "{path}/{key}");
             }
