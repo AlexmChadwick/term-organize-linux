@@ -80,7 +80,13 @@ fn print_search(text: &str) {
 
 fn seat_watch() -> i32 {
     let dir = store::data_dir();
-    let (mut data, mut stamp) = store::load_stamped(&dir);
+    let (mut data, mut stamp) = match store::load_stamped_checked(&dir) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("termorganize: could not load watchlist ({error})");
+            return 1;
+        }
+    };
     if data.watchlist.is_empty() {
         println!("ok\t0 watched");
         return 0;

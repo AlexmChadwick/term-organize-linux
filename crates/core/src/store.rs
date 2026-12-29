@@ -98,20 +98,17 @@ pub fn load_stamped(dir: &Path) -> (UserData, FileStamp) {
     (stamp.baseline.clone(), stamp)
 }
 
+/// A timer must distinguish a missing file from a failed check. Stamp the
+/// same bytes that were decoded so a later merge can detect intervening edits.
+pub fn load_stamped_checked(dir: &Path) -> Result<(UserData, FileStamp), String> {
+    let stamp = inspect(dir)?.checked()?.into_stamp();
+    Ok((stamp.baseline.clone(), stamp))
+}
+
 pub fn read_stamp(dir: &Path) -> FileStamp {
-    match inspect(dir) {
-        Ok(disk) if disk.unreadable => FileStamp {
-            baseline: UserData::default(),
-            hash: disk.hash,
-            mtime: disk.mtime,
-        },
-        Ok(disk) => FileStamp {
-            baseline: disk.data.unwrap_or_default(),
-            hash: disk.hash,
-            mtime: disk.mtime,
-        },
-        Err(_) => FileStamp::empty(),
-    }
+    inspect(dir)
+        .map(DiskFile::into_stamp)
+        .unwrap_or_else(|_| FileStamp::empty())
 }
 
 /// True when `user.json` changed since `stamp` was taken.
@@ -146,17 +143,7 @@ pub fn load_user(dir: &Path) -> UserData {
 /// is not JSON, or has a newer `version` than this build understands is an
 /// error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
-    let path = dir.join("user.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(UserData::default());
-        }
-        Err(error) => {
-            return Err(format!("{} could not be read ({error})", path.display()));
-        }
-    };
-    parse_user_text(&path, &text)
+    Ok(inspect(dir)?.checked()?.data.unwrap_or_default())
 }
 
 fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
@@ -183,6 +170,13 @@ fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
         }
     }
     let mut data = UserData::from_json_lossy(text);
+    // Lossy decoding can silently drop invalid watches. Never treat a
+    // partially decoded list as the baseline for a write.
+    if let Some(watches) = object.get("watchlist") {
+        if watches.as_array().map(Vec::len) != Some(data.watchlist.len()) {
+            return Err(format!("{} has an invalid watchlist", path.display()));
+        }
+    }
     keep_one_primary(&mut data);
     Ok(data)
 }
@@ -242,7 +236,7 @@ pub fn fold_external(
 ) -> Result<Option<(UserData, FileStamp)>, String> {
     let _lock = UserLock::acquire(dir)?;
     let disk = inspect(dir)?;
-    if disk.unreadable {
+    if disk.parse_error.is_some() {
         return Ok(None);
     }
     let changed = match &disk.data {
@@ -284,11 +278,7 @@ fn save_merging_locked<T>(
                 continue;
             }
         };
-        if disk.unreadable {
-            return Err(
-                "user.json on disk is not valid JSON, so it was left unchanged".to_string(),
-            );
-        }
+        let disk = disk.checked()?;
         let changed = match &disk.data {
             None => !stamp.hash.is_empty(),
             Some(data) => file_changed(stamp, &disk.hash, disk.mtime, &data.plan_revisions),
@@ -325,55 +315,53 @@ struct DiskFile {
     hash: String,
     mtime: Option<SystemTime>,
     data: Option<UserData>,
-    unreadable: bool,
+    parse_error: Option<String>,
+}
+
+impl DiskFile {
+    fn checked(self) -> Result<Self, String> {
+        match self.parse_error {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
+    }
+
+    fn into_stamp(self) -> FileStamp {
+        FileStamp {
+            baseline: self.data.unwrap_or_default(),
+            hash: self.hash,
+            mtime: self.mtime,
+        }
+    }
 }
 
 fn inspect(dir: &Path) -> Result<DiskFile, String> {
     let path = dir.join("user.json");
-    if !path.is_file() {
-        return Ok(DiskFile {
-            hash: String::new(),
-            mtime: None,
-            data: None,
-            unreadable: false,
-        });
-    }
-    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
-    let hash = sha256_hex(&bytes);
-    let mtime = file_mtime(&path);
-    match parsed_user(&bytes) {
-        Ok(data) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: Some(data),
-            unreadable: false,
-        }),
-        Err(()) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: None,
-            unreadable: true,
-        }),
-    }
-}
-
-fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if !value.is_object() {
-        return Err(());
-    }
-    if let Some(version) = value.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err(());
-        };
-        if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(());
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DiskFile {
+                hash: String::new(),
+                mtime: None,
+                data: None,
+                parse_error: None,
+            });
         }
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let mut data = UserData::from_json_lossy(&text);
-    keep_one_primary(&mut data);
-    Ok(data)
+        Err(error) => return Err(format!("{} could not be read ({error})", path.display())),
+    };
+    let parsed = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("{} is not UTF-8 ({error})", path.display()))
+        .and_then(|text| parse_user_text(&path, text));
+    let (data, parse_error) = match parsed {
+        Ok(data) => (Some(data), None),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(DiskFile {
+        hash: sha256_hex(&bytes),
+        mtime: file_mtime(&path),
+        data,
+        parse_error,
+    })
 }
 
 fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
@@ -1081,7 +1069,7 @@ mod tests {
         fs::write(dir.join("user.json"), b"not json").unwrap();
         let stamp = read_stamp(&dir);
         let error = save_merging(&dir, &UserData::default(), &stamp).unwrap_err();
-        assert!(error.contains("not valid JSON"));
+        assert!(error.contains("malformed JSON"));
         assert_eq!(fs::read(dir.join("user.json")).unwrap(), b"not json");
         let _ = fs::remove_dir_all(&dir);
     }
