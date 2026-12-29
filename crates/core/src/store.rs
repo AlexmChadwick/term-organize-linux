@@ -181,6 +181,7 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
     let version = UserData::checked_version(object.get("version"))
         .map_err(|reason| format!("{source} is invalid ({reason})"))?;
     let mut has_collection = false;
+    let mut supplied = 0;
     for key in [
         "saved",
         "recents",
@@ -191,10 +192,11 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
         "dismissedEquivalences",
     ] {
         if let Some(items) = object.get(key) {
-            if !items.is_array() {
+            let Some(items) = items.as_array() else {
                 return Err(format!("{source} is invalid ({key} must be an array)"));
-            }
+            };
             has_collection = true;
+            supplied += items.len();
         }
     }
     for key in ["preferences", "planRevisions"] {
@@ -208,6 +210,19 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
         return Err(format!("{source} has no Term Organize data collections"));
     }
     let mut data = UserData::from_object_lossy(object, version);
+    // An intentionally empty backup can clear the device. A failed recovery cannot.
+    if supplied > 0 && !matches!(input, UserSource::Local(_)) {
+        let recovered = data.saved.len()
+            + data.recents.len()
+            + data.plans.len()
+            + data.watchlist.len()
+            + data.search_history.len()
+            + data.degree_plans.len()
+            + data.dismissed_equivalences.len();
+        if recovered == 0 {
+            return Err(format!("{source} has no readable items"));
+        }
+    }
     keep_one_primary(&mut data);
     Ok(data)
 }
@@ -959,6 +974,14 @@ mod tests {
         };
         for (text, reason) in [
             (r#"{"degreePlans":["#, "malformed JSON"),
+            (
+                r#"{"degreePlans":[null,{"id":"bad"}]}"#,
+                "no readable items",
+            ),
+            (
+                r#"{"saved":[],"watchlist":[null],"searchHistory":[42],"preferences":{}}"#,
+                "no readable items",
+            ),
             ("[]", "expected an object"),
             ("null", "expected an object"),
             (
@@ -1045,6 +1068,26 @@ mod tests {
             UserData::default()
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_imports_accept_empty_lists_and_recover_across_lists() {
+        for (text, expected) in [
+            (r#"{"degreePlans":[]}"#, vec![]),
+            (
+                r#"{"degreePlans":[null],"searchHistory":["CS"]}"#,
+                vec!["CS"],
+            ),
+        ] {
+            let local = UserData::default();
+            for data in [
+                import_json(text).unwrap(),
+                import_folder_json(text, &local).unwrap(),
+            ] {
+                assert!(data.degree_plans.is_empty());
+                assert_eq!(data.search_history, expected);
+            }
+        }
     }
 
     #[test]
