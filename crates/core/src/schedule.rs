@@ -5004,6 +5004,7 @@ pub fn add_course(
         color_index: color,
         pinned_crn: None,
         degree_row_id: None,
+        degree_row_choices: vec![],
         credits: None,
     });
     true

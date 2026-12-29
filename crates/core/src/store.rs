@@ -228,7 +228,10 @@ pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
 fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
-    parse_user_value(path, &value)
+    let mut data = parse_user_value(path, &value)?;
+    // Local files only. Imports and sync folders must already have unique rows.
+    merge::separate_shared_rows(&mut data);
+    Ok(data)
 }
 
 fn parse_user_value(path: &Path, value: &Value) -> Result<UserData, String> {
@@ -1721,6 +1724,178 @@ mod tests {
                 assert_eq!(import_folder_json(&text, &local), local);
             }
         }
+    }
+
+    /// What the previous merge wrote: the forked plan reused every row ID.
+    fn legacy_fork(credits: [f64; 2], linked: [f64; 2]) -> UserData {
+        use crate::model::{
+            CourseKey, DegreePlanCourse, DegreePlanTerm, PlanSeason, RequirementSubstitution,
+            SubstitutionChange,
+        };
+
+        let key = CourseKey::parse("CS 8982").unwrap();
+        let done = DegreePlanCourse::catalog(key.clone(), "Earlier", 1.0);
+        let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+        term.courses.push(DegreePlanCourse::catalog(
+            key.clone(),
+            "Readings",
+            credits[0],
+        ));
+        let mut plan = degree("Plan");
+        plan.substitutions.push(RequirementSubstitution {
+            id: uuid::Uuid::new_v4(),
+            rule_id: "elective".into(),
+            rule_title: "Elective".into(),
+            change: SubstitutionChange::count_row(key.clone(), done.id),
+            note: String::new(),
+            approved_on: None,
+            created_at: None,
+        });
+        plan.completed.push(done);
+        plan.terms.push(term);
+        let mut data = UserData::default();
+        data.add_degree_plan(plan);
+        let mut fork = data.degree_plans[0].clone();
+        fork.id = uuid::Uuid::new_v4();
+        fork.name = format!("Plan{}", crate::merge::EDITED_IN_APP);
+        fork.is_primary = false;
+        fork.terms[0].courses[0].credits = credits[1];
+        data.degree_plans.push(fork);
+        for (name, credits) in ["Fall", "Fall copy"].into_iter().zip(linked) {
+            let id = data.create_plan(name, "202710").id;
+            data.add_course(key.clone(), id);
+            let row = &mut data.plans.last_mut().unwrap().courses[0];
+            row.degree_row_id = Some(data.degree_plans[0].terms[0].courses[0].id);
+            row.credits = Some(credits);
+        }
+        data.plan_revisions = data
+            .degree_plans
+            .iter()
+            .map(|plan| (plan.id.to_string(), 3))
+            .collect();
+        data
+    }
+
+    #[test]
+    fn legacy_conflict_copies_load_with_separate_rows_and_accept_unrelated_saves() {
+        use crate::model::SubstitutionChange;
+        use crate::planlogic::{set_chosen_credits, CreditEdit};
+
+        let dir = temp_dir("legacy-fork");
+        let old = legacy_fork([5.0, 3.0], [5.0, 3.0]);
+        let text = serde_json::to_string_pretty(&old).unwrap();
+        assert!(import_snapshot(&text).unwrap_err().contains("duplicate"));
+        assert!(folder_snapshot(&text, &UserData::default()).is_err());
+        fs::write(dir.join("user.json"), &text).unwrap();
+
+        let (mut data, stamp) = load_stamped(&dir);
+        assert_eq!(load_user_checked(&dir).unwrap(), data);
+        assert_eq!(fs::read_to_string(dir.join("user.json")).unwrap(), text);
+        assert_eq!(names(&data), names(&old));
+        assert_eq!(data.degree_plans[0], old.degree_plans[0]);
+        let ids: Vec<_> = (data.degree_plans.iter())
+            .map(|plan| (plan.completed[0].id, plan.terms[0].courses[0].id))
+            .collect();
+        assert!(ids[0].0 != ids[1].0 && ids[0].1 != ids[1].1);
+        for (index, (done, planned)) in ids.iter().enumerate() {
+            let SubstitutionChange::CountCourse(counted) =
+                &data.degree_plans[index].substitutions[0].change
+            else {
+                panic!("missing row substitution");
+            };
+            assert_eq!(counted.row, Some(*done));
+            // The credits say which copy each schedule followed.
+            assert_eq!(data.plans[index].courses[0].degree_row_id, Some(*planned));
+            assert!(data.plans[index].courses[0].degree_row_choices.is_empty());
+        }
+
+        data.preferences.show_weekends = true;
+        let (saved, _) = save_merging(&dir, &data, &stamp).unwrap();
+        assert_eq!(saved.plan_revisions, old.plan_revisions);
+        let (mut reopened, stamp) = load_stamped(&dir);
+        assert_eq!(reopened, saved);
+        import_snapshot(&fs::read_to_string(dir.join("user.json")).unwrap()).unwrap();
+
+        set_chosen_credits(&mut reopened, CreditEdit::DegreeRow(ids[1].1), 7.0);
+        save_merging(&dir, &reopened, &stamp).unwrap();
+        let edited = load_user_checked(&dir).unwrap();
+        for (index, credits) in [5.0, 7.0].into_iter().enumerate() {
+            let degree = &edited.degree_plans[index].terms[0].courses[0];
+            assert_eq!(degree.credits, credits);
+            assert_eq!(edited.plans[index].courses[0].credits, Some(credits));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_ambiguous_legacy_link_waits_for_the_user_to_choose_a_plan() {
+        use crate::planlogic::{choose_degree_link, degree_link_choices};
+
+        let dir = temp_dir("legacy-choice");
+        let old = legacy_fork([4.0, 4.0], [4.0, 4.0]);
+        let schedule = old.plans[0].id;
+        fs::write(
+            dir.join("user.json"),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        // A plan tool can be the first writer without losing the choice.
+        let id = old.degree_plans[1].id;
+        crate::planfile::update_plan(&dir, id, 3, |plan| {
+            plan.name = "Renamed".into();
+            Ok(())
+        })
+        .unwrap();
+        let (data, stamp) = load_stamped(&dir);
+        assert_eq!(data.plans[0].courses[0].degree_row_id, None);
+        let plans = [
+            (old.degree_plans[0].id, "Plan".to_string()),
+            (id, "Renamed".to_string()),
+        ];
+        assert_eq!(degree_link_choices(&data, schedule), plans);
+        import_snapshot(&export_json(&data, false)).unwrap();
+
+        for choice in [None, Some(plans[0].0), Some(id)] {
+            let mut chosen = data.clone();
+            choose_degree_link(&mut chosen, schedule, choice);
+            assert!(degree_link_choices(&chosen, schedule).is_empty());
+            assert_eq!(degree_link_choices(&chosen, old.plans[1].id), plans);
+            let expected = choice.map(|id| {
+                let plan = chosen.degree_plans.iter().find(|plan| plan.id == id);
+                plan.unwrap().terms[0].courses[0].id
+            });
+            assert_eq!(chosen.plans[0].courses[0].degree_row_id, expected);
+            if choice == Some(id) {
+                save_merging(&dir, &chosen, &stamp).unwrap();
+                assert_eq!(load_user_checked(&dir).unwrap().plans, chosen.plans);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_files_with_repeated_or_empty_ids_stay_editable() {
+        let dir = temp_dir("legacy-ids");
+        let mut old = legacy_fork([4.0, 4.0], [4.0, 4.0]);
+        old.plans.clear();
+        let plan = &mut old.degree_plans[0];
+        plan.terms.push(plan.terms[0].clone());
+        plan.terms[1].year = 2027;
+        plan.completed[0].id = uuid::Uuid::nil();
+        fs::write(
+            dir.join("user.json"),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        let (mut data, stamp) = load_stamped(&dir);
+        assert_eq!(load_user_checked(&dir).unwrap(), data);
+        let plan = &data.degree_plans[0];
+        assert_ne!(plan.terms[0].id, plan.terms[1].id);
+        assert!(!plan.completed[0].id.is_nil());
+        data.search_history.push("saved".into());
+        save_merging(&dir, &data, &stamp).unwrap();
+        assert_eq!(load_user_checked(&dir).unwrap(), data);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

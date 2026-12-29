@@ -77,6 +77,7 @@ fn plan_with(keys: &[&str], selected: &[&str]) -> SchedulePlan {
             color_index: offset as i32,
             pinned_crn: None,
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         });
     }
@@ -204,6 +205,7 @@ fn removing_the_second_legacy_row_leaves_the_first_row_intact() {
             color_index: 1,
             pinned_crn: Some("55555".into()),
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         });
         plan.selected_crns = vec!["44444".into(), "55555".into()];

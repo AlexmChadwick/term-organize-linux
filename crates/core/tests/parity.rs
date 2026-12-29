@@ -879,6 +879,7 @@ fn prerequisite_summaries_and_autofill() {
 
                 pinned_crn: None,
                 degree_row_id: None,
+                degree_row_choices: vec![],
                 credits: None,
             },
             PlanCourse {
@@ -890,6 +891,7 @@ fn prerequisite_summaries_and_autofill() {
 
                 pinned_crn: None,
                 degree_row_id: None,
+                degree_row_choices: vec![],
                 credits: None,
             },
         ],

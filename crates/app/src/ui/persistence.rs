@@ -69,8 +69,14 @@ pub(super) fn load_startup(
             }
         }
     }
+    if (data.plans.iter()).any(|plan| !planlogic::degree_link_choices(&data, plan.id).is_empty()) {
+        warning.get_or_insert(LINK_CHOICE);
+    }
     (data, stamp, folder_sync, warning)
 }
+
+const LINK_CHOICE: &str =
+    "A schedule matches two copies of a degree plan. Open Schedules to choose one.";
 
 pub(super) enum FolderChange<'a> {
     Toggle(bool),
@@ -373,6 +379,52 @@ mod tests {
         let prefs = store::load_user_checked(&dir).unwrap().preferences;
         assert!(!prefs.folder_sync_enabled);
         assert_eq!(prefs.folder_sync_path, None);
+
+        // Connecting adopts the folder's weekend setting while Settings is open.
+        let remote_dir = dir.join("remote");
+        let mut remote = UserData::default();
+        remote.preferences.show_weekends = true;
+        store::save_user(&remote_dir, &remote).unwrap();
+        open_settings(&shell);
+        let (weekends, minutes, sync_on, settings) = {
+            let shell = shell.borrow();
+            let rows = shell.settings.borrow();
+            let window = shell.state.borrow().preferences_window.upgrade();
+            (
+                rows.weekends.upgrade().unwrap(),
+                rows.minutes.upgrade().unwrap(),
+                rows.sync_on.upgrade().unwrap(),
+                window.unwrap(),
+            )
+        };
+        assert!(!weekends.is_active());
+        assert!(configure_folder(
+            &mut shell.borrow().state.borrow_mut(),
+            FolderChange::Apply(remote_dir.to_str().unwrap()),
+        ));
+        sync_on.set_active(true);
+        assert!(sync_on.is_active());
+        assert!(weekends.is_active());
+        let saved = || store::load_user_checked(&dir).unwrap().preferences;
+        assert!(saved().show_weekends);
+
+        // An import refreshes the rows without saving a clamped value back.
+        let mut replacement = UserData::default();
+        replacement.preferences.seat_check_minutes = 3;
+        let import = dir.join("import.json");
+        fs::write(&import, store::export_json(&replacement, false)).unwrap();
+        finish_import(&shell, Ok(gio::File::for_path(&import)));
+        assert!(!weekends.is_active());
+        assert_eq!(minutes.value(), 5.0);
+        assert!(sync_on.is_active());
+        assert!(!saved().show_weekends);
+        assert_eq!(saved().seat_check_minutes, 3);
+        assert_eq!(shell.borrow().state.borrow().data.preferences, saved());
+
+        // The switch still saves the user's own change.
+        weekends.set_active(true);
+        assert!(saved().show_weekends);
+        settings.close();
         shell.borrow().window.close();
     }
 

@@ -41,7 +41,7 @@ term-organize-mcp --data-dir /path/to/termorganize
 
 The app and the server share one file, `user.json`, through `crates/core`. A native build and an AppImage use `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize` when `XDG_DATA_HOME` is unset. The Flatpak build writes under `~/.var/app/org.termorganize.TermOrganize/data/termorganize`, which is `$XDG_DATA_HOME/termorganize` inside the sandbox.
 
-When `TERMORGANIZE_DATA` is unset, the server picks whichever of those directories already contains `user.json`. If both do, the newer file wins. If neither does, it uses the native path.
+When `TERMORGANIZE_DATA` is unset, the server picks whichever of those directories already contains `user.json`. If both do, the newer file wins. If neither does, it uses the native path. The choice is made once, when the server starts.
 
 Override that choice in this order:
 

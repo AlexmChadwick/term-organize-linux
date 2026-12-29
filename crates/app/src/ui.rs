@@ -107,6 +107,19 @@ impl KeepFocus {
     }
 }
 
+/// The open Settings rows, updated when a pull, import or reload changes the
+/// saved preferences.
+#[derive(Default)]
+struct SettingsRows {
+    scheme: glib::WeakRef<adw::ComboRow>,
+    weekends: glib::WeakRef<adw::SwitchRow>,
+    auto: glib::WeakRef<adw::SwitchRow>,
+    minutes: glib::WeakRef<adw::SpinRow>,
+    include: glib::WeakRef<adw::SwitchRow>,
+    sync_on: glib::WeakRef<adw::SwitchRow>,
+    updating: Cell<bool>,
+}
+
 struct Shell {
     state: Rc<RefCell<State>>,
     content: gtk::Box,
@@ -126,6 +139,7 @@ struct Shell {
     user_monitor: Option<gio::FileMonitor>,
     /// Term and course pairs with an in-flight Banner request.
     course_loading: RefCell<HashSet<String>>,
+    settings: RefCell<SettingsRows>,
     /// Term and course pairs already checked on the current window load.
     details_attempted: RefCell<HashSet<String>>,
     /// Banner catalog answers for courses the term does not list, keyed by term and course.
@@ -364,6 +378,7 @@ fn present(
         reload_pane_share: Cell::new(None),
         user_monitor: None,
         course_loading: RefCell::new(HashSet::new()),
+        settings: RefCell::default(),
         details_attempted: RefCell::new(HashSet::new()),
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
@@ -569,6 +584,7 @@ fn select_area(shell: &Rc<RefCell<Shell>>, index: i32) {
 }
 
 fn refresh(shell: &Rc<RefCell<Shell>>) {
+    refresh_settings(shell);
     let saved_scroll = scroll_values(shell.borrow().content.upcast_ref());
     let area_before = shell.borrow().state.borrow().area;
     let (collapsed, shows_content) = {
@@ -2235,6 +2251,33 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         toolbar.append(&button);
     }
     main.append(&toolbar);
+    if !snapshot.link_choices.is_empty() {
+        let schedule_id = snapshot.plan.as_ref().unwrap().id;
+        main.append(&heading_label("Linked degree plan"));
+        main.append(&dim_label(
+            "This schedule matches more than one copy of a degree plan. Choose the copy that should share its credits, or keep the schedule separate.",
+        ));
+        let choices = wrapping_box();
+        let plans = snapshot.link_choices.iter();
+        for (plan, label) in plans
+            .map(|(id, name)| (Some(*id), format!("Link to {name}")))
+            .chain([(None, "Keep separate".to_string())])
+        {
+            let button = gtk::Button::with_label(&label);
+            let shell = shell.clone();
+            button.connect_clicked(move |_| {
+                {
+                    let shell = shell.borrow();
+                    let mut state = shell.state.borrow_mut();
+                    planlogic::choose_degree_link(&mut state.data, schedule_id, plan);
+                    persist(&mut state);
+                }
+                refresh(&shell);
+            });
+            choices.append(&button);
+        }
+        main.append(&choices);
+    }
     main.append(&heading_label("Courses"));
     main.append(&dim_label(
         "Drop a course here from search or a degree plan. Return opens it. Delete removes it.",
@@ -2453,6 +2496,8 @@ struct ScheduleSnap {
     plans: Vec<(Uuid, String, usize, bool)>,
     plan: Option<SchedulePlan>,
     courses: Vec<ScheduleCourseLine>,
+    /// Degree plans to choose from when an older file left the link unclear.
+    link_choices: Vec<(Uuid, String)>,
     pref_summary: String,
     generated: Vec<SchedLine>,
     picked: usize,
@@ -2586,9 +2631,14 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         } else {
             vec![]
         };
+    let link_choices = plan
+        .as_ref()
+        .map(|plan| planlogic::degree_link_choices(&state.data, plan.id))
+        .unwrap_or_default();
     ScheduleSnap {
         plans,
         plan,
+        link_choices,
         courses,
         pref_summary: prefs.summary_parts().join(" · "),
         generated,
@@ -3672,6 +3722,7 @@ fn insert_schedule_course(
         color_index: plan.next_color_index(),
         pinned_crn: pin.clone(),
         degree_row_id: None,
+        degree_row_choices: vec![],
         credits,
     });
     if let Some(pin) = pin {
@@ -4436,11 +4487,44 @@ fn change_setting<T: PartialEq + Clone>(
     let shell = shell.borrow();
     let mut state = shell.state.borrow_mut();
     let current = field(&mut state.data.preferences);
-    if *current != value {
+    // A row refreshed from saved data must not write its value back.
+    if *current != value && !shell.settings.borrow().updating.get() {
         *current = value;
         persist(&mut state);
     }
     field(&mut state.data.preferences).clone()
+}
+
+fn scheme_index(scheme: Option<&str>) -> u32 {
+    match scheme {
+        Some("light") => 1,
+        Some("dark") => 2,
+        _ => 0,
+    }
+}
+
+fn refresh_settings(shell: &Rc<RefCell<Shell>>) {
+    let shell = shell.borrow();
+    let prefs = shell.state.borrow().data.preferences.clone();
+    let rows = shell.settings.borrow();
+    rows.updating.set(true);
+    for (row, value) in [
+        (&rows.weekends, prefs.show_weekends),
+        (&rows.auto, prefs.auto_refresh_seats),
+        (&rows.include, prefs.include_student_in_export),
+        (&rows.sync_on, prefs.folder_sync_enabled),
+    ] {
+        if let Some(row) = row.upgrade() {
+            row.set_active(value);
+        }
+    }
+    if let Some(row) = rows.scheme.upgrade() {
+        row.set_selected(scheme_index(prefs.color_scheme.as_deref()));
+    }
+    if let Some(row) = rows.minutes.upgrade() {
+        row.set_value(prefs.seat_check_minutes as f64);
+    }
+    rows.updating.set(false);
 }
 
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
@@ -4465,11 +4549,6 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
         "Light",
         "Dark",
     ])));
-    let scheme_index = |scheme: Option<&str>| match scheme {
-        Some("light") => 1,
-        Some("dark") => 2,
-        _ => 0,
-    };
     let state = shell.borrow().state.clone();
     let current = state.borrow().data.preferences.color_scheme.clone();
     scheme.set_selected(scheme_index(current.as_deref()));
@@ -4609,6 +4688,15 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     about.add(&privacy);
     page.add(&about);
     window.add(&page);
+    *shell.borrow().settings.borrow_mut() = SettingsRows {
+        scheme: scheme.downgrade(),
+        weekends: weekends.downgrade(),
+        auto: auto.downgrade(),
+        minutes: minutes.downgrade(),
+        include: include.downgrade(),
+        sync_on: sync_on.downgrade(),
+        updating: Cell::new(false),
+    };
     window.present();
 }
 
@@ -4722,31 +4810,35 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
     let shell = shell.clone();
     let window = dialog_parent(&shell.borrow());
     dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            let imported = selected_file(result).and_then(|file| {
-                file.map(|file| read_import(&file, &state.data.preferences))
-                    .transpose()
-            });
-            match imported {
-                Ok(None) => return,
-                Ok(Some(data)) => state.data = data,
-                Err(message) => {
-                    save_error(&state, message);
-                    return;
-                }
-            }
-            if !persist_with_notice(&mut state, Some("Data imported")) {
+        finish_import(&shell, result);
+    });
+}
+
+fn finish_import(shell: &Rc<RefCell<Shell>>, result: Result<gio::File, glib::Error>) {
+    {
+        let shell = shell.borrow();
+        let mut state = shell.state.borrow_mut();
+        let imported = selected_file(result).and_then(|file| {
+            file.map(|file| read_import(&file, &state.data.preferences))
+                .transpose()
+        });
+        match imported {
+            Ok(None) => return,
+            Ok(Some(data)) => state.data = data,
+            Err(message) => {
+                save_error(&state, message);
                 return;
             }
-            state.generated.clear();
-            state.plan = None;
-            state.degree = None;
-            apply_scheme(&state.data.preferences);
         }
-        refresh(&shell);
-    });
+        if !persist_with_notice(&mut state, Some("Data imported")) {
+            return;
+        }
+        state.generated.clear();
+        state.plan = None;
+        state.degree = None;
+        apply_scheme(&state.data.preferences);
+    }
+    refresh(shell);
 }
 
 fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {

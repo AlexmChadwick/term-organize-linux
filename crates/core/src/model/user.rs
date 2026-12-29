@@ -118,6 +118,10 @@ pub struct PlanCourse {
     /// Degree-plan row this schedule row was copied from, when sync created it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degree_row_id: Option<Uuid>,
+    /// Degree rows this one may belong to when an older file gave two plans the
+    /// same row ID. Kept until the user picks a plan. Empty for every other row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degree_row_choices: Vec<Uuid>,
     /// Credits chosen for this row. Absent on older files and on fixed-credit rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
@@ -545,6 +549,7 @@ impl UserData {
             color_index,
             pinned_crn: None,
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         });
         true

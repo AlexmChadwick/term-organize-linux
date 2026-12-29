@@ -1406,6 +1406,7 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
             color_index: 0,
             pinned_crn: Some(crns[0].clone()),
             degree_row_id: Some(row_id),
+            degree_row_choices: vec![],
             credits: Some(4.0),
         }],
         selected_crns: vec![],
