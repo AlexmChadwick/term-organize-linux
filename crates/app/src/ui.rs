@@ -2102,10 +2102,7 @@ fn split_free(stretches: &[std::ops::Range<i32>], marker: Option<i32>) -> Vec<(i
     out
 }
 
-fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let (day, query, date, bars, marker) = room_bars(shell);
-    let root = page_column("Free rooms", "Each bar is one room from 7:00 AM to 10:00 PM. Green is free. Gray is a class. A blue line marks the current time when the date is today.");
-    let controls = wrapping_box();
+fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
     let days = gtk::DropDown::from_strings(&[
         "Sunday",
         "Monday",
@@ -2116,6 +2113,23 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Saturday",
     ]);
     days.set_selected(day as u32);
+    focus::mark(&days, "room-day");
+    accessibility::label(&days, "Day");
+    let date_entry = gtk::Entry::builder()
+        .text(date)
+        .width_chars(12)
+        .tooltip_text("Date, YYYY-MM-DD")
+        .build();
+    focus::mark(&date_entry, "room-date");
+    accessibility::entry_label(&date_entry, "Date, YYYY-MM-DD");
+    (days, date_entry)
+}
+
+fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
+    let (day, query, date, bars, marker) = room_bars(shell);
+    let root = page_column("Free rooms", "Each bar is one room from 7:00 AM to 10:00 PM. Green is free. Gray is a class. A blue line marks the current time when the date is today.");
+    let controls = wrapping_box();
+    let (days, date_entry) = room_date_controls(day, &date);
     days.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -2123,12 +2137,6 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             refresh(&shell);
         }
     });
-    let date_entry = gtk::Entry::builder()
-        .text(&date)
-        .width_chars(12)
-        .tooltip_text("Date, YYYY-MM-DD")
-        .build();
-    focus::mark(&date_entry, "room-date");
     date_entry.connect_changed({
         let shell = shell.clone();
         move |entry| {

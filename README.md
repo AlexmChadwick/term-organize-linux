@@ -32,13 +32,13 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Variable credits.** A course whose low and high credit values differ is variable credit. Search shows the range. On a schedule row and on a degree-plan semester, that course has a whole-number stepper labeled like `Credits: 4 (1 to 8)`. The value stays inside the catalog range.
 
-**Schedules.** Add courses, mark which ones are required, and generate. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
+**Schedules.** Add courses, mark which ones are required, and generate. **Autofill** skips courses already in the schedule and reports how many it added. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
 
 **Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
 
 **Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
 
-**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. Free rooms draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
+**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. In Free rooms, choose the day of the week and enter the matching date in `YYYY-MM-DD` format. The page draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
 
 Shortcuts:
 
@@ -53,7 +53,7 @@ Shortcuts:
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
 | Ctrl+, | Open Preferences |
-| F6 | Move between the plan list and details in Schedules or Degree Plans |
+| F6 | Move between panes in Search, Subjects, Schedules or Degree Plans |
 | Ctrl+C | Copy selected text |
 | Ctrl+Shift+C | Copy CRNs from the generated schedule |
 | Shift+F10 or Menu | Open the focused row’s context menu |
@@ -78,7 +78,7 @@ cargo run --release -p termorganize
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb.
+`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb. The GTK widget and D-Bus tests run separately under Xvfb in CI. To run the widget tests locally, use `GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test dbus-run-session -- xvfb-run -a cargo test -p termorganize ui::gtk_tests:: -- --ignored --test-threads=1`.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
 

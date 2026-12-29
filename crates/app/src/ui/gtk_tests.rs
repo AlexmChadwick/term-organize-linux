@@ -115,3 +115,28 @@ fn detail_notices_follow_focus_and_survive_page_replacement() {
     professor.window.destroy();
     course.window.destroy();
 }
+
+#[gtk::test]
+#[ignore = "requires a display with GTK_A11Y=test"]
+fn free_rooms_names_the_day_menu_and_both_date_widgets() {
+    fn assert_label(widget: &impl IsA<gtk::Accessible>, expected: &std::ffi::CStr) {
+        // SAFETY: GTK's variadic test helper takes a C string for Label and
+        // returns either null on a match or an owned diagnostic string.
+        let mismatch: Option<glib::GString> = unsafe {
+            glib::translate::from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
+                widget.as_ref().as_ptr(),
+                gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                expected.as_ptr(),
+            ))
+        };
+        assert!(
+            mismatch.is_none(),
+            "expected {expected:?}, got {mismatch:?}"
+        );
+    }
+
+    let (days, date) = room_date_controls(3, "2026-09-16");
+    assert_label(&days, c"Day");
+    assert_label(&date, c"Date, YYYY-MM-DD");
+    assert_label(&date.delegate().unwrap(), c"Date, YYYY-MM-DD");
+}

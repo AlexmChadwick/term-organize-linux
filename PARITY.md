@@ -10,8 +10,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | Sidebar of Search, Subjects, Saved, Professors, Free Rooms, schedules, degree plans, watchlist | `crates/app/src/ui.rs` areas, `adw::NavigationSplitView`. The split and each page expand so the page fills the window (`--smoke` checks the height) | ported |
 | Term menu in the toolbar | Header `DropDown`. Bundled and cached terms open immediately. The menu also lists Banner’s terms (`classSearch/getTerms`) and downloads a missing term with `CatalogBuilder` (`catalog.rs`), then caches `term-{code}.catalog` | ported |
-| Resizable panes; small window floats the sidebar | Subjects, Schedules, and Degree Plans use `gtk::Paned` with both children resizing, so the divider keeps a share of the width (0.28, 0.26, 0.24). Dragging it under 80px hides that pane. Double-click restores the share. The sidebar collapses under 860px | ported |
-| Course and professor windows side by side | Clicking a course or professor opens an `adw::Window`. Search stays put, so several courses can be open at once | ported |
+| Resizable panes; small window floats the sidebar | Search, Subjects, Schedules, and Degree Plans use `gtk::Paned` with both children resizing, so the divider keeps a share of the width (0.46, 0.32, 0.26, 0.24). Dragging it under 80px hides that pane. Double-click restores the share. The sidebar collapses under 860px | ported |
+| Course and professor windows side by side | Several course and professor windows can stay open alongside Search. Each has its own toast overlay for notices when it has focus | ported |
 | Tables, context menus, Return to open, Delete to remove | Right-click, Menu or Shift+F10 opens row actions on courses, professors, sections, schedule courses, degree-plan courses, the watchlist, and plan lists. Return opens a course or professor (a section row copies its CRN). Delete removes a saved course, a schedule or degree-plan course, a watched section, or a plan. Column buttons sort by code, title, and open seats | ported |
 | Drag a degree-audit PDF onto the window | `gtk::DropTarget` on the window, plus File → Import and Ctrl+O | ported |
 | Drag courses between semesters, or a code onto a schedule | Semester rows drag by course id (`editing::move_course_at`). A search row or a degree-plan course can be dropped onto a semester or onto the schedule’s course list (`attach_schedule_drop`) | ported |
@@ -54,7 +54,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | Export .ics | `schedule::ics`, same VTIMEZONE and UID shape, final exams, weekly meetings aligned to first class day | ported |
 | Export an image | `schedule::week_png` | ported |
 | Copy CRNs | `schedule::copy_crns` and Ctrl+Shift+C. Ctrl+C copies selected text | ported |
-| Autofill from the degree plan | `planlogic::schedule_suggestions` | ported |
+| Autofill from the degree plan | `planlogic::schedule_suggestions` excludes keys in the current schedule. The first usable suggestion produces one batch summary | ported |
 | Apple Intelligence description | `nl.rs` `interpret`, deterministic | substituted |
 | EventKit | An `.ics` file you import yourself | substituted |
 
