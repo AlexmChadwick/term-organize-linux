@@ -150,6 +150,8 @@ fn note(scan: &mut AddressRedaction, address: &str) {
 }
 
 fn domain_of(address: &str) -> Option<String> {
+    // A quoted local part can itself contain an @.
+    let address = address.rsplit('"').next()?;
     let (_, domain) = address.split_once(AT_SIGNS)?;
     if domain.is_empty() {
         None
@@ -182,9 +184,29 @@ fn tidy_gap(text: &str) -> String {
 // original ASCII @ and original ASCII domain can pass the allow check.
 const AT_SIGNS: [char; 3] = ['@', '＠', '﹫'];
 
+// A token starting with @ may follow a quoted local part split across
+// delimiters. Look back to its opening quote, respecting escaped quotes.
+fn quoted_local_start(prefix: &str) -> Option<usize> {
+    let escaped = |s: &str| s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+    let body = prefix.strip_suffix('"')?;
+    if escaped(body) {
+        return None;
+    }
+    for (index, ch) in body.rmatch_indices(['"', '\n', '\r']) {
+        if ch != "\"" {
+            break;
+        }
+        if !escaped(&body[..index]) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut offset = 0;
+    let mut after_quote = 0;
     for chunk in text.split_inclusive(is_domain_delimiter) {
         let start = offset;
         offset += chunk.len();
@@ -197,12 +219,26 @@ fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
         let Some((before, domain)) = token.split_once(AT_SIGNS) else {
             continue;
         };
+        if !domain.contains(['.', '．', '。', '｡', '\u{2024}']) {
+            continue;
+        }
+        if before.is_empty() {
+            if let Some(open) = quoted_local_start(&text[after_quote..start]) {
+                let open = after_quote + open;
+                // Replace any address-shaped text inside the quotes with
+                // one span for the entire address.
+                while spans.last().is_some_and(|&(pos, _)| pos >= open) {
+                    spans.pop();
+                }
+                spans.push((open, start + token.len()));
+                after_quote = start;
+                continue;
+            }
+        }
         // Keep the whole domain, including any second @. Taking just the last
         // address-shaped suffix could turn a malformed field into a valid one.
         let local = before.rsplit(|ch| !is_local_char(ch)).next().unwrap_or("");
-        if (!local.is_empty() || domain.contains(AT_SIGNS))
-            && domain.contains(['.', '．', '。', '｡', '\u{2024}'])
-        {
+        if !local.is_empty() || domain.contains(AT_SIGNS) {
             spans.push((start + before.len() - local.len(), start + token.len()));
         }
     }
@@ -311,6 +347,32 @@ mod tests {
         assert_eq!(scan.kept, 2);
         assert_eq!(scan.removed_by_domain.get("gmail.com"), Some(&1));
         assert_eq!(scan.removed_by_domain.get("yahoo.com"), Some(&1));
+    }
+
+    #[test]
+    fn quoted_locals_are_removed_as_one_address_without_exposing_inner_text() {
+        let quoted = r#""test alias"@outside.test"#;
+        let escaped = r#""a \"quoted\" alias, inner@neu.edu"@second.test"#;
+        let field = format!(r#""Office" {quoted}, {escaped} keep@neu.edu"#);
+        assert_eq!(addresses_in(&field), [quoted, escaped, "keep@neu.edu"]);
+        assert_eq!(
+            retain_northeastern_addresses(&field).as_deref(),
+            Some("keep@neu.edu")
+        );
+        let mut value = serde_json::json!({
+            "note": format!("Send {quoted} or {escaped} here."),
+            "other": r#"Keep "quoted words" and keep@neu.edu. Remove "x y"＠neu.edu."#
+        });
+        let scan = redact_json_emails(&mut value);
+        assert_eq!(value["note"], "Send or here.");
+        assert_eq!(
+            value["other"],
+            r#"Keep "quoted words" and keep@neu.edu. Remove."#
+        );
+        assert_eq!(scan.kept, 1);
+        assert_eq!(scan.removed_by_domain.get("outside.test"), Some(&1));
+        assert_eq!(scan.removed_by_domain.get("second.test"), Some(&1));
+        assert_eq!(scan.removed_by_domain.get("neu.edu"), Some(&1));
     }
 
     #[test]

@@ -19,7 +19,7 @@ SHARED CONTRACT
 
 The server does not use the network, does not log in, and does not return student name or student ID. Those fields can sit in the file after a PDF import. They stay there for the app, and they are left out of every MCP response.
 
-Instructor addresses pass through the app's filter (`crates/core/src/email.rs`). Only the exact domains `northeastern.edu` and `neu.edu` qualify, regardless of ASCII case. Multiple qualifying addresses share one space-separated field. If none qualify, the field is omitted. The server also filters addresses in free text before creating the two copies of each tool result.
+Instructor addresses pass through the app's filter (`crates/core/src/email.rs`). Only the exact domains `northeastern.edu` and `neu.edu` qualify, regardless of ASCII case. Multiple qualifying addresses share one space-separated field. If none qualify, the field is omitted. The server also filters addresses in free text before creating the two copies of each tool result. It removes addresses with a quoted local part, such as `"test alias"@example.org`, even on an allowed domain.
 
 Storage errors preserve local file paths, including directory names that contain `@`. A malformed plan file produces a path and a diagnostic without quoting the file contents.
 

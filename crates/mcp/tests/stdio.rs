@@ -578,6 +578,20 @@ fn schema_and_lookup_errors_do_not_echo_private_values() {
 }
 
 #[test]
+fn quoted_addresses_are_filtered_before_copying_plan_text_to_both_formats() {
+    let mut client = Client::start(&[]);
+    client.initialize();
+    let name = r#"Draft "test alias"@outside.test and "other"@neu.edu keep@NEU.edu"#;
+    let created = client.call(2, "create_plan", json!({"name":name}));
+    let listed = client.call(3, "list_plans", json!({}));
+    assert_eq!(created["name"], "Draft and keep@NEU.edu");
+    assert_eq!(listed["plans"][0]["name"], created["name"]);
+    let saved = termorganize_core::store::load_user_checked(&client.dir).unwrap();
+    assert_eq!(saved.degree_plans[0].name, name);
+    client.finish();
+}
+
+#[test]
 fn imported_fields_stay_private_in_tool_results_and_intact_on_disk() {
     use termorganize_core::model::{DegreePlan, DegreePlanCourse, DegreePlanTerm, PlanSeason};
     use termorganize_core::{store, UserData};
