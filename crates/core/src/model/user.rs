@@ -418,19 +418,41 @@ impl Default for UserData {
 }
 
 impl UserData {
+    pub(crate) fn checked_version(value: Option<&serde_json::Value>) -> Result<i32, String> {
+        let Some(value) = value else {
+            return Ok(USER_FILE_VERSION);
+        };
+        let Some(version) = value.as_i64() else {
+            return Err("version is not an integer".into());
+        };
+        if version > i64::from(USER_FILE_VERSION) {
+            return Err(format!("unknown newer version {version}"));
+        }
+        i32::try_from(version)
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| format!("unsupported version {version}"))
+    }
+
     /// Decode lists item by item so one unreadable entry does not drop the rest.
     pub fn from_json_lossy(text: &str) -> Self {
         let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(text) else {
             return Self::default();
         };
-        Self::from_object_lossy(&obj)
+        let Ok(version) = Self::checked_version(obj.get("version")) else {
+            return Self::default();
+        };
+        Self::from_object_lossy(&obj, version)
     }
 
-    pub(crate) fn from_object_lossy(obj: &serde_json::Map<String, serde_json::Value>) -> Self {
-        let mut data = Self::default();
-        if let Some(v) = obj.get("version").and_then(|v| v.as_i64()) {
-            data.version = v as i32;
-        }
+    pub(crate) fn from_object_lossy(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        version: i32,
+    ) -> Self {
+        let mut data = Self {
+            version,
+            ..Self::default()
+        };
         if let Some(p) = obj.get("preferences") {
             if let Ok(p) = serde_json::from_value(p.clone()) {
                 data.preferences = p;

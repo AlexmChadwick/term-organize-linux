@@ -178,16 +178,8 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
     let Some(object) = value.as_object() else {
         return Err(format!("{source} is malformed JSON (expected an object)"));
     };
-    if let Some(version) = object.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err(format!(
-                "{source} is malformed JSON (version is not an integer)"
-            ));
-        };
-        if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(format!("{source} has unknown newer version {version}"));
-        }
-    }
+    let version = UserData::checked_version(object.get("version"))
+        .map_err(|reason| format!("{source} is invalid ({reason})"))?;
     let mut has_collection = false;
     for key in [
         "saved",
@@ -215,7 +207,7 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
     if !has_collection && !matches!(input, UserSource::Local(_)) {
         return Err(format!("{source} has no Term Organize data collections"));
     }
-    let mut data = UserData::from_object_lossy(object);
+    let mut data = UserData::from_object_lossy(object, version);
     for plan in &mut data.degree_plans {
         crate::degree_format::repair_legacy_headers(plan);
     }
@@ -991,8 +983,17 @@ mod tests {
         ] {
             check_rejection(text, reason);
         }
-        // A valid collection elsewhere must not mask a bad container.
+        // Change just the version of an otherwise valid snapshot.
         let valid = serde_json::to_value(&stamp.baseline).unwrap();
+        for version in [-4_294_967_294_i64, i64::MIN, -1, 0] {
+            let mut broken = valid.clone();
+            broken["version"] = version.into();
+            check_rejection(
+                &broken.to_string(),
+                &format!("unsupported version {version}"),
+            );
+        }
+        // A valid collection elsewhere must not mask a bad container.
         for (key, container) in [
             ("saved", "an array"),
             ("recents", "an array"),
@@ -1009,6 +1010,25 @@ mod tests {
             check_rejection(&broken.to_string(), &format!("{key} must be {container}"));
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_supported_file_versions_reach_item_recovery() {
+        use crate::model::USER_FILE_VERSION;
+
+        for text in [
+            r#"{"degreePlans":[{"name":"Original"}]}"#,
+            r#"{"version":1,"degreePlans":[{"name":"Original"}]}"#,
+        ] {
+            let data = import_json(text).unwrap();
+            assert_eq!(data.version, USER_FILE_VERSION);
+            assert_eq!(names(&data), ["Original"]);
+        }
+        for version in ["-4294967294", "4294967297", "1.0", "null"] {
+            let text = format!(r#"{{"version":{version},"degreePlans":[{{"name":"Broken"}}]}}"#);
+            assert!(import_json(&text).is_err());
+            assert_eq!(UserData::from_json_lossy(&text), UserData::default());
+        }
     }
 
     #[test]
