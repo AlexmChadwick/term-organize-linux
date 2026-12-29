@@ -299,6 +299,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone under Xvfb with TERMORGANIZE_DATA set to an empty temporary directory"]
+    fn folder_switch_and_repeated_add_do_not_publish_rejected_edits() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = store::data_dir();
+        assert!(dir.starts_with(std::env::temp_dir()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let mut local = UserData::default();
+        local.preferences.has_completed_onboarding = true;
+        local.preferences.selected_term_code = Some("202710".into());
+        store::save_user(&dir, &local).unwrap();
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("org.termorganize.TermOrganize.PersistenceTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.connect_startup(install_actions);
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let shell = present(&app, None, true).unwrap();
+        let (switch, path) = folder_controls(&shell);
+        let folder = dir.join("shared");
+        path.set_text(folder.to_str().unwrap());
+        switch.set_active(true);
+        assert!(!switch.is_active());
+        assert!(!folder.exists());
+        path.emit_by_name::<()>("apply", &[]);
+        switch.set_active(true);
+        assert!(switch.is_active());
+        assert!(
+            store::load_user_checked(&dir)
+                .unwrap()
+                .preferences
+                .folder_sync_enabled
+        );
+
+        let key = CourseKey::parse("CS 8982").unwrap();
+        add_course_to_plan(&shell, &key);
+        assert_eq!(
+            store::load_user_checked(&folder).unwrap().plans[0]
+                .courses
+                .len(),
+            1
+        );
+        let snapshot = || {
+            [
+                "user.json",
+                "user.json.bak",
+                "folder-sync.json",
+                "shared/user.json",
+            ]
+            .map(|name| {
+                let file = dir.join(name);
+                (fs::metadata(&file).unwrap().ino(), fs::read(file).unwrap())
+            })
+        };
+        let before = snapshot();
+        // A redundant save would commit this pending edit and push the folder.
+        shell
+            .borrow()
+            .state
+            .borrow_mut()
+            .data
+            .search_history
+            .push("pending".into());
+        add_course_to_plan(&shell, &key);
+        assert_eq!(snapshot(), before);
+        assert_eq!(shell.borrow().state.borrow().data.plans[0].courses.len(), 1);
+
+        path.set_text("");
+        path.emit_by_name::<()>("apply", &[]);
+        assert!(!switch.is_active());
+        let prefs = store::load_user_checked(&dir).unwrap().preferences;
+        assert!(!prefs.folder_sync_enabled);
+        assert_eq!(prefs.folder_sync_path, None);
+        shell.borrow().window.close();
+    }
+
+    #[test]
     fn repeat_rejections_leave_the_schedule_unchanged_and_explain_the_duplicate() {
         let key = CourseKey::parse("CS 8982").unwrap();
         for (first, rejected) in [

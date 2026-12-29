@@ -34,6 +34,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Tests
         run: cargo test --workspace
+      - name: Folder sync and duplicate course controls
+        run: |
+          TERMORGANIZE_DATA="$(mktemp -d)" GDK_BACKEND=x11 GSK_RENDERER=cairo \
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            cargo test -p termorganize ui::persistence::tests::folder_switch_and_repeated_add_do_not_publish_rejected_edits -- --ignored --exact
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Release build

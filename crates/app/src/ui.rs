@@ -214,7 +214,11 @@ fn install_actions(app: &adw::Application) {
     app.set_menubar(Some(&menu));
 }
 
-fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
+fn present(
+    app: &adw::Application,
+    open: Option<String>,
+    smoke: bool,
+) -> Option<Rc<RefCell<Shell>>> {
     let Some(index) = load_index() else {
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -230,7 +234,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         label.set_margin_end(24);
         window.set_content(Some(&label));
         window.present();
-        return;
+        return None;
     };
     let dir = store::data_dir();
     let (data, stamp, folder_sync, warning) =
@@ -466,6 +470,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
         });
     }
+    Some(shell)
 }
 
 fn fill(widget: &impl IsA<gtk::Widget>) {
@@ -4570,65 +4575,8 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
         }
     });
     data_group.add(&include);
-    let sync_on = adw::SwitchRow::new();
-    sync_on.set_title("Sync with a folder");
-    sync_on.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_enabled,
-    );
-    sync_on.connect_active_notify({
-        let shell = shell.clone();
-        move |row| {
-            let state = shell.borrow().state.clone();
-            let prefs = state.borrow().data.preferences.clone();
-            if prefs.folder_sync_enabled == row.is_active() {
-                return;
-            }
-            let saved = configure_folder(
-                &mut state.borrow_mut(),
-                FolderChange::Toggle(row.is_active()),
-            );
-            if saved {
-                refresh(&shell);
-            } else {
-                row.set_active(prefs.folder_sync_enabled);
-            }
-        }
-    });
+    let (sync_on, path_row) = folder_controls(shell);
     data_group.add(&sync_on);
-    let path_row = adw::EntryRow::new();
-    path_row.set_title("Folder");
-    path_row.set_text(
-        &shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_path
-            .clone()
-            .unwrap_or_default(),
-    );
-    path_row.set_show_apply_button(true);
-    path_row.connect_apply({
-        let shell = shell.clone();
-        let sync_on = sync_on.clone();
-        move |row| {
-            let state = shell.borrow().state.clone();
-            let saved = configure_folder(&mut state.borrow_mut(), FolderChange::Apply(&row.text()));
-            let prefs = state.borrow().data.preferences.clone();
-            sync_on.set_active(prefs.folder_sync_enabled);
-            row.set_text(prefs.folder_sync_path.as_deref().unwrap_or_default());
-            if saved {
-                refresh(&shell);
-            }
-        }
-    });
     data_group.add(&path_row);
     let export = adw::ActionRow::new();
     export.set_title("Export data");
@@ -4662,6 +4610,68 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     page.add(&about);
     window.add(&page);
     window.present();
+}
+
+fn folder_controls(shell: &Rc<RefCell<Shell>>) -> (adw::SwitchRow, adw::EntryRow) {
+    let sync_on = adw::SwitchRow::new();
+    sync_on.set_title("Sync with a folder");
+    sync_on.set_active(
+        shell
+            .borrow()
+            .state
+            .borrow()
+            .data
+            .preferences
+            .folder_sync_enabled,
+    );
+    sync_on.connect_active_notify({
+        let shell = shell.clone();
+        move |row| {
+            let state = shell.borrow().state.clone();
+            let prefs = state.borrow().data.preferences.clone();
+            if prefs.folder_sync_enabled == row.is_active() {
+                return;
+            }
+            let saved = configure_folder(
+                &mut state.borrow_mut(),
+                FolderChange::Toggle(row.is_active()),
+            );
+            if saved {
+                refresh(&shell);
+            } else {
+                row.set_active(prefs.folder_sync_enabled);
+            }
+        }
+    });
+    let path_row = adw::EntryRow::new();
+    path_row.set_title("Folder");
+    path_row.set_text(
+        &shell
+            .borrow()
+            .state
+            .borrow()
+            .data
+            .preferences
+            .folder_sync_path
+            .clone()
+            .unwrap_or_default(),
+    );
+    path_row.set_show_apply_button(true);
+    path_row.connect_apply({
+        let shell = shell.clone();
+        let sync_on = sync_on.clone();
+        move |row| {
+            let state = shell.borrow().state.clone();
+            let saved = configure_folder(&mut state.borrow_mut(), FolderChange::Apply(&row.text()));
+            let prefs = state.borrow().data.preferences.clone();
+            sync_on.set_active(prefs.folder_sync_enabled);
+            row.set_text(prefs.folder_sync_path.as_deref().unwrap_or_default());
+            if saved {
+                refresh(&shell);
+            }
+        }
+    });
+    (sync_on, path_row)
 }
 
 fn open_about(shell: &Rc<RefCell<Shell>>) {
