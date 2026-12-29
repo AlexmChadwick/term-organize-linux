@@ -152,3 +152,142 @@ fn free_rooms_names_the_day_menu_and_both_date_widgets() {
     assert_label(&date, c"Date, YYYY-MM-DD");
     assert_label(&date.delegate().unwrap(), c"Date, YYYY-MM-DD");
 }
+
+fn test_shell(initial: UserData) -> Rc<RefCell<Shell>> {
+    adw::init().unwrap();
+    let app = adw::Application::builder()
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let dir = std::env::temp_dir().join(format!("termorganize-{}", Uuid::new_v4()));
+    store::save_user(&dir, &initial).unwrap();
+    let (data, stamp) = store::load_stamped(&dir);
+    let catalog = serde_json::from_value(serde_json::json!({
+        "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
+        "courses": [], "sections": [], "subjects": [], "attributes": [], "campuses": []
+    }))
+    .unwrap();
+    let shell = build_shell(&app, CatalogIndex::build(catalog), data, stamp, dir);
+    select_area(&shell, 2);
+    shell
+}
+
+fn close_shell(shell: &Rc<RefCell<Shell>>) {
+    let shell = shell.borrow();
+    shell.window.destroy();
+    std::fs::remove_dir_all(&shell.user_dir).unwrap();
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn unrelated_json_leaves_populated_plans_and_file_untouched() {
+    let mut initial = UserData::default();
+    initial.create_plan("Keep this schedule", "202710");
+    initial.degree_plans.push(DegreePlan::default());
+    let shell = test_shell(initial);
+    let path = shell.borrow().user_dir.join("user.json");
+    let before = std::fs::read(&path).unwrap();
+    let expected = store::load_user(path.parent().unwrap());
+    for text in [
+        r#"{"searchHistory":["example"]}"#,
+        r#"{"version":1,"plans":[],"degreePlans":[]}"#,
+    ] {
+        apply_backup(&shell, store::import_json(text));
+        assert_eq!(shell.borrow().state.borrow().data, expected);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!path.with_extension("json.bak").exists());
+    }
+    close_shell(&shell);
+}
+
+fn preference(widget: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
+    if let Some(row) = widget.downcast_ref::<adw::PreferencesRow>() {
+        if row.title() == title {
+            return Some(row.clone());
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(row) = preference(&current, title) {
+            return Some(row);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn import_refreshes_open_settings_without_granting_export_or_sync_consent() {
+    let mut local = UserData::default();
+    local.preferences.folder_sync_path = Some("local-folder".into());
+    let shell = test_shell(local);
+    open_settings(&shell);
+    let window = shell.borrow().preferences.upgrade().unwrap();
+    let dir = shell.borrow().user_dir.clone();
+    let remote = dir.join("unapproved");
+    let mut backup = UserData::default();
+    backup.preferences.show_weekends = true;
+    backup.preferences.include_student_in_export = true;
+    backup.preferences.folder_sync_enabled = true;
+    backup.preferences.folder_sync_path = Some(remote.to_string_lossy().into_owned());
+    backup.degree_plans.push(DegreePlan {
+        student_name: Some("SyntheticName".into()),
+        student_id: Some("TEST-ID".into()),
+        imported_from: Some("SyntheticName-TEST-ID.pdf".into()),
+        ..Default::default()
+    });
+    apply_backup(
+        &shell,
+        store::import_json(&store::export_json(&backup, true)),
+    );
+    let exported = export_text(&shell);
+    assert!(!exported.contains("SyntheticName"));
+    assert!(!exported.contains("TEST-ID"));
+    let saved = store::load_user(&dir);
+    assert_eq!(saved.degree_plans, backup.degree_plans);
+    assert!(!saved.preferences.include_student_in_export);
+    assert!(!saved.preferences.folder_sync_enabled);
+    assert_eq!(
+        saved.preferences.folder_sync_path.as_deref(),
+        Some("local-folder")
+    );
+    assert!(!remote.exists());
+
+    assert!(window.is_visible());
+    let page = window.visible_page().unwrap();
+    let switch = |title| {
+        preference(page.upcast_ref(), title)
+            .unwrap()
+            .downcast::<adw::SwitchRow>()
+            .unwrap()
+    };
+    assert!(switch("Show weekends on the week view").is_active());
+    assert!(!switch("Sync with a folder").is_active());
+    let path = preference(page.upcast_ref(), "Sync folder path")
+        .unwrap()
+        .downcast::<adw::EntryRow>()
+        .unwrap();
+    assert_eq!(path.text(), "local-folder");
+    let include = switch("Include student name and ID in exports");
+    assert!(!include.is_active());
+    include.set_active(true);
+    assert!(export_text(&shell).contains("SyntheticName"));
+
+    let approved = dir.join("approved");
+    path.set_text(approved.to_str().unwrap());
+    path.emit_by_name::<()>("entry-activated", &[]);
+    switch("Sync with a folder").set_active(true);
+    backup.preferences.include_student_in_export = false;
+    backup.preferences.folder_sync_enabled = false;
+    backup.degree_plans[0].name = "Updated".into();
+    apply_backup(&shell, Some(backup));
+    assert!(export_text(&shell).contains("SyntheticName"));
+    let synced = std::fs::read_to_string(approved.join("user.json")).unwrap();
+    assert!(synced.contains("Updated"));
+    assert!(!synced.contains("SyntheticName"));
+    assert!(!synced.contains("TEST-ID"));
+    assert!(!remote.exists());
+    window.destroy();
+    close_shell(&shell);
+}

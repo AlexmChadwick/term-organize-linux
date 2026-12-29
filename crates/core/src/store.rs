@@ -7,7 +7,7 @@
 //! `user.json` (the newer file if both do).
 
 use crate::merge;
-use crate::model::{DegreePlan, UserData};
+use crate::model::{DegreePlan, UserData, USER_FILE_VERSION};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -516,16 +516,49 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn import_json(text: &str) -> UserData {
-    let mut data = UserData::from_json_lossy(text);
+/// A replacement needs the complete v1 export. Local recovery defaults would
+/// turn a missing collection into a request to delete it. Older v1 exports
+/// predate the optional planRevisions map.
+pub fn import_json(text: &str) -> Option<UserData> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("version")?.as_i64()? != i64::from(USER_FILE_VERSION)
+        || !value.get("preferences")?.is_object()
+    {
+        return None;
+    }
+    for key in [
+        "saved",
+        "recents",
+        "plans",
+        "watchlist",
+        "searchHistory",
+        "degreePlans",
+        "dismissedEquivalences",
+    ] {
+        value.get(key)?.as_array()?;
+    }
+    let mut data = serde_json::from_value(value).ok()?;
     keep_one_primary(&mut data);
-    data
+    Some(data)
+}
+
+/// Only a local choice can change export consent or where sync writes.
+pub fn keep_local_sharing(imported: &mut UserData, local: &UserData) {
+    let prefs = &mut imported.preferences;
+    prefs.include_student_in_export = local.preferences.include_student_in_export;
+    prefs.folder_sync_enabled = local.preferences.folder_sync_enabled;
+    prefs
+        .folder_sync_path
+        .clone_from(&local.preferences.folder_sync_path);
 }
 
 /// Imports the folder copy, which `export_json(_, false)` stripped of student info,
 /// and restores private audit fields from the local plan with the same id.
 pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let mut data = import_json(text);
+    let Some(mut data) = import_json(text) else {
+        return local.clone();
+    };
+    keep_local_sharing(&mut data, local);
     for plan in &mut data.degree_plans {
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
             plan.student_name = mine.student_name.clone().or(plan.student_name.take());
@@ -645,6 +678,23 @@ mod tests {
         }
         assert_eq!(import_folder_json(&redacted, &local), local);
         assert!(export_json(&local, true).contains("SyntheticName-TEST-ID.pdf"));
+    }
+
+    #[test]
+    fn folder_import_requires_a_backup_and_keeps_local_sharing_choices() {
+        let mut local = UserData::default();
+        local.create_plan("Current", "202710");
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some("local".into());
+        assert_eq!(import_folder_json(r#"{"searchHistory":[]}"#, &local), local);
+
+        let mut remote = UserData::default();
+        remote.preferences.include_student_in_export = true;
+        remote.preferences.folder_sync_path = Some("remote".into());
+        remote.create_plan("Imported", "202710");
+        let pulled = import_folder_json(&export_json(&remote, false), &local);
+        assert_eq!(pulled.plans, remote.plans);
+        assert_eq!(pulled.preferences, local.preferences);
     }
 
     #[test]

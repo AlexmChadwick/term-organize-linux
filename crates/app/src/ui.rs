@@ -87,6 +87,7 @@ struct State {
 }
 
 struct Shell {
+    user_dir: PathBuf,
     state: Rc<RefCell<State>>,
     content: gtk::Box,
     toast: adw::ToastOverlay,
@@ -216,14 +217,15 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.present();
         return;
     };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
+    let user_dir = store::data_dir();
+    let (mut data, mut stamp) = store::load_stamped(&user_dir);
     if data.preferences.selected_term_code.is_none() {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
     let loaded = data.clone();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
+        if let Ok((saved, next)) = store::save_merging(&user_dir, &data, &stamp) {
             data = saved;
             stamp = next;
         }
@@ -232,12 +234,23 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
+        if let Ok((saved, next)) = store::save_merging(&user_dir, &data, &stamp) {
             data = saved;
             stamp = next;
         }
     }
     apply_scheme(&data.preferences);
+    let shell = build_shell(app, index, data, stamp, user_dir);
+    show_shell(app, shell, open, smoke);
+}
+
+fn build_shell(
+    app: &adw::Application,
+    index: CatalogIndex,
+    data: UserData,
+    stamp: store::FileStamp,
+    user_dir: PathBuf,
+) -> Rc<RefCell<Shell>> {
     let term_name = index.catalog.term.name();
     let state = Rc::new(RefCell::new(State {
         index,
@@ -263,11 +276,10 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         course_notes: HashMap::new(),
         term_codes: vec![],
         term_labels: vec![],
-        dismissed_pairs: gap::load_dismissed(),
+        dismissed_pairs: vec![],
         missing_watch: HashSet::new(),
         stamp,
     }));
-    load_saved_requirements(&state);
 
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("navigation-sidebar");
@@ -348,6 +360,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     window.add_css_class("termorganize");
 
     let shell = Rc::new(RefCell::new(Shell {
+        user_dir,
         state,
         content,
         toast: toast.clone(),
@@ -369,8 +382,6 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
     }));
-    gap::install_css();
-    gap::install_term_menu(&shell, smoke);
 
     sidebar.connect_row_selected({
         let shell = shell.clone();
@@ -419,6 +430,22 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     });
 
     wire_actions(&shell);
+    shell
+}
+
+fn show_shell(
+    app: &adw::Application,
+    shell: Rc<RefCell<Shell>>,
+    open: Option<String>,
+    smoke: bool,
+) {
+    let state = shell.borrow().state.clone();
+    state.borrow_mut().dismissed_pairs = gap::load_dismissed();
+    load_saved_requirements(&state);
+    gap::install_css();
+    gap::install_term_menu(&shell, smoke);
+    let window = shell.borrow().window.clone();
+    let sidebar = shell.borrow().sidebar.clone();
     if let Some(row) = sidebar.row_at_index(0) {
         sidebar.select_row(Some(&row));
     }
@@ -4070,15 +4097,17 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
     save_bytes(shell, &name, &bytes, "Degree plan PDF saved");
 }
 
+fn export_text(shell: &Rc<RefCell<Shell>>) -> String {
+    let shell = shell.borrow();
+    let state = shell.state.borrow();
+    store::export_json(
+        &state.data,
+        state.data.preferences.include_student_in_export,
+    )
+}
+
 fn export_user(shell: &Rc<RefCell<Shell>>) {
-    let text = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        store::export_json(
-            &state.data,
-            state.data.preferences.include_student_in_export,
-        )
-    };
+    let text = export_text(shell);
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
 
@@ -4589,6 +4618,11 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     shell.borrow().preferences.set(Some(&window));
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
+    populate_settings(shell, &window);
+    window.present();
+}
+
+fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow) {
     let page = adw::PreferencesPage::new();
     page.set_title("General");
     page.set_icon_name(Some("preferences-system-symbolic"));
@@ -4792,8 +4826,12 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     privacy.set_subtitle(legal::PRIVACY_NOTICE);
     about.add(&privacy);
     page.add(&about);
+    let previous = window.visible_page();
     window.add(&page);
-    window.present();
+    window.set_visible_page(&page);
+    if let Some(previous) = previous {
+        window.remove(&previous);
+    }
     scheme.grab_focus();
 }
 
@@ -4850,30 +4888,43 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         };
         glib::spawn_future_local(async move {
             let read = gio::spawn_blocking(move || {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|_| "Could not read the selected backup.")?;
-                feedback::parse_backup(&text)
-                    .ok_or("Choose a valid Term Organize backup supported by this version.")
+                std::fs::read_to_string(path).map(|text| store::import_json(&text))
             })
             .await;
-            let imported = match read {
-                Ok(Ok(data)) => data,
-                Ok(Err(message)) => return error_notice(&shell, message),
-                Err(_) => return error_notice(&shell, "Could not import the selected backup."),
-            };
-            {
-                let shell = shell.borrow();
-                let mut state = shell.state.borrow_mut();
-                let previous = std::mem::replace(&mut state.data, imported);
-                if !shell.persist(&mut state) {
-                    state.data = previous;
-                    return;
-                }
+            match read {
+                Ok(Ok(data)) => apply_backup(&shell, data),
+                Ok(Err(_)) => error_notice(&shell, "Could not read the selected backup."),
+                Err(_) => error_notice(&shell, "Could not import the selected backup."),
             }
-            refresh(&shell);
-            toast(&shell, "Data imported");
         });
     });
+}
+
+fn apply_backup(shell: &Rc<RefCell<Shell>>, imported: Option<UserData>) {
+    let Some(mut imported) = imported else {
+        return error_notice(
+            shell,
+            "Choose a valid Term Organize backup supported by this version.",
+        );
+    };
+    {
+        let shell = shell.borrow();
+        let mut state = shell.state.borrow_mut();
+        // Use the current choices even if they changed while reading the file.
+        store::keep_local_sharing(&mut imported, &state.data);
+        let previous = std::mem::replace(&mut state.data, imported);
+        if !shell.persist(&mut state) {
+            state.data = previous;
+            return;
+        }
+        apply_scheme(&state.data.preferences);
+    }
+    refresh(shell);
+    let settings = shell.borrow().preferences.upgrade();
+    if let Some(window) = settings.filter(|window| window.is_visible()) {
+        populate_settings(shell, &window);
+    }
+    toast(shell, "Data imported");
 }
 
 fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
@@ -5056,12 +5107,9 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
 /// Reloads `user.json` when another process writes it. Events are debounced so a
 /// temp-file rename settles into one read.
 fn watch_user_file(shell: &Rc<RefCell<Shell>>) {
-    let path = store::user_path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(parent);
-    let directory = gio::File::for_path(parent);
+    let dir = shell.borrow().user_dir.clone();
+    let _ = std::fs::create_dir_all(&dir);
+    let directory = gio::File::for_path(dir);
     let Ok(monitor) = directory.monitor_directory(
         gio::FileMonitorFlags::WATCH_MOVES,
         None::<&gio::Cancellable>,
@@ -5116,12 +5164,16 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
             .reload_pane_share
             .set(content_pane_share(&shell_ref.content));
     }
-    let (data, stamp) = {
+    let (dir, data, stamp) = {
         let shell = shell.borrow();
         let state = shell.state.borrow();
-        (state.data.clone(), state.stamp.clone())
+        (
+            shell.user_dir.clone(),
+            state.data.clone(),
+            state.stamp.clone(),
+        )
     };
-    let Ok(Some((data, stamp))) = store::fold_external(&store::data_dir(), &data, &stamp) else {
+    let Ok(Some((data, stamp))) = store::fold_external(&dir, &data, &stamp) else {
         return;
     };
     {
@@ -5152,8 +5204,6 @@ fn pull_folder(data: &mut UserData) {
             *data = imported;
             data.preferences.color_scheme = scheme;
             data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
         }
     }
 }
