@@ -1724,6 +1724,57 @@ fn requiredWalkingTimeOnlyMattersBetweenBuildings() {
 }
 
 #[test]
+fn required_travel_time_only_applies_to_in_person_meetings() {
+    let mut hybrid = section(
+        "hybrid",
+        "B",
+        "1",
+        &[1],
+        10.0,
+        11.0,
+        Extra {
+            building: "SL",
+            ..Extra::default()
+        },
+    );
+    let mut online = hybrid.clone();
+    online.crn = "online".into();
+    online.instruction_method = Some("Online".into());
+
+    let mut tuesday = hybrid.meetings[0].clone();
+    tuesday.days = DaySet::TUESDAY;
+    hybrid.meetings[0].campus_code = Some("VTL".into());
+    hybrid.meetings.push(tuesday);
+
+    let courses = [
+        req(
+            "A",
+            "1",
+            vec![
+                sec("monday", "A", "1", &[1], 9.0, 10.0),
+                sec("tuesday", "A", "1", &[2], 9.0, 10.0),
+                sec("overlap", "A", "1", &[1], 10.0, 11.0),
+            ],
+        ),
+        req("B", "1", vec![online, hybrid]),
+    ];
+    let mut preferences = SchedulePreferences::default();
+    assert_eq!(generate(&courses, &preferences).total_found, 4);
+    preferences.breaks = BreakPreference::AtLeast;
+    preferences.minimum_break_minutes = 15;
+    preferences.minimum_break_strength = PreferenceStrength::Required;
+    // Both Monday meetings still block overlaps. Only Tuesday requires a walk.
+    expect_sets(
+        &generate(&courses, &preferences),
+        &[
+            &["monday", "online"],
+            &["monday", "hybrid"],
+            &["tuesday", "online"],
+        ],
+    );
+}
+
+#[test]
 fn aTightWalkIsReportedWhenItIsTheOnlyProblem() {
     let courses = vec![
         req(

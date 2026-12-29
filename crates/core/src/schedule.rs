@@ -1072,24 +1072,6 @@ fn preference_rejections(section: &CourseSection, p: &SchedulePreferences) -> u3
     reasons
 }
 
-pub fn too_close(
-    a: &CourseSection,
-    a_meetings: &[Meeting],
-    b: &CourseSection,
-    b_meetings: &[Meeting],
-    minutes: i32,
-) -> bool {
-    if minutes <= 0 || a.is_online() || b.is_online() {
-        return false;
-    }
-    a_meetings.iter().filter(|m| !m.is_online()).any(|x| {
-        b_meetings
-            .iter()
-            .filter(|m| !m.is_online())
-            .any(|y| travel_conflict(x, y, minutes))
-    })
-}
-
 fn travel_conflict(x: &Meeting, y: &Meeting, minutes: i32) -> bool {
     let (Some(xs), Some(xe), Some(ys), Some(ye)) = (x.start, x.end, y.start, y.end) else {
         return false;
