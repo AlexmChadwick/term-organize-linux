@@ -174,7 +174,7 @@ pub fn row_line(item: &WatchItem, missing: bool, now: f64) -> String {
     format!("{} · {when}", status.detail(item))
 }
 
-pub fn section_name(section: &CourseSection) -> String {
+fn section_name(section: &LiveSeat) -> String {
     let kind = if section.class_type.is_empty() {
         "Section"
     } else {
@@ -189,11 +189,15 @@ pub fn section_name(section: &CourseSection) -> String {
 
 /// A failed term has no entry in live. A successful empty term has an empty entry.
 pub struct Refresh {
-    pub live: HashMap<String, Vec<CourseSection>>,
+    pub live: HashMap<String, Vec<LiveSeat>>,
     pub errors: Vec<String>,
 }
 
 impl Refresh {
+    pub fn compare(&self, items: &[WatchItem], checked_at: f64) -> Outcome {
+        apply(items, items, &self.live, checked_at, &mut HashSet::new())
+    }
+
     /// Fetch first, then decide transitions under the same lock as the write.
     /// The desktop's missing flags and both readers' baselines advance together.
     pub fn commit(
@@ -258,7 +262,7 @@ pub fn fetch(
                 let sections = if term == snapshot_term { snapshot } else { &[] };
                 live.insert(
                     term.to_owned(),
-                    sections_with_live_seats(sections, &pairs, &seats),
+                    sections_with_live_seats(sections, &pairs, seats),
                 );
             }
             Err(error) => errors.push(format!("{term} ({error})")),
@@ -273,7 +277,11 @@ pub fn compare(
     live: &HashMap<String, Vec<CourseSection>>,
     checked_at: f64,
 ) -> Outcome {
-    apply(items, items, live, checked_at, &mut HashSet::new())
+    let live = live
+        .iter()
+        .map(|(term, rows)| (term.clone(), rows.iter().map(LiveSeat::from).collect()))
+        .collect();
+    apply(items, items, &live, checked_at, &mut HashSet::new())
 }
 
 fn matches_request(item: &WatchItem, requested: &[WatchItem]) -> bool {
@@ -287,7 +295,7 @@ fn matches_request(item: &WatchItem, requested: &[WatchItem]) -> bool {
 pub fn apply(
     items: &[WatchItem],
     requested: &[WatchItem],
-    live: &HashMap<String, Vec<CourseSection>>,
+    live: &HashMap<String, Vec<LiveSeat>>,
     checked_at: f64,
     missing_watch: &mut HashSet<String>,
 ) -> Outcome {
@@ -308,7 +316,7 @@ pub fn apply(
         missing_watch.remove(&item.id());
         let found = sections
             .iter()
-            .find(|s| s.crn == item.crn && s.course_key() == item.course_key);
+            .find(|s| s.crn == item.crn && s.course_key == item.course_key);
         let Some(section) = found else {
             let mut kept = item.clone();
             kept.last_checked_at = Some(checked_at);
@@ -324,7 +332,7 @@ pub fn apply(
             && !seat_alert
             && seats <= 0
             && item.last_waitlist_remaining <= 0
-            && wait > 0;
+            && wait.is_some_and(|room| room > 0);
         if seat_alert || wait_alert {
             alerts.push(WatchlistAlert {
                 kind: if seat_alert {
@@ -344,12 +352,14 @@ pub fn apply(
                 },
                 seats_remaining: seats,
                 seat_capacity: section.seat_capacity,
-                waitlist_remaining: wait,
+                waitlist_remaining: wait.unwrap_or(item.last_waitlist_remaining),
             });
         }
         let mut updated = item.clone();
         updated.last_seats_remaining = seats;
-        updated.last_waitlist_remaining = wait;
+        if let Some(room) = wait {
+            updated.last_waitlist_remaining = room;
+        }
         updated.seat_capacity = section.seat_capacity;
         updated.last_checked_at = Some(checked_at);
         if seat_alert || wait_alert {
@@ -409,11 +419,13 @@ mod tests {
         LiveSeat {
             course_key: CourseKey::parse("CS 3000").unwrap(),
             crn: "12726".into(),
+            section_number: String::new(),
+            class_type: String::new(),
             seats_remaining: 2,
             seat_capacity: 42,
             waitlist_count: queued,
             waitlist_capacity: 10,
-            waitlist_remaining: 10 - queued,
+            waitlist_remaining: Some(10 - queued),
         }
     }
 
@@ -579,7 +591,7 @@ mod tests {
             let result = fetch(&items, "", &[], |_, _| {
                 queued.map(|n| vec![live_seat(n)]).ok_or("offline".into())
             });
-            let outcome = compare(&items, &result.live, time);
+            let outcome = result.compare(&items, time);
             assert_eq!(
                 outcome
                     .alerts
@@ -606,7 +618,7 @@ mod tests {
         second.term_code = "202730".into();
         let items = [first, second];
         let result = fetch(&items, "", &[], |_, _| Ok(vec![live_seat(0)]));
-        let alerts = compare(&items, &result.live, 2.).alerts;
+        let alerts = result.compare(&items, 2.).alerts;
         assert_eq!(alerts.len(), 2);
         let prefix = format!("alert\t12726\t{}", alerts[0].body());
         assert_eq!(alerts[0].timer_record(), format!("{prefix}\t202710"));

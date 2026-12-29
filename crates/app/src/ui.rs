@@ -5721,7 +5721,7 @@ mod watch_tests {
         let mut open = state.index.catalog.sections[0].clone();
         open.seats_remaining = 2;
         let result = watchlist::Refresh {
-            live: HashMap::from([(first.term_code.clone(), vec![open])]),
+            live: HashMap::from([(first.term_code.clone(), vec![banner::LiveSeat::from(&open)])]),
             errors: vec![],
         };
         // Block the atomic write without changing the readable baseline.

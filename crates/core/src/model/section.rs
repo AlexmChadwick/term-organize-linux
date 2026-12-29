@@ -414,6 +414,14 @@ pub struct CourseSection {
     pub restrictions: Option<Vec<super::restriction::EnrollmentRestriction>>,
 }
 
+pub(crate) fn open_seats(seats_remaining: i32, waitlist_count: i32) -> i32 {
+    if waitlist_count > 0 {
+        0
+    } else {
+        seats_remaining.max(0)
+    }
+}
+
 impl CourseSection {
     /// `None` until restrictions have been loaded. `Some(true)` when the section is CPS-only.
     pub fn cps_only(&self) -> Option<bool> {
@@ -434,11 +442,7 @@ impl CourseSection {
     }
     /// Seats a student could take now: none while anyone is queued.
     pub fn open_seats(&self) -> i32 {
-        if self.waitlist_count > 0 {
-            0
-        } else {
-            self.seats_remaining.max(0)
-        }
+        open_seats(self.seats_remaining, self.waitlist_count)
     }
     /// Seats exist but a queue holds them.
     pub fn is_waitlisted(&self) -> bool {

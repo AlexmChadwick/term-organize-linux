@@ -1619,8 +1619,11 @@ impl crate::course_info::CourseInfoSource for BannerClient {
 pub struct LiveSeat {
     pub course_key: CourseKey,
     pub crn: String,
+    pub section_number: String,
+    pub class_type: String,
     pub seats_remaining: i32,
-    pub waitlist_remaining: i32,
+    /// A queue count alone does not establish how much room remains.
+    pub waitlist_remaining: Option<i32>,
     pub waitlist_count: i32,
     pub waitlist_capacity: i32,
     pub seat_capacity: i32,
@@ -1637,18 +1640,18 @@ pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<L
 
 /// A count alone establishes whether seats are held. Available places alone
 /// do not tell us how many people are waiting.
-fn waitlist_counts(row: &BannerSection) -> Result<(i32, i32), String> {
+fn waitlist_counts(row: &BannerSection) -> Result<(i32, Option<i32>), String> {
     let (capacity, count, left) = (row.wait_capacity, row.wait_count, row.wait_available);
     if [capacity, count, left].into_iter().flatten().any(|n| n < 0) {
         return Err("Banner returned negative waitlist counts".into());
     }
     match (capacity, count, left) {
-        (None | Some(0), None, None) => Ok((0, 0)),
-        (None, Some(count), left) => Ok((count, left.unwrap_or(0))),
+        (None | Some(0), None, None) => Ok((0, Some(0))),
+        (None, Some(count), left) => Ok((count, left)),
         (Some(cap), Some(count), left) if count <= cap && left.is_none_or(|n| n == cap - count) => {
-            Ok((count, cap - count))
+            Ok((count, Some(cap - count)))
         }
-        (Some(cap), None, Some(left)) if left <= cap => Ok((cap - left, left)),
+        (Some(cap), None, Some(left)) if left <= cap => Ok((cap - left, Some(left))),
         _ => Err("Banner returned incomplete or inconsistent waitlist counts".into()),
     }
 }
@@ -1663,6 +1666,8 @@ fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
                     number: row.course_number,
                 },
                 crn: row.course_reference_number,
+                section_number: row.sequence_number.unwrap_or_default(),
+                class_type: row.schedule_type_description.unwrap_or_default(),
                 seats_remaining: row
                     .cross_list_available
                     .or(row.seats_available)
@@ -1679,70 +1684,54 @@ fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
         .collect()
 }
 
-/// Overlay a live seat response onto the snapshot sections a watchlist cares about.
-/// A watched CRN that Banner did not return is omitted, so the comparison can mark it missing.
+impl LiveSeat {
+    pub fn open_seats(&self) -> i32 {
+        open_seats(self.seats_remaining, self.waitlist_count)
+    }
+}
+
+impl From<&CourseSection> for LiveSeat {
+    fn from(section: &CourseSection) -> Self {
+        Self {
+            course_key: section.course_key(),
+            crn: section.crn.clone(),
+            section_number: section.section_number.clone(),
+            class_type: section.class_type.clone(),
+            seats_remaining: section.seats_remaining,
+            seat_capacity: section.seat_capacity,
+            waitlist_count: section.waitlist_count,
+            waitlist_capacity: section.waitlist_capacity,
+            waitlist_remaining: Some(section.waitlist_remaining),
+        }
+    }
+}
+
+/// Only borrow labels from matching snapshot rows. Counts, including unknown
+/// waitlist availability, must come from the current response.
 pub fn sections_with_live_seats(
     snapshot: &[CourseSection],
     watched: &[(String, CourseKey)],
-    seats: &[LiveSeat],
-) -> Vec<CourseSection> {
-    let by_section: HashMap<_, _> = seats
-        .iter()
-        .map(|seat| ((&seat.course_key, &seat.crn), seat))
-        .collect();
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for (crn, key) in watched {
-        let Some(seat) = by_section.get(&(key, crn)) else {
-            continue;
-        };
-        let mut section = snapshot
-            .iter()
-            .find(|section| &section.crn == crn && &section.course_key() == key)
-            .cloned()
-            .unwrap_or_else(|| section_from_seat(seat));
-        section.seats_remaining = seat.seats_remaining;
-        section.waitlist_remaining = seat.waitlist_remaining;
-        section.waitlist_count = seat.waitlist_count;
-        section.waitlist_capacity = seat.waitlist_capacity;
-        section.seat_capacity = seat.seat_capacity;
-        if seen.insert(section.crn.clone()) {
-            out.push(section);
-        }
-    }
-    out
-}
-
-fn section_from_seat(seat: &LiveSeat) -> CourseSection {
-    CourseSection {
-        crn: seat.crn.clone(),
-        subject: seat.course_key.subject.clone(),
-        number: seat.course_key.number.clone(),
-        title: String::new(),
-        section_number: String::new(),
-        part_of_term: String::new(),
-        seat_capacity: seat.seat_capacity,
-        seats_remaining: seat.seats_remaining,
-        enrollment: 0,
-        waitlist_capacity: 0,
-        waitlist_count: seat.waitlist_count,
-        waitlist_remaining: seat.waitlist_remaining,
-        class_type: String::new(),
-        honors: false,
-        campus: String::new(),
-        instruction_method: None,
-        meetings: Vec::new(),
-        instructors: None,
-        cross_list_crns: Vec::new(),
-        attributes: Vec::new(),
-        description: None,
-        prereqs: None,
-        coreqs: None,
-        credit_hours: None,
-        credit_hour_low: None,
-        credit_hour_high: None,
-        restrictions: None,
-    }
+    seats: Vec<LiveSeat>,
+) -> Vec<LiveSeat> {
+    let watched: HashSet<_> = watched.iter().map(|(crn, key)| (key, crn)).collect();
+    seats
+        .into_iter()
+        .filter(|seat| watched.contains(&(&seat.course_key, &seat.crn)))
+        .map(|mut seat| {
+            if let Some(section) = snapshot
+                .iter()
+                .find(|s| s.crn == seat.crn && s.course_key() == seat.course_key)
+            {
+                if seat.section_number.is_empty() {
+                    seat.section_number.clone_from(&section.section_number);
+                }
+                if seat.class_type.is_empty() {
+                    seat.class_type.clone_from(&section.class_type);
+                }
+            }
+            seat
+        })
+        .collect()
 }
 
 /// `09/09/2026` becomes `2026-09-09`. An ISO date is kept. Empty stays absent.
@@ -2119,7 +2108,7 @@ mod tests {
     ) -> watchlist::Outcome {
         let items = std::slice::from_ref(watch);
         let result = watchlist::fetch(items, "", &[], |_, _| response.clone());
-        watchlist::compare(items, &result.live, 2.)
+        result.compare(items, 2.)
     }
 
     fn assert_check_failed(response: Result<Vec<LiveSeat>, String>) {
@@ -2272,7 +2261,7 @@ mod tests {
         });
         server.join().unwrap();
         assert!(result.errors.is_empty());
-        let outcome = watchlist::compare(&items, &result.live, 2.);
+        let outcome = result.compare(&items, 2.);
         assert_eq!(outcome.missing_ids, [items[0].id()]);
         assert_eq!(outcome.items[0].last_seats_remaining, 0);
         assert_eq!(outcome.items[1].last_seats_remaining, 2);
@@ -2292,7 +2281,7 @@ mod tests {
         assert_eq!(seats.len(), 1);
         assert_eq!(seats[0].crn, "12345");
         assert_eq!(seats[0].seats_remaining, 3);
-        assert_eq!(seats[0].waitlist_remaining, 1);
+        assert_eq!(seats[0].waitlist_remaining, Some(1));
         assert_eq!(seats[0].seat_capacity, 40);
     }
 
@@ -2341,6 +2330,34 @@ mod tests {
         assert!(check_response(&report.items[0], seats(open))
             .alerts
             .is_empty());
+    }
+
+    #[test]
+    fn count_only_check_holds_seats_without_resetting_waitlist_room() {
+        let mut watch = present_watch();
+        watch.notify_on_waitlist = true;
+        watch.last_waitlist_remaining = 7;
+        let complete = r#""waitCapacity":10,"waitCount":3,"waitAvailable":7"#;
+        for (time, fields, room) in [
+            (2., complete, Some(7)),
+            (3., r#""waitCount":3"#, None),
+            (4., complete, Some(7)),
+        ] {
+            let body = format!(
+                r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2,{fields}}}]}}"#
+            );
+            let items = std::slice::from_ref(&watch);
+            let result =
+                watchlist::fetch(items, "", &[], |_, _| parse_live_seats(&body, "CS", "3000"));
+            assert_eq!(result.live["202710"][0].waitlist_remaining, room);
+            let outcome = result.compare(items, time);
+            assert!(outcome.alerts.is_empty());
+            watch = outcome.items.into_iter().next().unwrap();
+            assert_eq!(watch.last_checked_at, Some(time));
+            assert_eq!(watch.last_notified_at, Some(0.5));
+            assert_eq!(watch.last_seats_remaining, 0);
+            assert_eq!(watch.last_waitlist_remaining, 7);
+        }
     }
 
     #[test]
@@ -2559,24 +2576,23 @@ mod tests {
             ),
         ];
         let seats = vec![LiveSeat {
-            course_key: CourseKey::parse("CS 3000").unwrap(),
-            crn: "12726".into(),
             seats_remaining: 4,
-            waitlist_remaining: 1,
+            waitlist_remaining: Some(7),
             waitlist_count: 3,
             waitlist_capacity: 10,
             seat_capacity: 42,
+            ..LiveSeat::from(&snapshot[0])
         }];
-        let updated = super::sections_with_live_seats(&snapshot, &watched, &seats);
+        let updated = super::sections_with_live_seats(&snapshot, &watched, seats);
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].crn, "12726");
         assert_eq!(updated[0].seats_remaining, 4);
-        assert_eq!(updated[0].waitlist_remaining, 1);
+        assert_eq!(updated[0].waitlist_remaining, Some(7));
         assert_eq!(updated[0].seat_capacity, 42);
         assert_eq!(updated[0].waitlist_count, 3);
         assert_eq!(updated[0].waitlist_capacity, 10);
-        assert!(!updated[0].is_open());
-        assert_eq!(updated[0].subject, "CS");
+        assert_eq!(updated[0].open_seats(), 0);
+        assert_eq!(updated[0].course_key.subject, "CS");
     }
 
     #[test]
