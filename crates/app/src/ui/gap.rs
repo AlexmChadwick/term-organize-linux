@@ -285,7 +285,7 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.data.preferences.selected_term_code = Some(code.clone());
         planlogic::clamp_saved_credits(&mut state.data, &index.catalog.courses);
         state.index = index;
-        state.generated.clear();
+        state.browser = schedule_browser::Browser::default();
         state.course = None;
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
@@ -375,8 +375,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                     state.index.with_course_refresh(&key, update).map(|index| {
                         let saved = catalog::save_cached(&index.catalog);
                         state.index = index;
-                        state.generated.clear();
-                        state.picked = 0;
+                        state.browser = schedule_browser::Browser::default();
                         saved
                     })
                 };
