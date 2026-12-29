@@ -27,7 +27,7 @@ pub fn approximate_window(term_code: &str) -> Option<(f64, f64)> {
     Some((start, end_day + 86_400.0 - 1.0))
 }
 
-fn unix_midnight_new_york(year: i32, month: u32, day: u32) -> Option<f64> {
+pub(crate) fn unix_midnight_new_york(year: i32, month: u32, day: u32) -> Option<f64> {
     let utc = civil_to_unix(year, month, day)?;
     let offset = if is_us_dst(year, month, day) {
         4 * 3600

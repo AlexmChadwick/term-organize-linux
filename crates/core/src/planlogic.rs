@@ -6,7 +6,7 @@
 use crate::equivalences::CourseEquivalences;
 use crate::index::CatalogIndex;
 use crate::model::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,6 +451,18 @@ fn split_offered(
     (offered, unavailable)
 }
 
+/// Put the primary plan first, then the most recently updated alternatives.
+pub fn degree_plan_sources(plans: &[DegreePlan]) -> Vec<&DegreePlan> {
+    let mut sources: Vec<_> = plans.iter().collect();
+    sources.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    sources
+}
+
+/// The month-based entry point for callers without a catalog or an exact date.
 pub fn new_degree_plan_draft(
     name: &str,
     source: Option<&DegreePlan>,
@@ -458,74 +470,134 @@ pub fn new_degree_plan_draft(
     now_year: i32,
     now_month: u32,
 ) -> DegreePlan {
+    let now = crate::calendar::unix_midnight_new_york(now_year, now_month, 1).unwrap_or_default();
+    new_degree_plan_draft_at(name, source, schedule_plans, now, |_| None)
+}
+
+fn copy_degree_courses(source: &DegreePlan, draft: &mut DegreePlan) {
+    // Copy academic choices only. The student fields and PDF metadata belong to the import.
+    draft.program = source.program.clone();
+    draft.catalog_year = source.catalog_year;
+    draft.catalog_program_path = source.catalog_program_path.clone();
+    draft.catalog_program_title = source.catalog_program_title.clone();
+    draft.concentration_id = source.concentration_id.clone();
+    draft.completed = source.completed.clone();
+    draft.terms = source.terms.clone();
+    let mut rows = HashMap::new();
+    for term in &mut draft.terms {
+        term.id = Uuid::new_v4();
+    }
+    for row in draft
+        .completed
+        .iter_mut()
+        .chain(draft.terms.iter_mut().flat_map(|t| &mut t.courses))
+    {
+        let id = Uuid::new_v4();
+        rows.insert(row.id, id);
+        row.id = id;
+    }
+    draft.substitutions = source.substitutions.clone();
+    for sub in &mut draft.substitutions {
+        sub.id = Uuid::new_v4();
+        if let SubstitutionChange::CountCourse(counted) = &mut sub.change {
+            if let Some(id) = counted.row.and_then(|old| rows.get(&old)) {
+                counted.row = Some(*id);
+            }
+        }
+    }
+    draft.course_equivalences = source.course_equivalences.clone();
+    for item in &mut draft.course_equivalences {
+        item.id = Uuid::new_v4();
+    }
+}
+
+/// Only these schedules need a local catalog for the new-plan preview.
+pub fn draft_schedules(plans: &[SchedulePlan], now: f64) -> impl Iterator<Item = &SchedulePlan> {
+    plans.iter().filter(move |plan| {
+        plan.is_primary
+            && !plan.courses.is_empty()
+            && plan.term_code.len() == 6
+            && plan.term_code.bytes().all(|c| c.is_ascii_digit())
+            && crate::calendar::approximate_window(&plan.term_code)
+                .is_some_and(|(_, end)| now <= end)
+    })
+}
+
+fn draft_crn<'a>(
+    plan: &'a SchedulePlan,
+    row: &'a PlanCourse,
+    index: Option<&CatalogIndex>,
+) -> Option<&'a str> {
+    if let Some(pin) = chosen_crn(row.pinned_crn.as_deref()) {
+        return Some(pin);
+    }
+    let index = index?;
+    if plan
+        .courses
+        .iter()
+        .any(|other| other.id != row.id && other.key == row.key)
+    {
+        return None;
+    }
+    let mut matches = plan
+        .selected_crns
+        .iter()
+        .filter_map(|crn| chosen_crn(Some(crn)))
+        .filter(|crn| {
+            index
+                .section_crn(crn)
+                .is_some_and(|s| s.course_key() == row.key)
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn draft_credits(
+    stored: Option<f64>,
+    course: Option<&Course>,
+    section: Option<&CourseSection>,
+) -> f64 {
+    let (low, high, default) = if let Some(s) = section.filter(|s| {
+        s.credit_hour_low.is_some() || s.credit_hour_high.is_some() || s.credit_hours.is_some()
+    }) {
+        let low = s.credit_hour_low.or(s.credit_hours).unwrap_or_default();
+        (low, s.credit_hour_high.unwrap_or(low), s.credit_hours)
+    } else if let Some(c) = course {
+        (c.min_credits, c.max_credits, c.credit_hours)
+    } else {
+        return stored.unwrap_or(4.0);
+    };
+    let (low, high) = (low.min(high), low.max(high));
+    let value = stored
+        .or_else(|| default.filter(|v| (low..=high).contains(v)))
+        .unwrap_or(low);
+    if low.ceil() > high.floor() && (value - high).abs() < (value - low).abs() {
+        return high;
+    }
+    clamp_whole_credits(value, low, high)
+}
+
+/// Build a preview without changing the source plan or any schedule.
+pub fn new_degree_plan_draft_at<'a>(
+    name: &str,
+    source: Option<&DegreePlan>,
+    schedule_plans: &[SchedulePlan],
+    now: f64,
+    catalog: impl Fn(&str) -> Option<&'a CatalogIndex>,
+) -> DegreePlan {
     let mut draft = DegreePlan {
         name: name.into(),
         ..DegreePlan::default()
     };
     if let Some(source) = source {
-        draft.program = source.program.clone();
-        draft.student_name = source.student_name.clone();
-        draft.student_id = source.student_id.clone();
-        draft.catalog_year = source.catalog_year;
-        draft.catalog_program_path = source.catalog_program_path.clone();
-        draft.catalog_program_title = source.catalog_program_title.clone();
-        draft.concentration_id = source.concentration_id.clone();
-        draft.substitutions = source
-            .substitutions
-            .iter()
-            .cloned()
-            .map(|mut s| {
-                s.id = Uuid::new_v4();
-                s
-            })
-            .collect();
-        draft.course_equivalences = source
-            .course_equivalences
-            .iter()
-            .cloned()
-            .map(|mut e| {
-                e.id = Uuid::new_v4();
-                e
-            })
-            .collect();
-        draft.completed = source
-            .completed
-            .iter()
-            .cloned()
-            .map(|mut c| {
-                c.id = Uuid::new_v4();
-                c
-            })
-            .collect();
-        draft.terms = source
-            .terms
-            .iter()
-            .cloned()
-            .map(|mut term| {
-                term.id = Uuid::new_v4();
-                term.courses = term
-                    .courses
-                    .into_iter()
-                    .map(|mut c| {
-                        c.id = Uuid::new_v4();
-                        c
-                    })
-                    .collect();
-                term
-            })
-            .collect();
+        copy_degree_courses(source, &mut draft);
     }
-    for plan in schedule_plans
-        .iter()
-        .filter(|p| p.is_primary && !p.courses.is_empty())
-    {
+    for plan in draft_schedules(schedule_plans, now) {
         let term = Term {
             code: plan.term_code.clone(),
             banner_description: String::new(),
         };
-        if term_has_ended(&term, now_year, now_month) {
-            continue;
-        }
+        let index = catalog(&term.code).filter(|i| i.catalog.term.code == term.code);
         let season = match term.season() {
             Season::Winter => PlanSeason::Winter,
             Season::Spring => PlanSeason::Spring,
@@ -546,44 +618,34 @@ pub fn new_degree_plan_draft(
             draft.terms.len() - 1
         };
         let mut claimed = HashSet::new();
-        for course in &plan.courses {
-            let pin = chosen_crn(course.pinned_crn.as_deref()).map(str::to_string);
-            if let Some(id) =
-                match_degree_row(&draft, position, &course.key, pin.as_deref(), &claimed)
-            {
+        for row in &plan.courses {
+            let pin = draft_crn(plan, row, index);
+            let course = index.and_then(|i| i.course(&row.key));
+            let section = pin
+                .and_then(|crn| index?.section_crn(crn))
+                .filter(|s| s.course_key() == row.key);
+            let credits = draft_credits(row.credits, course, section);
+            if let Some(id) = match_degree_row(&draft, position, &row.key, pin, &claimed) {
                 claimed.insert(id);
                 if let Some(pin) = pin {
-                    fill_open_crn(&mut draft, position, id, pin);
+                    fill_open_crn(&mut draft, position, id, pin.to_string());
                 }
-                if let Some(credits) = course.credits {
+                if row.credits.is_some() {
                     set_degree_row_credits(&mut draft, id, credits);
                 }
                 continue;
             }
-            let mut added = DegreePlanCourse::catalog(
-                course.key.clone(),
-                course.key.to_string(),
-                course.credits.unwrap_or(4.0),
-            );
-            added.crn = pin;
+            let title = course
+                .map(|c| crate::degree_format::export_title(&c.title))
+                .unwrap_or_else(|| row.key.to_string());
+            let mut added = DegreePlanCourse::catalog(row.key.clone(), title, credits);
+            added.crn = pin.map(str::to_string);
             claimed.insert(added.id);
             draft.terms[position].courses.push(added);
         }
     }
     draft.sort_terms();
     draft
-}
-
-fn term_has_ended(term: &Term, year: i32, month: u32) -> bool {
-    let end = match term.season() {
-        Season::Fall => (term.calendar_year(), 12),
-        Season::Winter => (term.calendar_year(), 3),
-        Season::Spring => (term.calendar_year(), 5),
-        Season::Summer1 => (term.calendar_year(), 7),
-        Season::SummerFull => (term.calendar_year(), 8),
-        Season::Summer2 => (term.calendar_year(), 8),
-    };
-    (year, month) > end
 }
 
 fn credits_phrase(value: f64) -> String {
@@ -704,15 +766,14 @@ pub fn schedule_for_semester(
             course_count: rows.len(),
         });
     }
-    let names: Vec<String> = data
+    let names = data
         .plans
         .iter()
         .filter(|plan| plan.term_code == term_code)
-        .map(|plan| plan.name.clone())
-        .collect();
+        .map(|plan| plan.name.as_str());
     let mut schedule = SchedulePlan {
         id: Uuid::new_v4(),
-        name: unique_schedule_name(&format!("{} plan", semester.name()), &names),
+        name: unique_plan_name(&format!("{} plan", semester.name()), names),
         term_code: term_code.to_string(),
         courses: vec![],
         selected_crns: vec![],
@@ -859,16 +920,6 @@ fn match_schedule_row(
     open
 }
 
-fn pair_score(existing: Option<&str>, pin: Option<&str>) -> i32 {
-    match (chosen_crn(pin), chosen_crn(existing)) {
-        (Some(pin), Some(existing)) if pin == existing => 0,
-        (Some(_), Some(_)) => -1,
-        (Some(_), None) => 1,
-        (None, None) => 2,
-        (None, Some(_)) => -1,
-    }
-}
-
 fn match_degree_row(
     draft: &DegreePlan,
     position: usize,
@@ -876,26 +927,23 @@ fn match_degree_row(
     pin: Option<&str>,
     claimed: &HashSet<Uuid>,
 ) -> Option<Uuid> {
-    let mut best: Option<(i32, Uuid)> = None;
-    let mut consider = |row: &DegreePlanCourse| {
-        if row.key.as_ref() != Some(key) || claimed.contains(&row.id) {
-            return;
-        }
-        let score = pair_score(row.crn.as_deref(), pin);
-        if score < 0 {
-            return;
-        }
-        if best.is_none_or(|(best_score, _)| score < best_score) {
-            best = Some((score, row.id));
-        }
-    };
-    for row in &draft.completed {
-        consider(row);
-    }
-    for row in &draft.terms[position].courses {
-        consider(row);
-    }
-    best.map(|(_, id)| id)
+    let planned = &draft.terms[position].courses;
+    let available =
+        |row: &&DegreePlanCourse| row.key.as_ref() == Some(key) && !claimed.contains(&row.id);
+    let exact = planned
+        .iter()
+        .chain(&draft.completed)
+        .filter(available)
+        .find(|row| chosen_crn(row.crn.as_deref()) == pin);
+    // A pin can fill a planned slot on Linux. Never assign a new section to a completed course.
+    exact
+        .or_else(|| {
+            planned
+                .iter()
+                .filter(available)
+                .find(|row| chosen_crn(row.crn.as_deref()).is_none())
+        })
+        .map(|row| row.id)
 }
 
 fn set_degree_row_credits(plan: &mut DegreePlan, id: Uuid, credits: f64) {
@@ -994,12 +1042,6 @@ pub fn clamp_saved_credits(data: &mut UserData, courses: &[Course]) {
 }
 
 fn fill_open_crn(draft: &mut DegreePlan, position: usize, id: Uuid, pin: String) {
-    for row in &mut draft.completed {
-        if row.id == id && chosen_crn(row.crn.as_deref()).is_none() {
-            row.crn = Some(pin);
-            return;
-        }
-    }
     for row in &mut draft.terms[position].courses {
         if row.id == id && chosen_crn(row.crn.as_deref()).is_none() {
             row.crn = Some(pin);
@@ -1008,17 +1050,19 @@ fn fill_open_crn(draft: &mut DegreePlan, position: usize, id: Uuid, pin: String)
     }
 }
 
-fn unique_schedule_name(base: &str, existing: &[String]) -> String {
+/// Use the first free numeric suffix, ignoring case and surrounding whitespace.
+pub fn unique_plan_name<'a>(base: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
     let taken: HashSet<String> = existing
-        .iter()
-        .map(|name| name.trim().to_ascii_lowercase())
+        .into_iter()
+        .map(|name| name.trim().to_lowercase())
         .collect();
     let wanted = base.trim();
-    if !taken.contains(&wanted.to_ascii_lowercase()) {
+    let key = wanted.to_lowercase();
+    if !taken.contains(&key) {
         return wanted.to_string();
     }
     let mut number = 2;
-    while taken.contains(&format!("{wanted} {number}").to_ascii_lowercase()) {
+    while taken.contains(&format!("{key} {number}")) {
         number += 1;
     }
     format!("{wanted} {number}")
