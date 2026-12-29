@@ -652,6 +652,62 @@ fn imported_fields_stay_private_in_tool_results_and_intact_on_disk() {
 }
 
 #[test]
+fn imported_fields_are_private_on_other_plans_and_new_writes() {
+    use termorganize_core::model::{
+        CourseKey, DegreePlan, DegreePlanCourse, DegreePlanTerm, PlanSeason,
+    };
+    use termorganize_core::{store, UserData};
+
+    let mut client = Client::start(&[]);
+    let mut data = UserData::default();
+    let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+    term.courses.push(DegreePlanCourse::other(
+        "Transfer (ID_MARKER)",
+        "Notes for TEST NAME",
+        3.0,
+    ));
+    term.courses.push(DegreePlanCourse::catalog(
+        CourseKey::parse("CS 2100").unwrap(),
+        "TEST NAME / ID_MARKER",
+        4.0,
+    ));
+    let manual = data.add_degree_plan(DegreePlan {
+        name: "TEST NAME backup - ID_MARKER".into(),
+        terms: vec![term],
+        ..Default::default()
+    });
+    data.add_degree_plan(DegreePlan {
+        student_name: Some(" TEST NAME ".into()),
+        student_id: Some("ID_MARKER".into()),
+        ..Default::default()
+    });
+    store::save_user(&client.dir, &data).unwrap();
+    client.initialize();
+
+    let listed = client.call(2, "list_plans", json!({}));
+    let read = client.call(3, "get_plan", json!({"plan_id":manual}));
+    assert_eq!(listed["plans"][0]["name"], "[redacted] backup - [redacted]");
+    assert_eq!(read["name"], listed["plans"][0]["name"]);
+    let rows = &read["terms"][0]["courses"];
+    assert_eq!(rows[0]["label"], "Transfer ([redacted])");
+    assert_eq!(rows[0]["title"], "Notes for [redacted]");
+    assert_eq!(rows[1]["title"], "[redacted] / [redacted]");
+    assert_eq!(rows[1]["number"], "2100");
+
+    let name = "TEST NAME / ID_MARKER / ID_MARKER2 / test name";
+    let created = client.call(4, "create_plan", json!({"name":name}));
+    assert_eq!(
+        created["name"],
+        "[redacted] / [redacted] / ID_MARKER2 / test name"
+    );
+    let saved = store::load_user_checked(&client.dir).unwrap();
+    assert_eq!(saved.degree_plans[0].name, data.degree_plans[0].name);
+    assert_eq!(saved.degree_plans[0].terms, data.degree_plans[0].terms);
+    assert_eq!(saved.degree_plans[2].name, name);
+    client.finish();
+}
+
+#[test]
 fn pinned_section_has_the_same_availability_and_instructors_across_tools() {
     let mut client = Client::start(&[]);
     client.initialize();

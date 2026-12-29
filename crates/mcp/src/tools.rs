@@ -606,47 +606,55 @@ fn outcome_json(outcome: &reorganize::ReorganizeOutcome) -> Result<Value, ToolEr
     }))
 }
 
-// A PDF import can repeat the student fields in the plan name or free
-// text on a row. Scrub display text only, leaving identifiers and the
-// local user file intact.
-fn plan_text(plan: &DegreePlan, text: &str) -> String {
-    let mut output = text.to_owned();
-    for private in [plan.student_name.as_deref(), plan.student_id.as_deref()]
-        .into_iter()
+// Any plan, including a manual copy, can repeat fields imported on another plan.
+fn private_fields(plans: &[DegreePlan]) -> HashSet<&str> {
+    plans
+        .iter()
+        .flat_map(|plan| [plan.student_name.as_deref(), plan.student_id.as_deref()])
         .flatten()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        let mut clean = String::new();
-        let mut last = 0;
-        for (start, _) in output.match_indices(private) {
+        .collect()
+}
+
+// Match against the original display text so overlapping names and IDs are
+// hidden in full, regardless of plan order. Keep course keys and IDs intact.
+fn plan_text(fields: &HashSet<&str>, text: &str) -> String {
+    let mut spans = Vec::new();
+    for &private in fields {
+        for (start, _) in text.match_indices(private) {
             let end = start + private.len();
-            if output[..start].ends_with(char::is_alphanumeric)
-                || output[end..].starts_with(char::is_alphanumeric)
+            if !text[..start].ends_with(char::is_alphanumeric)
+                && !text[end..].starts_with(char::is_alphanumeric)
             {
-                continue;
+                spans.push((start, end));
             }
-            clean.push_str(&output[last..start]);
-            clean.push_str("[redacted]");
-            last = end;
-        }
-        if last > 0 {
-            clean.push_str(&output[last..]);
-            output = clean;
         }
     }
-    output
+    spans.sort_unstable();
+    let mut clean = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end) in spans {
+        if start >= last {
+            clean.push_str(&text[last..start]);
+            clean.push_str("[redacted]");
+        }
+        last = last.max(end);
+    }
+    clean.push_str(&text[last..]);
+    clean
 }
 
 pub fn list_plans(dir: &Path) -> Result<Value, ToolError> {
     let data = planfile::read_user(dir).map_err(ToolError::from_plan)?;
+    let fields = private_fields(&data.degree_plans);
     let plans: Vec<Value> = data
         .degree_plans
         .iter()
         .map(|plan| {
             json!({
                 "id": plan.id.to_string(),
-                "name": plan_text(plan, &plan.name),
+                "name": plan_text(&fields, &plan.name),
                 "terms": plan.terms.iter().map(|term| json!({
                     "term": term_code(term).unwrap_or_else(|| term.name()),
                     "name": term.name(),
@@ -1038,32 +1046,37 @@ fn plan_value(dir: &Path, id: Uuid) -> Result<Value, ToolError> {
         .iter()
         .find(|plan| plan.id == id)
         .ok_or_else(|| ToolError::not_found("No degree plan has that id."))?;
+    let fields = private_fields(&data.degree_plans);
     Ok(json!({
         "id": plan.id.to_string(),
-        "name": plan_text(plan, &plan.name),
+        "name": plan_text(&fields, &plan.name),
         "revision": plan_revision(&data, id),
         "updated_at": plan.updated_at,
-        "terms": plan.terms.iter().map(|term| term_json(plan, term)).collect::<Vec<_>>(),
+        "terms": plan.terms.iter().map(|term| term_json(&fields, term)).collect::<Vec<_>>(),
         "validation": validation(plan),
     }))
 }
 
-fn term_json(plan: &DegreePlan, term: &DegreePlanTerm) -> Value {
+fn term_json(fields: &HashSet<&str>, term: &DegreePlanTerm) -> Value {
     let index = reorganize::catalog_for_term(catalogs(), term.season, term.year);
     json!({
         "term": index
             .map(|catalog| catalog.catalog.term.code.clone())
             .unwrap_or_else(|| term.name()),
         "name": term.name(),
-        "courses": term.courses.iter().map(|course| course_row(plan, course, index)).collect::<Vec<_>>(),
+        "courses": term.courses.iter().map(|course| course_row(fields, course, index)).collect::<Vec<_>>(),
     })
 }
 
-fn course_row(plan: &DegreePlan, course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value {
+fn course_row(
+    fields: &HashSet<&str>,
+    course: &DegreePlanCourse,
+    index: Option<&CatalogIndex>,
+) -> Value {
     let Some(key) = &course.key else {
         return json!({
-            "label": plan_text(plan, &course.label),
-            "title": plan_text(plan, &course.title),
+            "label": plan_text(fields, &course.label),
+            "title": plan_text(fields, &course.title),
             "credits": course.credits,
             "crn": Value::Null,
             "section": Value::Null,
@@ -1083,7 +1096,7 @@ fn course_row(plan: &DegreePlan, course: &DegreePlanCourse, index: Option<&Catal
     json!({
         "subject": key.subject,
         "number": key.number,
-        "title": plan_text(plan, &course.title),
+        "title": plan_text(fields, &course.title),
         "credits": course.credits,
         "credit_low": listed.map(|item| item.min_credits),
         "credit_high": listed.map(|item| item.max_credits),
@@ -1385,8 +1398,29 @@ fn parse_day(raw: &str) -> Option<DaySet> {
 }
 
 #[cfg(test)]
-mod clock_tests {
-    use super::parse_clock;
+mod tests {
+    use super::{parse_clock, plan_text, private_fields, DegreePlan};
+
+    #[test]
+    fn overlapping_imports_are_hidden_once_and_empty_fields_are_ignored() {
+        let plans = [
+            DegreePlan {
+                student_name: Some("TEST".into()),
+                student_id: Some("  ".into()),
+                ..Default::default()
+            },
+            DegreePlan {
+                student_name: Some("TEST NAME".into()),
+                ..Default::default()
+            },
+        ];
+        let fields = private_fields(&plans);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(
+            plan_text(&fields, "TEST NAME (TEST)"),
+            "[redacted] ([redacted])"
+        );
+    }
 
     #[test]
     fn eight_am_is_explicit_and_other_shapes_are_rejected() {
