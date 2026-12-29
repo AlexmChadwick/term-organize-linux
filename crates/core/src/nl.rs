@@ -877,12 +877,19 @@ fn day_list() -> String {
     format!(r"{DAY}(?:{DAY_JOIN}{DAY})*")
 }
 
+// Recognize an interval before validating either clock. A malformed start
+// such as "from 6:xx" or "6:xx-8pm" still qualifies the weekday.
+fn interval_intro() -> String {
+    format!(r"(?:from\b|between\b|(?:{CLOCK}\.?|[0-9][a-z0-9:./]*)\s*(?:{DASH_CLASS}|to\b))")
+}
+
 fn weekday_clauses(text: &str) -> String {
-    // Keep introductions with the weekday they qualify. Do not search past
-    // another wish, as in "Mondays off and I need to be done by 5".
+    // Include the subject in "I need my classes to be done by 5". Keep
+    // the predicate bounded so "Mondays off and I need ..." stays separate.
     const INTRO: &str = concat!(
-        r"(?:(?:i\s+)?(?:really\s+)?(?:need to|have to|must|want to|prefer to|would like to)",
-        r"|i['’]d like to|please|ideally)\s+(?:be\s+)?",
+        r"(?:(?:(?:i\s+)?(?:really\s+)?(?:need|have|want|prefer|would like)|i['’]d like)\s+",
+        r"(?:(?:(?:all|my|the|first|last)\s+)*(?:class(?:es)?|courses?|lectures?|day|schedule)\s+)?to",
+        r"|(?:i\s+)?(?:really\s+)?must|please|ideally)\s+(?:be\s+)?",
     );
     static LIMIT: LazyLock<String> = LazyLock::new(|| {
         format!(
@@ -895,7 +902,7 @@ fn weekday_clauses(text: &str) -> String {
     static DISTINCT: LazyLock<Regex> = LazyLock::new(|| {
         let days = day_list();
         let limit = LIMIT.as_str();
-        let interval = format!(r"{DAY_TIME_SEP}(?:from\s+)?{CLOCK}\.?\s*(?:{DASH_CLASS}|to)");
+        let interval = format!(r"{DAY_TIME_SEP}{}", interval_intro());
         let first = format!(r"(?:{OFF_PREFIX}|{limit}(?:\.?\s+on)?)\s+{days}");
         // A bare "before" or "after" can qualify the whole list ("no
         // classes on Monday and Tuesday after 5"). A new predicate or a
@@ -1020,8 +1027,15 @@ fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
 fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"(?:\b{OFF_PREFIX}\s+)?({}){DAY_TIME_SEP}(?:from\s+)?({CLOCK})\.?\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
-            day_list()
+            r"(?:\b{OFF_PREFIX}\s+)?({}){DAY_TIME_SEP}({})",
+            day_list(),
+            interval_intro()
+        ))
+        .unwrap()
+    });
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"^(?:(?:from|between)\s+)?({CLOCK})\.?\s*({DASH_CLASS}|to|and)\s*({CLOCK})"
         ))
         .unwrap()
     });
@@ -1030,16 +1044,24 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
     let mut blocks = Vec::new();
     let mut previous_end = 0;
     // ASCII lowercasing preserves byte offsets so labels can use the original spelling.
-    for m in BLOCK.captures_iter(&lower) {
-        let range = m.get(0).unwrap();
-        let prefix = &text[previous_end..range.start()];
+    while let Some(m) = BLOCK.captures_at(&lower, previous_end) {
+        let header = m.get(0).unwrap();
+        let prefix = &text[previous_end..header.start()];
         remaining.push_str(prefix);
         remaining.push(';');
-        previous_end = range.end();
-        if blocks.len() == PreferencesDraft::MAX_BLOCKS || !ends_clock(&lower[previous_end..]) {
+        previous_end = header.end();
+        let intro = m.get(2).unwrap();
+        let Some(range) = RANGE.captures(&lower[intro.start()..]) else {
+            continue;
+        };
+        previous_end = intro.start() + range.get(0).unwrap().end();
+        if (intro.as_str() == "between") != (&range[2] == "and")
+            || blocks.len() == PreferencesDraft::MAX_BLOCKS
+            || !ends_clock(&lower[previous_end..])
+        {
             continue;
         }
-        let Some((start, end)) = block_range(&m[2], &m[3]) else {
+        let Some((start, end)) = block_range(&range[1], &range[3]) else {
             continue;
         };
         blocks.push(DraftBlock {

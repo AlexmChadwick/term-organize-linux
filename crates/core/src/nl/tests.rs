@@ -233,6 +233,7 @@ fn weekday_introductions_keep_limits_local_and_leave_other_wishes_intact() {
     for text in [
         "No classes on Monday, Tuesday: no classes before 10",
         "No classes on Monday and Tuesday I need to be done by 5",
+        "No classes on Monday, Tuesday I need my last class to end by 5",
         "No classes on Monday, Tuesday nothing after 4pm",
         "No classes on Monday, Tuesday: before 10",
     ] {
@@ -242,6 +243,28 @@ fn weekday_introductions_keep_limits_local_and_leave_other_wishes_intact() {
     }
 
     let draft = interpret("Mondays off and I need to be done by 5").unwrap();
+    assert_eq!(draft.days_off, Some(vec![DraftWeekday::Monday]));
+    assert_eq!(draft.latest_end.as_deref(), Some("17:00"));
+}
+
+#[test]
+fn a_subject_inside_a_weekday_request_keeps_the_limit_local() {
+    let base = existing_survey();
+    let mut lunch_only = base.clone();
+    lunch_only.lunch = Some(LunchBreak::default());
+    for text in [
+        "On Mondays, I need my classes to be done by 5",
+        "Tuesdays: I'd like my last class to end by 4",
+        "On Wednesdays I want all my lectures to start after 10",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, lunch")).unwrap();
+        assert_eq!(draft.applied(&base), lunch_only, "{text}");
+    }
+    let draft = interpret("Mondays off and I need my classes to be done by 5").unwrap();
     assert_eq!(draft.days_off, Some(vec![DraftWeekday::Monday]));
     assert_eq!(draft.latest_end.as_deref(), Some("17:00"));
 }
@@ -272,6 +295,7 @@ fn days_off_and_commitments_do_not_claim_the_same_weekday_list() {
     for text in [
         "No classes on Monday, Tuesday 6-8pm",
         "No classes on Monday and Tuesday: from 6 to 8 PM",
+        "No classes on Monday, Tuesday between 6pm and 8pm",
     ] {
         let draft = interpret(text).unwrap();
         assert_eq!(draft.days_off, Some(vec![DraftWeekday::Monday]), "{text}");
@@ -297,6 +321,7 @@ fn timed_exclusions_reserve_only_the_interval() {
     let base = existing_survey();
     for text in [
         "No classes on Monday from 6pm to 8pm",
+        "No classes on Monday between 6pm and 8pm",
         "Nothing on Monday: 6-8pm",
     ] {
         let draft = interpret(text).unwrap();
@@ -317,6 +342,30 @@ fn timed_exclusions_reserve_only_the_interval() {
     assert_eq!(p.days_off_strength, PreferenceStrength::Preferred);
 
     let draft = interpret("No classes on Monday from 8pm to 6pm, hybrid classes").unwrap();
+    assert_eq!(draft.applied(&base), base);
+}
+
+#[test]
+fn malformed_intervals_do_not_turn_into_days_off() {
+    let base = existing_survey();
+    let mut lunch_only = base.clone();
+    lunch_only.lunch = Some(LunchBreak::default());
+    for text in [
+        "No classes on Monday from 6:xx to 8pm",
+        "No classes on Monday between 6:xx and 8pm",
+        "No classes on Monday between 6pm and 8:xx",
+        "No classes on Monday between 6pm to 8pm",
+        "No classes on Monday 6:xx-8pm",
+        "No classes on Monday from 6pm",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, lunch")).unwrap();
+        assert_eq!(draft.applied(&base), lunch_only, "{text}");
+    }
+    let draft = interpret("No classes on Monday from 6:xx to 8pm, Fridays off").unwrap();
     assert_eq!(draft.applied(&base), base);
 }
 
