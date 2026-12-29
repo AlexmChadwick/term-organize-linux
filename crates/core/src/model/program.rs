@@ -124,9 +124,10 @@ impl CatalogProgram {
         }
     }
     pub fn parts(&self) -> (String, Option<String>, Option<String>) {
-        let re = regex::Regex::new(r"^(.+?),\s*([A-Za-z][A-Za-z.]{1,9})(?:\s*\(([^)]+)\))?\s*$")
-            .unwrap();
-        if let Some(c) = re.captures(&self.title) {
+        static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^(.+?),\s*([A-Za-z][A-Za-z.]{1,9})(?:\s*\(([^)]+)\))?\s*$").unwrap()
+        });
+        if let Some(c) = RE.captures(&self.title) {
             (
                 c[1].to_string(),
                 Some(c[2].to_string()),

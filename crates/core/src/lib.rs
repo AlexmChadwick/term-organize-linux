@@ -34,6 +34,7 @@ pub mod petition;
 pub mod planfile;
 pub mod planlogic;
 pub mod professors;
+pub mod program_catalog;
 pub mod program_parser;
 pub mod reorder;
 pub mod reorganize;
