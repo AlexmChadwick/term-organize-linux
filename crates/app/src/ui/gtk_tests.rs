@@ -199,3 +199,54 @@ fn room_list_follows_search_and_names_unsplit_time_ranges() {
     assert!(next.has_focus());
     window.destroy();
 }
+
+#[test]
+fn week_blocks_contrast_with_white_text() {
+    let linear = |c: f64| ((c + 0.055) / 1.055).powf(2.4);
+    for (r, g, b) in WEEK_COLORS {
+        let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+        assert!(
+            1.05 / (luminance + 0.05) >= 4.5,
+            "low contrast: {r} {g} {b}"
+        );
+    }
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn week_chart_scales_with_text_and_makes_space_for_weekends() {
+    adw::init().unwrap();
+    gap::install_css();
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(".small-test { font-size: 12px; } .large-test { font-size: 24px; }");
+    let display = gtk::gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
+    );
+    let size = |class: &str, show_weekends| {
+        let chart = week_chart(
+            Vec::new(),
+            WeekView {
+                show_weekends,
+                start_hour: 8,
+                end_hour: 21,
+            },
+            "Week",
+        );
+        chart.add_css_class(class);
+        assert_eq!(chart.accessible_role(), gtk::AccessibleRole::Img);
+        (
+            chart.measure(gtk::Orientation::Horizontal, -1).0,
+            chart.measure(gtk::Orientation::Vertical, -1).0,
+        )
+    };
+    let small = size("small-test", false);
+    let large = size("large-test", false);
+    let weekend = size("large-test", true);
+    gtk::style_context_remove_provider_for_display(&display, &provider);
+    assert!(small.0 > 0 && small.1 > 0);
+    assert!(large.0 > small.0 && large.1 > small.1);
+    assert!(weekend.0 > large.0);
+}

@@ -38,7 +38,9 @@ pub fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
         ".req-chip { padding: 2px 4px; }
-         .req-grey { opacity: 0.5; }
+         .req-grey { border: 1px dashed currentColor; }
+         .week-chart { min-height: 38em; min-width: 43em; }
+         .week-chart.weekends { min-width: 59em; }
          .req-branch { margin-left: 12px; padding: 4px; }
          .semester-card { padding: 12px; }
          .day-toggle { min-width: 2.75em; padding: 6px 8px; }",

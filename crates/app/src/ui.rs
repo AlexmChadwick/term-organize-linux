@@ -2492,25 +2492,27 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             main.append(&dim_label(text));
         }
     }
-    let drawing = gtk::DrawingArea::builder()
-        .accessible_role(gtk::AccessibleRole::Img)
-        .build();
-    accessibility::label(&drawing, &accessibility::week_label(&snapshot.blocks));
-    drawing.set_content_height(360);
-    drawing.set_hexpand(true);
-    let blocks = snapshot.blocks.clone();
-    let show_weekends = snapshot.show_weekends;
-    let start_hour = snapshot.start_hour;
-    let end_hour = snapshot.end_hour;
-    let dark = adw::StyleManager::default().is_dark();
+    let week = accessibility::week_label(&snapshot.blocks);
+    if !snapshot.blocks.is_empty() {
+        // A complete, selectable alternative for short or narrow blocks.
+        let times = gtk::Expander::builder()
+            .label("Meeting times")
+            .child(&selectable(&week))
+            .build();
+        focus::mark(&times, "meeting-times");
+        main.append(&times);
+    }
     let view = WeekView {
-        dark,
-        show_weekends,
-        start_hour,
-        end_hour,
+        show_weekends: snapshot.show_weekends,
+        start_hour: snapshot.start_hour,
+        end_hour: snapshot.end_hour,
     };
-    drawing.set_draw_func(move |_, cr, width, height| draw_week(cr, width, height, &blocks, &view));
-    main.append(&drawing);
+    let grid = gtk::ScrolledWindow::builder()
+        .child(&week_chart(snapshot.blocks, view, &week))
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    accessibility::label(&grid, "Weekly schedule");
+    main.append(&grid);
     let scroll = gtk::ScrolledWindow::builder().child(&main).build();
     paned.set_end_child(Some(&scroll));
     paned.upcast()
@@ -3177,100 +3179,125 @@ fn hour_span(blocks: &[WeekBlock], start_hour: i32, end_hour: i32) -> (i32, i32)
 }
 
 struct WeekView {
-    dark: bool,
     show_weekends: bool,
     start_hour: i32,
     end_hour: i32,
 }
 
+fn week_chart(blocks: Vec<WeekBlock>, view: WeekView, label: &str) -> gtk::DrawingArea {
+    let drawing = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Img)
+        .hexpand(true)
+        .build();
+    drawing.add_css_class("week-chart");
+    if visible_days(&blocks, view.show_weekends).len() > 5 {
+        drawing.add_css_class("weekends");
+    }
+    accessibility::label(&drawing, label);
+    drawing.set_draw_func(move |area, cr, width, height| {
+        draw_week(area, cr, width, height, &blocks, &view);
+    });
+    drawing
+}
+
+// Opaque fills keep the contrast against white text independent of the background.
+const WEEK_COLORS: [(f64, f64, f64); 8] = [
+    (0.12, 0.34, 0.62),
+    (0.08, 0.39, 0.26),
+    (0.62, 0.28, 0.12),
+    (0.48, 0.22, 0.55),
+    (0.60, 0.17, 0.28),
+    (0.07, 0.37, 0.42),
+    (0.43, 0.36, 0.06),
+    (0.31, 0.31, 0.36),
+];
+
 fn draw_week(
+    area: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
     width: i32,
     height: i32,
     blocks: &[WeekBlock],
     view: &WeekView,
 ) {
-    let width = width as f64;
-    let height = height as f64;
-    let WeekView {
-        dark,
-        show_weekends,
-        start_hour,
-        end_hour,
-    } = *view;
-    if dark {
-        cr.set_source_rgb(0.12, 0.12, 0.14);
-    } else {
-        cr.set_source_rgb(0.97, 0.97, 0.96);
-    }
+    let style = adw::StyleManager::default();
+    let contrast = style.is_high_contrast();
+    let dark = style.is_dark();
+    let ink = if dark { 1.0 } else { 0.0 };
+    let paper = 1.0 - ink;
+    cr.set_source_rgb(paper, paper, paper);
     let _ = cr.paint();
-    let days = visible_days(blocks, show_weekends);
-    let (start_hour, end_hour) = hour_span(blocks, start_hour, end_hour);
+    let days = visible_days(blocks, view.show_weekends);
+    let (start_hour, end_hour) = hour_span(blocks, view.start_hour, view.end_hour);
     let start = start_hour * 60;
-    let end = end_hour * 60;
-    let header = 28.0;
-    let left = 48.0;
-    let col = (width - left - 8.0) / days.len().max(1) as f64;
-    let span = (end - start).max(60) as f64;
-    if dark {
-        cr.set_source_rgb(0.75, 0.75, 0.78);
-    } else {
-        cr.set_source_rgb(0.25, 0.25, 0.28);
+    let span = ((end_hour - start_hour) * 60).max(60) as f64;
+    // GTK scales the chart height in em. Measure its current Pango line height
+    // at paint time so a text size change also updates the axes and blocks.
+    let line = f64::from(area.create_pango_layout(Some("Mg")).pixel_size().1);
+    cr.set_font_size(line * 0.78);
+    let header = line * 2.0;
+    let left = line * 2.6;
+    let col = (f64::from(width) - left - 4.0) / days.len() as f64;
+    let scale = (f64::from(height) - header - line / 2.0) / span;
+    if col <= 0.0 || scale <= 0.0 {
+        return;
     }
+    cr.set_source_rgb(ink, ink, ink);
     for hour in start_hour..=end_hour {
-        let y = header + (hour * 60 - start) as f64 / span * (height - header - 8.0);
-        cr.move_to(8.0, y);
+        let y = header + (hour * 60 - start) as f64 * scale;
+        cr.move_to(4.0, y);
         let _ = cr.show_text(&hour_axis_label(hour));
         cr.move_to(left, y);
-        cr.line_to(width - 8.0, y);
+        cr.line_to(f64::from(width) - 4.0, y);
     }
-    cr.set_line_width(1.0);
+    cr.set_line_width(if contrast { 2.0 } else { 1.0 });
     let _ = cr.stroke();
     for (index, day) in days.iter().enumerate() {
         let x = left + index as f64 * col;
-        cr.move_to(x + 6.0, 18.0);
+        cr.move_to(x + 3.0, line);
         let _ = cr.show_text(DaySet::SHORT[*day as usize]);
     }
-    let palette = [
-        (0.20, 0.45, 0.75),
-        (0.15, 0.55, 0.40),
-        (0.75, 0.40, 0.20),
-        (0.55, 0.30, 0.65),
-        (0.70, 0.25, 0.35),
-        (0.20, 0.55, 0.60),
-        (0.55, 0.50, 0.15),
-        (0.35, 0.35, 0.40),
-    ];
     for block in blocks {
         let Some(index) = days.iter().position(|day| *day == block.day) else {
             continue;
         };
-        let x = left + index as f64 * col + 3.0;
-        let y = header + (block.start - start).max(0) as f64 / span * (height - header - 8.0);
-        let h =
-            ((block.end - block.start).max(20) as f64 / span * (height - header - 8.0)).max(16.0);
-        let (r, g, b) = palette[block.color % palette.len()];
-        cr.set_source_rgba(r, g, b, 0.9);
-        cr.rectangle(x, y, col - 6.0, h);
-        let _ = cr.fill();
+        let x = left + index as f64 * col + 2.0;
+        let y = header + (block.start - start).max(0) as f64 * scale;
+        let h = ((block.end - block.start) as f64 * scale).max(1.0);
+        let (r, g, b) = if contrast {
+            (ink, ink, ink)
+        } else {
+            WEEK_COLORS[block.color % WEEK_COLORS.len()]
+        };
+        cr.set_source_rgb(r, g, b);
+        cr.rectangle(x, y, (col - 4.0).max(1.0), h);
+        let _ = cr.fill_preserve();
+        let text = if contrast { paper } else { 1.0 };
+        cr.set_source_rgb(text, text, text);
+        if contrast {
+            // Keep consecutive meetings distinct even without color.
+            let _ = cr.stroke_preserve();
+        }
         let _ = cr.save();
-        cr.rectangle(x, y, (col - 6.0).max(1.0), h);
         cr.clip();
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.move_to(x + 4.0, y + 14.0);
-        let chars = ((col - 16.0) / 7.2).floor().max(1.0) as usize;
-        let _ = cr.show_text(&short_text(&block.label, chars));
+        if h >= line {
+            let mut label = block.label.as_str();
+            let fits = |text: &str| {
+                cr.text_extents(text)
+                    .is_ok_and(|e| e.x_advance() <= col - 12.0)
+            };
+            if !fits(label) {
+                if let Some((course, _)) = label.rsplit_once(' ') {
+                    label = course;
+                }
+            }
+            if fits(label) {
+                cr.move_to(x + 4.0, y + 0.8 * line);
+                let _ = cr.show_text(label);
+            }
+        }
         let _ = cr.restore();
     }
-}
-
-fn short_text(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut trimmed: String = text.chars().take(max.saturating_sub(1)).collect();
-    trimmed.push('…');
-    trimmed
 }
 
 fn install_proportional_pane(paned: &gtk::Paned, default_share: f64) {
