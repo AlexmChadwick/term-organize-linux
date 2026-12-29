@@ -72,9 +72,6 @@ test -x "$build/files/bin/pdftotext"
 test -s "$build/files/share/licenses/poppler/COPYING"
 flatpak build-bundle --arch=x86_64 "$repo" "$flatpak_out" org.termorganize.TermOrganize
 
-echo "Building the host release binary"
-cargo build --release --locked --offline -p termorganize
-
 app_out="dist/TermOrganize-${tag}-x86_64.AppImage"
 echo "Building ${app_out}"
 tools="$root/dist/.tools"
@@ -95,7 +92,7 @@ fi
 appdir="$root/dist/AppDir"
 id=org.termorganize.TermOrganize
 rm -rf "$appdir"
-packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
+CARGO_NET_OFFLINE=true packaging/install-app.sh "$appdir/usr"
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$appdir/$id.png"
 ln -s "$id.png" "$appdir/.DirIcon"
 

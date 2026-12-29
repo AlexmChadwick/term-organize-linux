@@ -95,9 +95,8 @@ fn dispatch(
         }
         "GetResultMetas" => {
             let ids = string_list(&params.child_value(0));
-            let metas: Vec<glib::Variant> = ids.iter().map(|id| meta(index, id)).collect();
-            let array = glib::Variant::array_from_iter::<glib::Variant>(metas);
-            invocation.return_value(Some(&glib::Variant::tuple_from_iter([array])));
+            let metas: Vec<_> = ids.iter().map(|id| meta(index, id)).collect();
+            invocation.return_value(Some(&(metas,).to_variant()));
         }
         "ActivateResult" => {
             let id = params.child_value(0).str().unwrap_or("").to_string();
@@ -131,7 +130,7 @@ fn result_ids(index: &CatalogIndex, text: &str) -> Vec<String> {
     ids
 }
 
-fn meta(index: &CatalogIndex, id: &str) -> glib::Variant {
+fn meta(index: &CatalogIndex, id: &str) -> glib::VariantDict {
     let description = if let Some(rest) = id.strip_prefix("CRN ") {
         format!("Section {rest}")
     } else if let Some(key) = termorganize_core::model::CourseKey::parse(id) {
@@ -146,13 +145,11 @@ fn meta(index: &CatalogIndex, id: &str) -> glib::Variant {
     dict.insert("id", id);
     dict.insert("name", id);
     dict.insert("description", &description);
-    dict.end()
+    dict
 }
 
 fn reply_strings(invocation: gio::DBusMethodInvocation, ids: &[String]) {
-    let array =
-        glib::Variant::array_from_iter::<glib::Variant>(ids.iter().map(|id| id.to_variant()));
-    invocation.return_value(Some(&glib::Variant::tuple_from_iter([array])));
+    invocation.return_value(Some(&(ids,).to_variant()));
 }
 
 fn string_list(value: &glib::Variant) -> Vec<String> {

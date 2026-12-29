@@ -312,7 +312,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
 
     let title = adw::WindowTitle::new(
         "Search",
-        "Unofficial · not affiliated with Northeastern or Sandbox",
+        "Unofficial · not affiliated with Northeastern University or Sandbox",
     );
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
@@ -601,7 +601,10 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
             .unwrap_or("Term Organize");
         let next = up_next_summary(&state);
         let sub = if next.is_empty() {
-            format!("{} · unofficial", state.index.catalog.term.name())
+            format!(
+                "{} · Unofficial · Not affiliated with Northeastern University or Sandbox",
+                state.index.catalog.term.name()
+            )
         } else {
             format!("{} · {next}", state.index.catalog.term.name())
         };

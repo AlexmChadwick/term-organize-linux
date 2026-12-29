@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: /tmp/termorganize-target
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -33,29 +39,46 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus \
             xdg-desktop-portal xdg-desktop-portal-gtk appstream desktop-file-utils \
-            flatpak-builder librsvg2-bin file shellcheck
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Tests
-        run: cargo test --workspace
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Release build
-        run: cargo build --release
-      - name: Package layout and metadata
+            flatpak-builder librsvg2-bin file shellcheck libglib2.0-bin xdotool imagemagick
+          sudo mkdir -p /workspace
+          sudo touch /workspace/.native-build.lock
+          sudo chown "$USER" /workspace/.native-build.lock
+      - name: Format, typecheck, test and lint
         run: |
+          flock /workspace/.native-build.lock bash -euo pipefail <<'SH'
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           shellcheck packaging/*.sh
+          SH
+      - name: Release build and screenshots
+        run: |
+          flock /workspace/.native-build.lock cargo build --locked --release
+          flock /workspace/.native-build.lock dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" \
+            packaging/capture-screenshots.sh /tmp/screenshots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-screenshots
+          path: /tmp/screenshots/*.png
+          retention-days: 2
+      - name: Package layout, metadata, license texts, user services and reinstall
+        run: |
+          flock /workspace/.native-build.lock bash -euo pipefail <<'SH'
+          python3 packaging/test-install.py
           flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
           appdir=$(mktemp -d)
-          packaging/install-app.sh target/release/termorganize "$appdir/usr"
+          packaging/install-app.sh "$appdir/usr"
           packaging/verify-install.sh "$appdir/usr"
           appstreamcli validate-tree --no-net "$appdir"
-      - name: Layout smoke
+          SH
+      - name: Layout smoke and D-Bus regression
         run: |
-          mkdir -p /tmp/termorganize-smoke
-          TERMORGANIZE_DATA=/tmp/termorganize-smoke GDK_BACKEND=x11 GSK_RENDERER=cairo \
-            xvfb-run -a -s "-screen 0 1440x900x24" ./target/release/termorganize --smoke
-      - name: D-Bus session regression
-        run: |
-          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
-            cargo test -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
+          TERMORGANIZE_DATA=$(mktemp -d) GDK_BACKEND=x11 GSK_RENDERER=cairo \
+            flock /workspace/.native-build.lock xvfb-run -a -s "-screen 0 1440x900x24" \
+            "$CARGO_TARGET_DIR/release/termorganize" --smoke
+          flock /workspace/.native-build.lock dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            cargo test --locked -p termorganize -- --ignored --test-threads=1
+      - name: Clean the isolated target directory
+        if: always()
+        run: flock /workspace/.native-build.lock cargo clean

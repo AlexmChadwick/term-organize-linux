@@ -92,20 +92,26 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-`packaging/` contains the desktop entry, AppStream metadata, icon, GNOME Shell search provider, seat-watch systemd user timer and Flatpak manifest. To install the desktop files for your user, run
+`packaging/build-release.sh` vendors crates and builds a local Flatpak and an x86_64 AppImage. All three layouts use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/RUST-NOTICES.txt` under the install prefix.
+
+For a per-user install, run these commands from the repository root. The installer requires both bundled catalog files before it starts the build. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service installer quotes the executable path for D-Bus and systemd, including home directories with spaces or ampersands.
 
 ```bash
-install -Dm755 target/release/termorganize ~/.local/bin/termorganize
+python3 packaging/install-app.py "$HOME/.local"
 install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/applications/org.termorganize.TermOrganize.desktop
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
 install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini ~/.local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service ~/.local/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
-mkdir -p ~/.config/systemd/user
-sed 's|/usr/bin/termorganize|'"$HOME"'/.local/bin/termorganize|' packaging/termorganize-seat-watch.service > ~/.config/systemd/user/termorganize-seat-watch.service
-cp packaging/termorganize-seat-watch.timer ~/.config/systemd/user/
+python3 packaging/install-user-service.py search-provider
+update-desktop-database ~/.local/share/applications
+```
+
+For optional background checks, install `notify-send` (`libnotify-bin` on Ubuntu) and enable the user timer.
+
+```bash
+python3 packaging/install-user-service.py seat-watch
+systemctl --user daemon-reload
 systemctl --user enable --now termorganize-seat-watch.timer
-update-desktop-database ~/.local/share/applications || true
 ```
 
 The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and opening a PDF with Term Organize.
@@ -118,7 +124,7 @@ With the build dependencies above plus `appstream`, `desktop-file-utils`, `librs
 cargo build --locked --release -p termorganize
 flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
 appdir=$(mktemp -d)
-packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
+packaging/install-app.sh "$appdir/usr"
 packaging/verify-install.sh "$appdir/usr"
 appstreamcli validate-tree --no-net "$appdir"
 ```

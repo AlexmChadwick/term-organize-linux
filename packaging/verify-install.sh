@@ -39,6 +39,7 @@ for size in 64 128 256; do
   fi
 done
 
+test -s "$data/RUST-NOTICES.txt"
 cmp LICENSE "$data/LICENSE.txt"
 cmp NOTICE.md "$data/NOTICE.md"
 cmp crates/core/vendor/lzfse/LICENSE "$data/LICENSE-LZFSE.txt"
