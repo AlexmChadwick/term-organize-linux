@@ -144,16 +144,21 @@ fn collapse_spaces(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn clean_line(line: &str) -> String {
-    let text: String = line
-        .chars()
-        .filter(|&ch| !unicode_format(ch))
-        .map(|ch| match ch {
-            '\t' => '\t',
-            ch if ch.is_control() || ch.is_whitespace() => ' ',
-            ch => ch,
+fn visible_chars(line: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    line.char_indices()
+        .filter(|&(_, ch)| !unicode_format(ch))
+        .map(|(offset, ch)| {
+            let ch = match ch {
+                '\t' => '\t',
+                ch if ch.is_control() || ch.is_whitespace() => ' ',
+                ch => ch,
+            };
+            (offset, ch)
         })
-        .collect();
+}
+
+fn clean_line(line: &str) -> String {
+    let text: String = visible_chars(line).map(|(_, ch)| ch).collect();
     let text = text.trim();
     let bullets = ['-', '•', '\u{2013}', '\u{2014}'];
     if text.chars().next().is_some_and(|c| bullets.contains(&c)) && !is_separator(text) {
@@ -180,10 +185,23 @@ static PRIVATE: std::sync::LazyLock<regex::Regex> =
 // cannot distinguish those columns from later edits. Redact only on output
 // and never repopulate cleared student fields from these suffixes.
 pub(crate) fn public_value(value: &str) -> &str {
-    match PRIVATE.find(value) {
-        Some(label) => value[..label.start()].trim_end(),
-        None => value,
-    }
+    let start = if value
+        .chars()
+        .any(|ch| unicode_format(ch) || ch.is_control())
+    {
+        // Match as in the PDF parser, then slice the original at the same
+        // character. Removed marks can shift the label's UTF-8 byte offset.
+        let visible: String = visible_chars(value).map(|(_, ch)| ch).collect();
+        PRIVATE.find(&visible).map(|label| {
+            let before = visible[..label.start()].chars().count();
+            visible_chars(value).nth(before).unwrap().0
+        })
+    } else {
+        PRIVATE.find(value).map(|label| label.start())
+    };
+    start.map_or(value, |offset| {
+        value[..offset].trim_end_matches(|ch: char| ch.is_whitespace() || unicode_format(ch))
+    })
 }
 
 pub(crate) fn redact_headers(plan: &mut DegreePlan) {
@@ -292,6 +310,10 @@ pub fn export_name(plan: &DegreePlan, include_student: bool) -> &str {
     } else {
         name
     }
+}
+
+pub fn pdf_filename(plan: &DegreePlan, include_student: bool) -> String {
+    format!("{}.pdf", export_name(plan, include_student))
 }
 
 pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<String> {
@@ -669,6 +691,15 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_labels_are_cut_at_the_original_utf8_boundary() {
+        let prefix = "Ét\u{200d}é";
+        assert_eq!(public_value(prefix), prefix);
+        let name = format!("{prefix} \u{feff}Stud\u{200b}entID: PRIVATE Student: LATER");
+        assert_eq!(public_value(&name), prefix);
+        assert_eq!(public_value("Fall Student\u{0001}ID: PRIVATE"), "Fall");
+    }
 
     #[test]
     fn joined_and_spaced_student_labels_stay_out_of_public_fields() {

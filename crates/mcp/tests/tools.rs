@@ -186,6 +186,34 @@ fn ambiguous_pdf_headers_stay_local_when_reading_plans() {
 }
 
 #[test]
+fn restored_invisible_student_labels_are_redacted_in_list_and_get() {
+    let dir = temp_dir("invisible-labels");
+    let backup = dir.join("backup.json");
+    for mark in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'] {
+        let name = format!("Fall Student{mark}ID: PRIVATE_ID");
+        let program = format!("CS Stu{mark}dent Name: PRIVATE_NAME");
+        let input = serde_json::json!({"degreePlans":[{"name": name, "program": program}]});
+        fs::write(&backup, input.to_string()).unwrap();
+        let (data, _) = store::restore_backup(&dir, &backup, &store::read_stamp(&dir)).unwrap();
+        let id = data.degree_plans[0].id;
+        let listed = tools::list_plans(&dir).unwrap();
+        let fetched = tools::get_plan(&dir, &id.to_string()).unwrap();
+        for response in [&listed["plans"][0], &fetched] {
+            assert_eq!(response["name"], "Fall");
+            assert!(response.get("program").is_none());
+            assert!(!response.to_string().contains("PRIVATE_"));
+        }
+        let saved = planfile::read_user(&dir).unwrap();
+        assert_eq!(saved.degree_plans[0].name, name);
+        assert_eq!(
+            saved.degree_plans[0].program.as_deref(),
+            Some(program.as_str())
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn imported_plan_rename_survives_reload_and_unrelated_save_with_a_legacy_id() {
     let dir = temp_dir("rename-import");
     let path = dir.join("user.json");

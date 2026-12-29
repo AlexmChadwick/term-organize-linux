@@ -3939,7 +3939,7 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let include = state.data.preferences.include_student_in_export;
         (
             degree_format::pdf(plan, degree_format::now_unix(), include),
-            format!("{}.pdf", degree_format::export_name(plan, include)),
+            degree_format::pdf_filename(plan, include),
         )
     };
     save_bytes(shell, &name, &bytes, "Degree plan PDF saved");

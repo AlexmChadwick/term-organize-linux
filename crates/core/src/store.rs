@@ -785,6 +785,39 @@ mod tests {
     }
 
     #[test]
+    fn restored_headers_with_invisible_student_labels_stay_private() {
+        use crate::degree_format;
+
+        for mark in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'] {
+            let name = format!("Fall Student{mark}ID: PRIVATE_ID");
+            let program = format!("CS Stu{mark}dent N{mark}ame: PRIVATE_NAME");
+            let backup = serde_json::json!({"degreePlans": [{"name": name, "program": program}]});
+            let data = import_json(&backup.to_string()).unwrap();
+            let plan = &data.degree_plans[0];
+            assert_eq!(plan.name, name);
+            assert_eq!(plan.program.as_deref(), Some(program.as_str()));
+            assert_eq!(degree_format::pdf_filename(plan, false), "Fall.pdf");
+            assert_eq!(
+                degree_format::pdf_filename(plan, true),
+                format!("{name}.pdf")
+            );
+            for output in redacted_outputs(&data) {
+                assert!(output.contains("Fall"));
+                assert!(output.contains("CS"));
+                assert!(!output.contains("PRIVATE_"));
+            }
+            let full = export_json(&data, true);
+            assert!(full.contains(&name));
+            assert!(full.contains(&program));
+            let shared = export_json(&data, false);
+            assert_eq!(
+                import_folder_json(&shared, &data).unwrap().degree_plans,
+                data.degree_plans
+            );
+        }
+    }
+
+    #[test]
     fn legacy_student_suffixes_stay_local_after_load_and_restore() {
         let fixture = r#"{"degreePlans":[{
             "name":"Fall StudentID: PRIVATE_ID",
