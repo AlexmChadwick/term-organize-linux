@@ -1860,6 +1860,56 @@ mod tests {
     }
 
     #[test]
+    fn unusable_banner_terms_do_not_cache_missing_attributes() {
+        use crate::index::CatalogIndex;
+        use crate::nupath::{AttributeLookup, AttributeRepository};
+        use std::collections::HashSet;
+
+        let directory = std::env::temp_dir().join(format!("attributes-{}", uuid::Uuid::new_v4()));
+        let loaded = CatalogIndex::build(
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
+                "courses": [], "sections": [], "subjects": [], "attributes": [], "campuses": []
+            }))
+            .unwrap(),
+        );
+        let keys = [CourseKey::parse("CS 4535").unwrap()];
+        for response in [
+            "[]",
+            r#"[{"code":"202735"},{"code":"202732"}]"#,
+            r#"[{},{"code":""},{"code":"broken"}]"#,
+        ] {
+            let (client, server) = tcp_fixture([("200 OK", "", response)]);
+            let mut repo = AttributeRepository::new(client, &directory);
+            let answers = repo.lookup(&keys, std::slice::from_ref(&loaded));
+            assert_eq!(answers[&keys[0]], AttributeLookup::Failed, "{response}");
+            assert!(repo.local_answers(&keys, &[]).is_empty());
+            assert!(!directory.join("course-attributes.json").exists());
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+
+        let (client, server) = tcp_fixture([
+            ("200 OK", "", r#"[{"code":"202710"},{"code":"202630"}]"#),
+            ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}"),
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[{"courseReferenceNumber":"1","subject":"CS","courseNumber":"4535","sectionAttributes":[{"code":"NCEX"}]}]}"#,
+            ),
+        ]);
+        let mut retry = AttributeRepository::new(client, &directory);
+        assert_eq!(
+            retry.lookup(&keys, &[loaded])[&keys[0]],
+            AttributeLookup::Found {
+                codes: HashSet::from(["NCEX".into()]),
+                term: "202630".into(),
+            }
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn audit_attributes_combine_exact_sections_and_distinguish_empty_from_absent() {
         use crate::nupath::AttributeSource;
         use std::collections::HashSet;

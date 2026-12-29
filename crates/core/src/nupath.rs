@@ -336,14 +336,20 @@ impl<F: AttributeSource> AttributeRepository<F> {
         if remaining.is_empty() {
             return results;
         }
-        let Ok(mut terms) = self.fetcher.terms() else {
-            // Loaded catalogs alone cannot establish that a course was never offered.
+        let mut terms = self.fetcher.terms().unwrap_or_default();
+        terms.retain(|term| {
+            term.code.len() == 6
+                && term.code.bytes().all(|b| b.is_ascii_digit())
+                && term.college() == College::Neu
+        });
+        // An empty or unusable Banner response cannot establish a negative result.
+        // Check before adding local terms, which the search below skips.
+        if terms.is_empty() {
             for key in remaining {
                 results.insert(key, AttributeLookup::Failed);
             }
             return results;
-        };
-        terms.retain(|term| term.college() == College::Neu);
+        }
         for index in indexes {
             if index.catalog.term.college() == College::Neu
                 && !terms
@@ -354,12 +360,6 @@ impl<F: AttributeSource> AttributeRepository<F> {
             }
         }
         let window = attribute_window(&terms, self.window_months);
-        if window.is_empty() {
-            for key in remaining {
-                results.insert(key, AttributeLookup::Failed);
-            }
-            return results;
-        }
         let loaded: HashSet<String> = indexes
             .iter()
             .map(|index| index.catalog.term.code.clone())
