@@ -144,7 +144,7 @@ pub fn load_user(dir: &Path) -> UserData {
 /// Read `user.json` for a plan tool.
 ///
 /// A missing file is an empty user. A file that exists but cannot be read,
-/// is not JSON, or has a newer `version` than this build understands is an
+/// has invalid data containers, or uses an unsupported file version is an
 /// error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
     let path = dir.join("user.json");
@@ -157,11 +157,22 @@ pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
             return Err(format!("{} could not be read ({error})", path.display()));
         }
     };
-    parse_user_text(path.display(), &text)
+    parse_user_text(UserSource::Local(&path), &text)
+}
+
+enum UserSource<'a> {
+    Local(&'a Path),
+    Backup,
+    Folder,
 }
 
 // Check the whole document before recovering individual entries from its lists.
-fn parse_user_text(source: impl std::fmt::Display, text: &str) -> Result<UserData, String> {
+fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String> {
+    let source = match input {
+        UserSource::Local(path) => path.display().to_string(),
+        UserSource::Backup => "The backup".into(),
+        UserSource::Folder => "The folder copy".into(),
+    };
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| format!("{source} is malformed JSON ({error})"))?;
     let Some(object) = value.as_object() else {
@@ -176,6 +187,33 @@ fn parse_user_text(source: impl std::fmt::Display, text: &str) -> Result<UserDat
         if version > i64::from(crate::model::USER_FILE_VERSION) {
             return Err(format!("{source} has unknown newer version {version}"));
         }
+    }
+    let mut has_collection = false;
+    for key in [
+        "saved",
+        "recents",
+        "plans",
+        "watchlist",
+        "searchHistory",
+        "degreePlans",
+        "dismissedEquivalences",
+    ] {
+        if let Some(items) = object.get(key) {
+            if !items.is_array() {
+                return Err(format!("{source} is invalid ({key} must be an array)"));
+            }
+            has_collection = true;
+        }
+    }
+    for key in ["preferences", "planRevisions"] {
+        if object.get(key).is_some_and(|value| !value.is_object()) {
+            return Err(format!("{source} is invalid ({key} must be an object)"));
+        }
+    }
+    // Older local files can contain just settings. An external replacement
+    // must identify at least one data collection, even for an empty backup.
+    if !has_collection && !matches!(input, UserSource::Local(_)) {
+        return Err(format!("{source} has no Term Organize data collections"));
     }
     let mut data = UserData::from_object_lossy(object);
     for plan in &mut data.degree_plans {
@@ -327,7 +365,7 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
     let mtime = file_mtime(&path);
     let data = std::str::from_utf8(&bytes)
         .ok()
-        .and_then(|text| parse_user_text(path.display(), text).ok());
+        .and_then(|text| parse_user_text(UserSource::Local(&path), text).ok());
     Ok(DiskFile {
         hash,
         mtime,
@@ -496,7 +534,7 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
 }
 
 pub fn import_json(text: &str) -> Result<UserData, String> {
-    let mut data = parse_user_text("The backup", text)?;
+    let mut data = parse_user_text(UserSource::Backup, text)?;
     // The app immediately saves a restore. A backup cannot select a write
     // destination or opt this device into disclosing student info.
     data.preferences.include_student_in_export = false;
@@ -520,7 +558,7 @@ pub fn restore_backup(
 /// Older folder copies may still contain another device's PDF metadata.
 /// Only local values from the same plan ID may survive a pull.
 pub fn import_folder_json(text: &str, local: &UserData) -> Result<UserData, String> {
-    let mut data = parse_user_text("The folder copy", text)?;
+    let mut data = parse_user_text(UserSource::Folder, text)?;
     let shared = crate::sync::SyncedPreferences::from_app(&data.preferences);
     data.preferences = shared.applied(&local.preferences);
     for plan in &mut data.degree_plans {
@@ -816,7 +854,7 @@ mod tests {
         local.preferences.folder_sync_path = Some("/LOCAL_FOLDER".into());
         local.preferences.color_scheme = Some("dark".into());
         local.preferences.seat_check_minutes = 30;
-        let legacy = r#"{"preferences":{
+        let legacy = r#"{"degreePlans":[],"preferences":{
             "folderSyncEnabled":false, "folderSyncPath":"/REMOTE_FOLDER",
             "includeStudentInExport":true, "showWeekends":true
         }}"#;
@@ -900,34 +938,92 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let mut local = UserData::default();
         local.add_degree_plan(degree("Keep this plan"));
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
         local.create_plan("Keep this schedule", "202710");
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some(folder.display().to_string());
-        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        let (mut local, stamp) = save_merging(&dir, &local, &stamp).unwrap();
         let original = fs::read(dir.join("user.json")).unwrap();
+        let backup = fs::read(dir.join("user.json.bak")).unwrap();
+        assert_ne!(original, backup);
         let remote = folder.join("user.json");
         let newer = stamp.mtime.unwrap() + Duration::from_secs(60);
+        let check_disk = || {
+            assert_eq!(load_user_checked(&dir).unwrap(), stamp.baseline);
+            assert_eq!(fs::read(dir.join("user.json")).unwrap(), original);
+            assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), backup);
+        };
+        let mut check_rejection = |text: &str, reason: &str| {
+            fs::write(&remote, text).unwrap();
+            set_mtime(&remote, newer);
+            let error = restore_backup(&dir, &remote, &stamp).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            check_disk();
+            let error = pull_folder(&dir, &mut local).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(local, stamp.baseline);
+            check_disk();
+            assert_eq!(fs::read_to_string(&remote).unwrap(), text);
+        };
         for (text, reason) in [
             (r#"{"degreePlans":["#, "malformed JSON"),
             ("[]", "expected an object"),
             ("null", "expected an object"),
+            (
+                r#"{"version":1,"degreePlans":{}}"#,
+                "degreePlans must be an array",
+            ),
+            (
+                r#"{"error":"offline"}"#,
+                "no Term Organize data collections",
+            ),
+            ("{}", "no Term Organize data collections"),
+            (r#"{"version":1}"#, "no Term Organize data collections"),
+            (
+                r#"{"preferences":{},"planRevisions":{}}"#,
+                "no Term Organize data collections",
+            ),
             (r#"{"version":"1"}"#, "version is not an integer"),
             (
                 r#"{"version":999,"degreePlans":[]}"#,
                 "unknown newer version",
             ),
         ] {
-            fs::write(&remote, text).unwrap();
-            set_mtime(&remote, newer);
-            let error = restore_backup(&dir, &remote, &stamp).unwrap_err();
-            assert!(error.contains(reason), "{error}");
-            let error = pull_folder(&dir, &mut local).unwrap_err();
-            assert!(error.contains(reason), "{error}");
-            assert_eq!(local, stamp.baseline);
-            assert_eq!(fs::read(dir.join("user.json")).unwrap(), original);
-            assert!(!dir.join("user.json.bak").exists());
-            assert_eq!(fs::read_to_string(&remote).unwrap(), text);
+            check_rejection(text, reason);
         }
+        // A valid collection elsewhere must not mask a bad container.
+        let valid = serde_json::to_value(&stamp.baseline).unwrap();
+        for (key, container) in [
+            ("saved", "an array"),
+            ("recents", "an array"),
+            ("plans", "an array"),
+            ("watchlist", "an array"),
+            ("searchHistory", "an array"),
+            ("degreePlans", "an array"),
+            ("dismissedEquivalences", "an array"),
+            ("preferences", "an object"),
+            ("planRevisions", "an object"),
+        ] {
+            let mut broken = valid.clone();
+            broken[key] = serde_json::Value::Null;
+            check_rejection(&broken.to_string(), &format!("{key} must be {container}"));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_alone_are_readable_locally_but_cannot_replace_a_snapshot() {
+        let dir = temp_dir("settings-only");
+        let settings = r#"{"preferences":{"showWeekends":true}}"#;
+        fs::write(dir.join("user.json"), settings).unwrap();
+        let local = load_user_checked(&dir).unwrap();
+        assert!(local.preferences.show_weekends);
+        assert!(import_json(settings).is_err());
+        assert!(import_folder_json(settings, &local).is_err());
+        assert_eq!(
+            import_json(&export_json(&UserData::default(), false)).unwrap(),
+            UserData::default()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
