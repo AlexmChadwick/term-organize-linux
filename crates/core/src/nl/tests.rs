@@ -210,6 +210,43 @@ fn weekday_limits_do_not_change_global_limits_or_days_off() {
 }
 
 #[test]
+fn weekday_introductions_keep_limits_local_and_leave_other_wishes_intact() {
+    let base = existing_survey();
+    for text in [
+        "Mondays: I need to be done by 5",
+        "On Tuesday, I have to be out by 4",
+        "Mondays and Wednesdays I would like to finish by 5",
+        "Friday: I'd like to start after 10",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.filled_count(), 1, "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+
+    let mut expected = base.clone();
+    expected.days_off = DaySet::MONDAY;
+    expected.days_off_strength = PreferenceStrength::Required;
+    for text in [
+        "No classes on Monday, Tuesday: no classes before 10",
+        "No classes on Monday and Tuesday I need to be done by 5",
+        "No classes on Monday, Tuesday nothing after 4pm",
+        "No classes on Monday, Tuesday: before 10",
+    ] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.filled_count(), 1, "{text}");
+        assert_eq!(draft.applied(&base), expected, "{text}");
+    }
+
+    let draft = interpret("Mondays off and I need to be done by 5").unwrap();
+    assert_eq!(draft.days_off, Some(vec![DraftWeekday::Monday]));
+    assert_eq!(draft.latest_end.as_deref(), Some("17:00"));
+}
+
+#[test]
 fn a_weekday_limit_stops_before_a_separate_day_off() {
     let mut base = existing_survey();
     base.days_off = DaySet::SATURDAY;

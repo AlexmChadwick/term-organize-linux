@@ -849,8 +849,16 @@ fn day_list() -> String {
 }
 
 fn weekday_clauses(text: &str) -> String {
+    // Keep introductions with the weekday they qualify. Do not search past
+    // another wish, as in "Mondays off and I need to be done by 5".
+    const INTRO: &str = concat!(
+        r"(?:(?:i\s+)?(?:really\s+)?(?:need to|have to|must|want to|prefer to|would like to)",
+        r"|i['’]d like to|please|ideally)\s+(?:be\s+)?",
+    );
     static LIMIT: LazyLock<String> = LazyLock::new(|| {
-        format!(r"(?:no class(?:es)?\s+|nothing\s+)?(?:{START_CUE}|{END_CUE}|after)\s+{CLOCK}")
+        format!(
+            r"(?:{INTRO})?(?:no class(?:es)?\s+|nothing\s+)?(?:{START_CUE}|{END_CUE}|after)\s+{CLOCK}"
+        )
     });
     // A predicate on each side of a day list starts a new clause at the last
     // day. Split before extracting either wish so the two cannot share days.
@@ -860,7 +868,14 @@ fn weekday_clauses(text: &str) -> String {
         let limit = LIMIT.as_str();
         let interval = format!(r"{DAY_TIME_SEP}(?:from\s+)?{CLOCK}\.?\s*(?:{DASH_CLASS}|to)");
         let first = format!(r"(?:{OFF_PREFIX}|{limit}(?:\.?\s+on)?)\s+{days}");
-        let second = format!(r"{DAY}(?:\s+{OFF_SUFFIX}|{interval})");
+        // A bare "before" or "after" can qualify the whole list ("no
+        // classes on Monday and Tuesday after 5"). A new predicate or a
+        // marked weekday heading belongs to the last day alone.
+        let heading = format!(r"\s*[,:]\s*{limit}");
+        let predicate = format!(r"\s+(?:{INTRO}|(?:no class(?:es)?|nothing)\s+){limit}");
+        let command = format!(r"\s+(?:{END_CUE}|no earlier than|start after)\s+{CLOCK}");
+        let second =
+            format!(r"{DAY}(?:\s+{OFF_SUFFIX}|{interval}|{heading}|{predicate}|{command})");
         Regex::new(&format!(r"(?i)\b({first}){DAY_JOIN}({second})")).unwrap()
     });
     // Survey time limits apply to every day. Remove each weekday-specific
