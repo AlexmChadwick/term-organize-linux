@@ -213,3 +213,19 @@ fn explicit_credits_update_one_matching_semester_row_before_completed_courses() 
     assert_eq!(draft.completed_credits(), 1.0);
     assert_eq!(source.terms[0].credits(), 1.0);
 }
+
+#[test]
+fn importing_multiple_terms_keeps_one_primary_in_each() {
+    let data = UserData {
+        plans: vec![primary("202710"), primary("202730"), primary("202710")],
+        ..Default::default()
+    };
+    let loaded = store::import_json(&store::export_json(&data, false));
+    assert!(loaded.plans[0].is_primary);
+    assert!(loaded.plans[1].is_primary);
+    assert!(!loaded.plans[2].is_primary);
+    let draft = new_degree_plan_draft_at("Plan", None, &loaded.plans, 0.0, |_| None);
+    assert_eq!(draft.terms.len(), 2);
+    assert_eq!(draft.terms[0].courses.len(), 1);
+    assert_eq!(draft.terms[1].courses.len(), 1);
+}

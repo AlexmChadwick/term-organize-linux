@@ -416,6 +416,8 @@ mod tests {
         });
         let schedule = data.create_plan("My Schedule", "209930");
         data.add_course(CourseKey::parse("CS 3000").unwrap(), schedule.id);
+        let summer = data.create_plan("Summer", "209940");
+        data.add_course(CourseKey::parse("CS 3650").unwrap(), summer.id);
         store::save_user(&dir, &data).unwrap();
         let requirements = ProgramRequirements {
             year: CatalogYear::new(2026),
@@ -457,6 +459,7 @@ mod tests {
         let before = std::fs::read(store::user_path()).unwrap();
         let dialog = open();
         assert!(preview(&dialog).contains("Spring 2099 · 4 credits"));
+        assert!(preview(&dialog).contains("Summer Session A 2099 · 4 credits"));
         assert!(preview(&dialog).contains("CS 3000"));
         find_named(dialog.upcast_ref(), "plan-cancel")
             .unwrap()
@@ -499,6 +502,7 @@ mod tests {
         assert_eq!(copy.program.as_deref(), Some("CUSTOM"));
         assert_eq!(copy.completed_credits(), 1.0);
         assert_eq!(copy.terms[0].courses[0].label, "CS 3000");
+        assert_eq!(copy.terms[1].courses[0].label, "CS 3650");
         assert_eq!(
             std::fs::read(requirements_dir().join(format!("{}.json", copy.id))).unwrap(),
             serde_json::to_vec(&requirements).unwrap()

@@ -131,15 +131,12 @@ pub fn strip_watch_checks(item: &mut WatchItem) {
     item.last_waitlist_remaining = 0;
 }
 
+/// My Schedule belongs to a term. Keep the first primary in each term.
 pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
-    let mut seen = false;
-    for plan in plans.iter_mut() {
-        if plan.is_primary {
-            if seen {
-                plan.is_primary = false;
-            } else {
-                seen = true;
-            }
+    let mut terms = HashSet::new();
+    for plan in plans {
+        if plan.is_primary && !terms.insert(plan.term_code.as_str()) {
+            plan.is_primary = false;
         }
     }
 }
