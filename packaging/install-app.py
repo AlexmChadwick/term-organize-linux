@@ -8,6 +8,11 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+SNAPSHOTS = (
+    Path("data/catalog/term-202710.catalog"),
+    Path("data/catalog/term-202730.catalog"),
+)
+
 
 def build():
     # Cargo reports fresh artifacts too, with paths into either the registry or
@@ -89,6 +94,11 @@ def copy_file(source, destination, mode="644"):
 
 
 def install(prefix):
+    # A partial source tree must fail before building or changing the prefix.
+    for snapshot in SNAPSHOTS:
+        if not snapshot.is_file() or not snapshot.stat().st_size:
+            sys.exit(f"Missing or empty bundled catalog: {snapshot}")
+
     binary, manifests = build()
     notices = sorted(crate_notice(path) for path in manifests)
     data = prefix / "share/termorganize"
@@ -107,7 +117,7 @@ def install(prefix):
     catalog = data / "catalog"
     catalog.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=catalog) as tmp:
-        for snapshot in Path("data/catalog").glob("term-*.catalog"):
+        for snapshot in SNAPSHOTS:
             staged = Path(tmp) / snapshot.name
             copy_file(snapshot, staged)
             try:

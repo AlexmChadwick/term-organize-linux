@@ -95,7 +95,36 @@ def stage(prefix):
     return prefix / "share/termorganize"
 
 
+def check_incomplete_source(tmp):
+    source = tmp / "partial"
+    catalog = source / "data/catalog"
+    catalog.mkdir(parents=True)
+    prefix = tmp / "incomplete-install"
+    installer = Path("packaging/install-app.py").resolve()
+    fall, spring = "term-202710.catalog", "term-202730.catalog"
+
+    def expect_failure(invalid):
+        result = subprocess.run(
+            [sys.executable, installer, prefix], cwd=source, capture_output=True, text=True
+        )
+        assert result.returncode != 0, invalid
+        expected = f"Missing or empty bundled catalog: data/catalog/{invalid}"
+        assert expected in result.stderr, result.stderr
+        assert not prefix.exists(), "Incomplete source changed the install prefix"
+
+    expect_failure(fall)
+    (catalog / spring).symlink_to(Path("data/catalog", spring).resolve())
+    expect_failure(fall)
+    (catalog / spring).unlink()
+    (catalog / fall).symlink_to(Path("data/catalog", fall).resolve())
+    expect_failure(spring)
+    (catalog / spring).touch()
+    expect_failure(spring)
+    print("Rejected incomplete sources, an empty directory and an empty snapshot")
+
+
 def check_install(tmp):
+    check_incomplete_source(tmp)
     expected = inventory()
     native = tmp / "home/.local"
     reference = None
