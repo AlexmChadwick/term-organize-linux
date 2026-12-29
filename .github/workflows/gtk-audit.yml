@@ -36,3 +36,39 @@ jobs:
       - name: Clean
         if: always()
         run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: /tmp/verify-target
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      XDG_CACHE_HOME: /tmp/verify-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: System libraries
+        run: |
+          sudo mkdir -p /workspace
+          sudo touch /workspace/.native-build.lock
+          sudo chown "$USER" /workspace/.native-build.lock
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils xvfb dbus
+      - name: Check all targets, tests, Clippy and desktop regressions
+        shell: flock /workspace/.native-build.lock bash -e {0}
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked --workspace --all-targets
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          GTK_A11Y=test GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p termorganize -- --ignored --test-threads=1
+      - name: Exercise the two opt-in HTTP checks
+        if: always()
+        shell: flock /workspace/.native-build.lock bash -e {0}
+        run: cargo test --locked -p termorganize-core --lib -- --ignored --test-threads=1
+      - name: Clean
+        if: always()
+        run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core -p term-organize-mcp

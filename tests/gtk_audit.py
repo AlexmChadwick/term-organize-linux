@@ -112,6 +112,8 @@ def audit(executable, folder):
         assert app and reader.poll() is None, "Missing application or screen reader"
         settle(1)
         inspect(app, viewer, "Welcome")
+        keys("Tab")
+        inspect(app, viewer, "Welcome Tab", False)
         keys("Escape")
         settle(1)
         for index, view in enumerate(("Search", "Subjects", "Saved", "Professors", "Rooms",
@@ -123,14 +125,18 @@ def audit(executable, folder):
             inspect(app, viewer, view + " Tab", False)
             keys("shift+Tab")
             if index in (3, 4):
-                keys("ctrl+3" if index == 3 else "ctrl+4")
-                if index == 4:
+                keys(f"ctrl+{index}")
+                target = inspect(app, viewer, view + " before activation", False)
+                if index == 4 or "list: Saved courses" in target:
                     keys("Tab")
                 keys("Return")
                 settle(1)
                 inspect(app, viewer, view + " detail")
                 if app.childCount > 1:
+                    keys("Tab")
+                    inspect(app, viewer, view + " detail Tab", False)
                     keys("alt+F4")
+                    settle(1)
             if index == 5:
                 keys("ctrl+5", "Tab", "Down")
                 inspect(app, viewer, "Room results", False)
@@ -139,9 +145,21 @@ def audit(executable, folder):
                 inspect(app, viewer, "Schedule preview")
         keys("ctrl+comma")
         inspect(app, viewer, "Preferences")
+        for _ in range(4):
+            keys("Tab")
+            inspect(app, viewer, "Preferences Tab", False)
         keys("alt+F4")
         action("about")
         inspect(app, viewer, "About")
+        keys("alt+F4")
+        for key, title in (("ctrl+o", "PDF import"), ("ctrl+e", "Export"), ("ctrl+p", "Print")):
+            keys(key)
+            settle(1)
+            inspect(app, viewer, title)
+            keys("Tab")
+            inspect(app, viewer, title + " Tab", False)
+            keys("Escape")
+            settle(1)
         assert reader.poll() is None
     finally:
         stop(reader)
@@ -150,9 +168,8 @@ def audit(executable, folder):
             lines = log.read_text(errors="replace").splitlines()
             print("Orca log lines", len(lines))
             for line in lines:
-                if "SPEECH OUTPUT" in line or "SPEECH:" in line:
-                    print(line[:220])
-            print("End of Orca log", [line[:150] for line in lines[-5:]])
+                if "SPEECH OUTPUT" in line:
+                    print(line.split(" {")[0][:220])
 
 
 with tempfile.TemporaryDirectory() as tmp:
