@@ -199,7 +199,11 @@ pub(super) fn save_notice(state: &State, message: &str, priority: adw::ToastPrio
         gtk::AccessibleAnnouncementPriority::Medium
     };
     if let Some(window) = preferences(state) {
-        window.announce(message, announcement);
+        // Announcing on the window itself crashes GTK when no accessibility
+        // bus is running, so announce from the visible page widget instead.
+        if let Some(page) = window.visible_page() {
+            page.announce(message, announcement);
+        }
         window.add_toast(notice);
     } else if let Some(overlay) = active_overlay(state) {
         overlay.announce(message, announcement);
