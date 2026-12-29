@@ -680,6 +680,41 @@ fn coordinated_bands_inherit_avoidance_and_ignore_work_hours() {
 }
 
 #[test]
+fn denied_preferences_leave_time_bands_unchanged() {
+    let base = existing_survey();
+    let mut preferred = base.clone();
+    preferred.set_band(TimeBand::Night, TimePreference::Prefer);
+    for text in [
+        "I don't prefer nights",
+        "I do not prefer nights or evenings",
+        "I don’t really prefer nights, mornings and evenings",
+        "I never prefer nights",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text}, hybrid classes")).unwrap();
+        assert_eq!(draft.preferred_times, None, "{text}");
+        assert_eq!(draft.avoided_times, None, "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+        assert_eq!(draft.applied(&preferred), preferred, "{text}");
+    }
+    for text in [
+        "I prefer nights",
+        "I don't prefer mornings but prefer nights",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&base), preferred, "{text}");
+    }
+    assert_eq!(
+        interpret("I don't want nights")
+            .unwrap()
+            .applied(&preferred),
+        base
+    );
+}
+
+#[test]
 fn standalone_time_lists_and_explicit_cues_still_express_preferences() {
     use DraftTime::*;
     for text in [

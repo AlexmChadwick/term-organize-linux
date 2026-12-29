@@ -681,6 +681,9 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
 
 fn time_bands(text: &str, draft: &mut PreferencesDraft) {
     use DraftTime::*;
+    static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:not|never|\w+n['’]t)(?:\s+(?:really|particularly|especially))?$").unwrap()
+    });
     static BAND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"\b(?:(?:(avoid|no|not a|dislike|(?:don['’]t|do not) (?:want|like))",
@@ -707,6 +710,11 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
             phrases.next();
         }
         let before = text[..phrase.start()].trim_end_matches([' ', '\t']);
+        // "Don't prefer" denies a preference without asking to avoid the
+        // band. Discard the entire list, including any uncued later items.
+        if m.get(2).is_some() && NEGATED.is_match(before) {
+            continue;
+        }
         let after = text[end..].trim_start_matches([' ', '\t']);
         let standalone = (before.is_empty() || before.ends_with([',', ';', '.', '\n']))
             && (after.is_empty() || after.starts_with([',', ';', '.', '!', '\n']));
