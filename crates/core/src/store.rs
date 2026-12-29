@@ -20,7 +20,6 @@ use std::time::{Duration, SystemTime};
 
 pub const FLATPAK_APP_ID: &str = "org.termorganize.TermOrganize";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
-const STALE_LOCK: Duration = Duration::from_secs(30);
 
 pub fn flatpak_data_dir(home: &Path) -> PathBuf {
     home.join(".var/app")
@@ -538,41 +537,40 @@ fn bump_plan_revisions(data: &mut UserData, previous: &UserData) {
     data.plan_revisions = next;
 }
 
+/// Hold the same inode from the first read through publication. Closing the
+/// descriptor releases the lock, including when a writer exits unexpectedly.
 pub(crate) struct UserLock {
-    path: PathBuf,
+    _file: fs::File,
 }
 
 impl UserLock {
     pub(crate) fn acquire(dir: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let path = dir.join("user.json.lock");
+        Self::acquire_with_timeout(dir, LOCK_WAIT)
+    }
+
+    fn acquire_with_timeout(dir: &Path, limit: Duration) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("user.json.lock"))
+            .map_err(|e| e.to_string())?;
         let started = std::time::Instant::now();
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Self { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                        .is_some_and(|age| age > STALE_LOCK);
-                    if stale {
-                        fs::remove_file(&path).map_err(|error| error.to_string())?;
-                    } else if started.elapsed() > LOCK_WAIT {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
                         return Err("Timed out waiting for user.json.lock".into());
-                    } else {
-                        std::thread::sleep(Duration::from_millis(20));
                     }
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
             }
         }
-    }
-}
-
-impl Drop for UserLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -1921,6 +1919,35 @@ mod tests {
     }
 
     #[test]
+    fn aging_a_live_plan_lock_does_not_admit_a_second_writer() {
+        use crate::planfile::{create_plan, update_plan, PlanFileError};
+
+        let dir = temp_dir("aged-lock");
+        let created = create_plan(&dir, "Original", vec![]).unwrap();
+        let path = dir.join("user.json.lock");
+        let inode = fs::metadata(&path).unwrap().ino();
+        let saved = update_plan(&dir, created.plan.id, created.revision, |plan| {
+            set_mtime(&path, SystemTime::UNIX_EPOCH);
+            let error = UserLock::acquire_with_timeout(&dir, Duration::from_millis(25))
+                .err()
+                .expect("the active transaction must keep its lock");
+            assert!(error.contains("Timed out"));
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+            plan.name = "Saved".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert!(matches!(
+            update_plan(&dir, created.plan.id, created.revision, |_| Ok(())),
+            Err(PlanFileError::RevisionConflict { actual }) if actual == saved.revision
+        ));
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(names(&load_user_checked(&dir).unwrap()), ["Saved"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn save_replaces_both_files_without_modifying_existing_links() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("atomic");
@@ -2046,7 +2073,8 @@ mod tests {
         fs::create_dir(dir.join("user.json.bak")).unwrap();
         assert!(save_user(&dir, &UserData::default()).is_err());
         assert_eq!(fs::read(dir.join("user.json")).unwrap(), legacy);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(dir.join("user.json.lock").is_file());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::remove_dir_all(dir).unwrap();
     }
 
