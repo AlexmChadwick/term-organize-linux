@@ -35,6 +35,8 @@ mod accessibility;
 mod feedback;
 mod focus;
 mod gap;
+#[cfg(test)]
+mod gtk_tests;
 mod validation;
 use feedback::{chosen_path, error_notice, toast};
 pub(crate) use gap::index_for_code;
@@ -4589,6 +4591,40 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
     select_area(shell, area);
 }
 
+fn sync_folder_row(
+    initial: Option<&str>,
+    save: impl Fn(Option<String>) + 'static,
+) -> adw::EntryRow {
+    let row = adw::EntryRow::new();
+    row.set_title("Sync folder path");
+    accessibility::entry_label(&row, "Sync folder path");
+    row.set_text(initial.unwrap_or_default());
+
+    // Enter can be followed immediately by a focus change. Apply each edit once.
+    let last = RefCell::new(initial.map(str::to_owned));
+    let apply = Rc::new(move |row: &adw::EntryRow| {
+        let text = row.text();
+        let path = text.trim();
+        let next = (!path.is_empty()).then(|| path.to_owned());
+        if *last.borrow() != next {
+            last.replace(next.clone());
+            save(next);
+        }
+    });
+    row.connect_entry_activated({
+        let apply = apply.clone();
+        move |row| apply(row)
+    });
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(move |focus| {
+        if let Some(row) = focus.widget().and_downcast::<adw::EntryRow>() {
+            apply(&row);
+        }
+    });
+    row.add_controller(focus);
+    row
+}
+
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
     window.set_title(Some("Preferences"));
@@ -4750,28 +4786,20 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
         }
     });
     data_group.add(&sync_on);
-    let path_row = adw::EntryRow::new();
-    path_row.set_title("Sync folder path");
-    accessibility::entry_label(&path_row, "Sync folder path");
-    path_row.set_text(
-        &shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_path
-            .clone()
-            .unwrap_or_default(),
-    );
-    path_row.connect_changed({
+    let path = shell
+        .borrow()
+        .state
+        .borrow()
+        .data
+        .preferences
+        .folder_sync_path
+        .clone();
+    let path_row = sync_folder_row(path.as_deref(), {
         let shell = shell.clone();
-        move |row| {
-            let text = row.text().trim().to_string();
+        move |path| {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_path =
-                if text.is_empty() { None } else { Some(text) };
+            state.data.preferences.folder_sync_path = path;
             shell.persist(&mut state);
         }
     });

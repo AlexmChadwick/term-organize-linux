@@ -62,6 +62,8 @@ Shortcuts:
 
 Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove the limit. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
+In Preferences, press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type.
+
 ## Build, test, and run
 
 You need a C compiler (the catalog decoder compiles the vendored LZFSE sources), pkg-config, GTK 4.14, and libadwaita 1.5. The app crate enables those library versions with the `v4_14` and `v1_5` features. Rust 1.89 or newer is required (the locked `uuid` 1.28.0 declares `rust-version = "1.89.0"`). Continuous integration uses the stable toolchain.
