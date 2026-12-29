@@ -595,6 +595,58 @@ mod tests {
     }
 
     #[test]
+    fn repeated_semester_ids_cannot_be_imported_or_pulled() {
+        let dir = test_dir();
+        let folder = dir.join("shared");
+        let path = Some(folder.display().to_string());
+        let mut stamp = store::FileStamp::empty();
+        let (mut sync, mut local) =
+            store::FolderSync::configure(&dir, &stamp.baseline, true, path).unwrap();
+        local.preferences.selected_term_code = Some("202710".into());
+        let mut plan = DegreePlan::default();
+        for (season, year, title) in [
+            (PlanSeason::Fall, 2026, "First"),
+            (PlanSeason::Spring, 2027, "Second"),
+        ] {
+            let mut term = DegreePlanTerm::new(season, year);
+            term.courses.push(DegreePlanCourse::other(title, "", 4.0));
+            plan.terms.push(term);
+        }
+        local.add_degree_plan(plan);
+        for _ in 0..2 {
+            local.search_history.push("query".into());
+            assert_eq!(
+                save_changes(&dir, &mut local, &mut stamp, &mut sync),
+                Ok(None)
+            );
+        }
+        let files = ["user.json", "user.json.bak", "folder-sync.json"];
+        let read_files = || files.map(|name| fs::read(dir.join(name)).unwrap());
+        let original = read_files();
+        let shared = folder.join("user.json");
+        let valid: serde_json::Value = serde_json::from_slice(&fs::read(&shared).unwrap()).unwrap();
+        let first = valid["degreePlans"][0]["terms"][0]["id"].clone();
+        for id in [first, Uuid::nil().to_string().into()] {
+            let mut repeated = valid.clone();
+            repeated["degreePlans"][0]["terms"][1]["id"] = id;
+            fs::write(&shared, repeated.to_string()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&shared)
+                .unwrap()
+                .set_modified(stamp.mtime.unwrap() + Duration::from_secs(10))
+                .unwrap();
+            let file = gio::File::for_path(&shared);
+            assert_eq!(read_import(&file, &local.preferences), Err(INVALID_IMPORT));
+            let (loaded, _, _, warning) = load_startup(&dir, "202710", &[]);
+            assert!(warning.unwrap().contains("Cannot load folder"));
+            assert_eq!(loaded, local);
+            assert_eq!(read_files(), original);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unreadable_non_utf8_and_incomplete_imports_preserve_existing_data() {
         let dir = test_dir();
         let mut local = UserData::default();

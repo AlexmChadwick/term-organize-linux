@@ -18,6 +18,7 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 pub const FLATPAK_APP_ID: &str = "org.termorganize.TermOrganize";
@@ -60,13 +61,52 @@ fn user_file_mtime(dir: &Path) -> Option<SystemTime> {
         .ok()
 }
 
+/// The directory this process loads from, saves to and monitors.
+///
+/// Chosen once. Resolving it again could switch to the other build's directory
+/// as soon as its file became newer.
 pub fn data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("TERMORGANIZE_DATA") {
-        return PathBuf::from(dir);
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Ok(dir) = std::env::var("TERMORGANIZE_DATA") {
+            return PathBuf::from(dir);
+        }
+        resolve_data_dir(
+            env_path("HOME").as_deref(),
+            env_path("XDG_DATA_HOME").as_deref(),
+        )
+    })
+    .clone()
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from)
+}
+
+/// Every directory a native or Flatpak build can use for local data. These
+/// files hold student details, so none of them can be a sync folder.
+fn local_storage_dirs() -> Vec<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with_borrow(Clone::clone) {
+        return storage_dirs(Some(&home), &[]);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-    resolve_data_dir(home.as_deref(), xdg.as_deref())
+    let xdg = ["XDG_DATA_HOME", "HOST_XDG_DATA_HOME"].map(env_path);
+    storage_dirs(
+        env_path("HOME").as_deref(),
+        &xdg.into_iter().flatten().collect::<Vec<_>>(),
+    )
+}
+
+fn storage_dirs(home: Option<&Path>, xdg: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = xdg
+        .iter()
+        .map(|dir| native_data_dir(None, Some(dir)))
+        .collect();
+    if let Some(home) = home {
+        dirs.push(native_data_dir(Some(home), None));
+        dirs.push(flatpak_data_dir(home));
+    }
+    dirs
 }
 
 pub fn user_path() -> PathBuf {
@@ -395,6 +435,7 @@ thread_local! {
     static FAIL_PRIMARY_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PRIMARY_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PRIMARY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Debug)]
@@ -441,7 +482,7 @@ impl StagedFile {
             .open(&path)?;
         let staged = Self { path };
         #[cfg(test)]
-        if name == "user.json" && FAIL_PRIMARY_STAGE.replace(false) {
+        if (name == "user.json" || name == EXPORT_STAGE) && FAIL_PRIMARY_STAGE.replace(false) {
             file.write_all(&bytes[..bytes.len() / 2])?;
             return Err(io::Error::other("injected partial write"));
         }
@@ -471,6 +512,29 @@ impl Drop for StagedFile {
 
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Published> {
     StagedFile::write(dir, name, bytes)?.publish(dir, name)
+}
+
+const EXPORT_STAGE: &str = "termorganize-export";
+
+/// Replace an export atomically with a file only this account can read.
+/// A link keeps pointing at its target, and a failure keeps the old export.
+pub fn write_private_export(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let target = match fs::canonicalize(path) {
+        Ok(target) if !target.is_file() => {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error),
+    };
+    let dir = match target.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let mut staged = StagedFile::write(dir, EXPORT_STAGE, bytes)?;
+    fs::rename(&staged.path, &target)?;
+    staged.path.clear();
+    Ok(())
 }
 
 fn publish_with_backup(
@@ -676,6 +740,9 @@ pub fn keep_one_primary(data: &mut UserData) {
 
 pub fn export_json(data: &UserData, include_student: bool) -> String {
     let mut copy = data.clone();
+    // A folder path can name the student, and it only applies to this device.
+    copy.preferences.folder_sync_enabled = false;
+    copy.preferences.folder_sync_path = None;
     if !include_student {
         for plan in &mut copy.degree_plans {
             strip_device_fields(plan);
@@ -711,6 +778,11 @@ fn validate_row_ids(input: &Value, data: &UserData) -> Result<(), String> {
     // A degree row can be edited by ID alone, even across plans.
     let mut degree_ids = HashSet::new();
     for plan in &data.degree_plans {
+        // Edits find a semester by ID within its plan.
+        let mut term_ids = HashSet::new();
+        if !(plan.terms.iter()).all(|term| !term.id.is_nil() && term_ids.insert(term.id)) {
+            return Err("Empty or duplicate semester ID".into());
+        }
         let planned = plan.terms.iter().flat_map(|term| &term.courses);
         for row in plan.completed.iter().chain(planned) {
             if row.id.is_nil() || !degree_ids.insert(row.id) {
@@ -857,10 +929,15 @@ impl LockedFolder {
         fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let local = fs::metadata(local_dir).map_err(|e| e.to_string())?;
+        let others = local_storage_dirs();
         let lock = fs::File::open(dir).map_err(|e| e.to_string())?;
         let folder = lock.metadata().map_err(|e| e.to_string())?;
         let directory = (folder.dev(), folder.ino());
-        if directory == (local.dev(), local.ino()) {
+        let reserved = others.iter().filter_map(|dir| fs::metadata(dir).ok());
+        if std::iter::once(local)
+            .chain(reserved)
+            .any(|meta| directory == (meta.dev(), meta.ino()))
+        {
             return Err("Choose a sync folder separate from the local data directory".into());
         }
         // Lock the directory, since replacing user.json changes its inode.
@@ -1644,6 +1721,117 @@ mod tests {
                 assert_eq!(import_folder_json(&text, &local), local);
             }
         }
+    }
+
+    #[test]
+    fn neither_native_nor_flatpak_storage_can_be_the_sync_folder() {
+        let home = temp_dir("storage-alias");
+        TEST_HOME.set(Some(home.clone()));
+        let native = native_data_dir(Some(&home), None);
+        let flatpak = flatpak_data_dir(&home);
+        let alias = home.join("alias");
+        for (local_dir, other) in [(&native, &flatpak), (&flatpak, &native)] {
+            for populated in [false, true] {
+                let _ = fs::remove_dir_all(&native);
+                let _ = fs::remove_dir_all(&flatpak);
+                let _ = fs::remove_file(&alias);
+                let mut data = UserData::default();
+                data.add_degree_plan(student_plan("Mine", Some(("NAME_MARKER", "ID_MARKER"))));
+                data.preferences.folder_sync_enabled = true;
+                save_user(local_dir, &data).unwrap();
+                let time = file_mtime(&local_dir.join("user.json")).unwrap();
+                if populated {
+                    save_user(other, &UserData::default()).unwrap();
+                    set_mtime(&other.join("user.json"), time + Duration::from_secs(10));
+                }
+                let read = |dir: &Path| fs::read(dir.join("user.json")).ok();
+                let before = (read(local_dir), read(other));
+                fs::create_dir_all(other).unwrap();
+                std::os::unix::fs::symlink(other, &alias).unwrap();
+                for path in [other, &alias] {
+                    data.preferences.folder_sync_path = Some(path.display().to_string());
+                    for enabled in [false, true] {
+                        let error = FolderSync::configure(
+                            local_dir,
+                            &UserData::default(),
+                            enabled,
+                            data.preferences.folder_sync_path.clone(),
+                        )
+                        .unwrap_err();
+                        assert!(error.contains("separate"), "{error}");
+                    }
+                    let mut sync = FolderSync::default();
+                    let stamp = read_stamp(local_dir);
+                    assert!(sync.pull(local_dir, &data, &stamp).is_err());
+                    assert!(sync
+                        .push(local_dir, &data)
+                        .unwrap_err()
+                        .contains("separate"));
+                    assert_eq!((read(local_dir), read(other)), before);
+                }
+            }
+        }
+        TEST_HOME.set(None);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn exports_clear_the_sync_folder_and_keep_local_settings() {
+        let mut data = UserData::default();
+        data.add_degree_plan(student_plan("Plan", Some(("NAME_MARKER", "ID_MARKER"))));
+        data.degree_plans[0].imported_from = Some("PDF_MARKER.pdf".into());
+        data.preferences.folder_sync_path = Some("/home/PATH_NAME/StudentID_PATH_ID".into());
+        for enabled in [false, true] {
+            data.preferences.folder_sync_enabled = enabled;
+            let original = data.clone();
+            for include in [false, true] {
+                let text = export_json(&data, include);
+                for marker in ["PATH_NAME", "PATH_ID", "folderSyncPath"] {
+                    assert!(!text.contains(marker), "{marker}");
+                }
+                for marker in ["NAME_MARKER", "ID_MARKER", "PDF_MARKER"] {
+                    assert_eq!(text.contains(marker), include, "{marker}");
+                }
+                let shared = import_snapshot(&text).unwrap().preferences;
+                assert!(!shared.folder_sync_enabled);
+                assert_eq!(data, original);
+            }
+        }
+    }
+
+    #[test]
+    fn exports_are_private_and_a_failed_write_keeps_the_previous_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("private-export");
+        let path = dir.join("plan.pdf");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        write_private_export(&path, b"first").unwrap();
+        assert_eq!(
+            (mode(&path), fs::read(&path).unwrap()),
+            (0o600, b"first".into())
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        FAIL_PRIMARY_STAGE.set(true);
+        assert!(write_private_export(&path, b"partial").is_err());
+        assert_eq!(
+            (mode(&path), fs::read(&path).unwrap()),
+            (0o644, b"first".into())
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let link = dir.join("link.pdf");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        write_private_export(&link, b"second").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            (mode(&path), fs::read(&path).unwrap()),
+            (0o600, b"second".into())
+        );
+        assert!(write_private_export(&dir, b"directory").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

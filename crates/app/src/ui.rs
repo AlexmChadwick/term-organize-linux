@@ -4915,11 +4915,14 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
             Ok(Some(file)) => {
                 let saved = file
                     .path()
-                    .is_some_and(|path| std::fs::write(path, bytes).is_ok());
+                    .is_some_and(|path| store::write_private_export(&path, &bytes).is_ok());
                 if saved {
                     save_notice(&state, &message, adw::ToastPriority::Normal);
                 } else {
-                    save_error(&state, "Cannot save the export. Choose a writable file.");
+                    save_error(
+                        &state,
+                        "Cannot save the export. Choose a file in a writable folder.",
+                    );
                 }
             }
             Ok(None) => {}
