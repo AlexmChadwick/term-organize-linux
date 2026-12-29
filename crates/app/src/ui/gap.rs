@@ -786,6 +786,9 @@ fn render_missing_course(
     let bar = wrapping_box();
     let save = gtk::Button::with_label("Save");
     accessibility::label(&save, &format!("Save {key}"));
+    if !preview {
+        focus::mark(&save, "course-save");
+    }
     save.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();

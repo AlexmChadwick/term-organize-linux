@@ -116,6 +116,37 @@ fn detail_notices_follow_focus_and_survive_page_replacement() {
     course.window.destroy();
 }
 
+#[gtk::test]
+#[ignore = "requires a display"]
+fn course_refresh_keeps_the_current_action_in_the_detail_window() {
+    adw::init().unwrap();
+    let actions = || {
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let save = gtk::Button::with_label("Save");
+        let add = gtk::Button::with_label("Add to schedule");
+        focus::mark(&save, "course-save");
+        focus::mark(&add, "course-add");
+        page.append(&save);
+        page.append(&add);
+        (page, save, add)
+    };
+    let (page, save, add) = actions();
+    let detail = feedback::DetailWindow::new(adw::Window::new(), &page);
+    activate(&detail.window);
+    assert!(save.grab_focus());
+    assert!(page.child_focus(gtk::DirectionType::TabForward));
+    assert!(add.has_focus());
+
+    let (updated, _, new_add) = actions();
+    focus::replace_detail_page(&detail, updated.upcast_ref());
+    assert!(new_add.has_focus());
+    let (changed, fallback, removed) = actions();
+    changed.remove(&removed);
+    focus::replace_detail_page(&detail, changed.upcast_ref());
+    assert!(fallback.has_focus());
+    detail.window.destroy();
+}
+
 fn assert_label(widget: &impl IsA<gtk::Accessible>, expected: &std::ffi::CStr) {
     // SAFETY: GTK's variadic test helper takes a C string for Label and
     // returns either null on a match or an owned diagnostic string.

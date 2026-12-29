@@ -130,13 +130,17 @@ pub(super) struct Focus {
 
 impl Focus {
     pub(super) fn capture(shell: &Shell) -> Option<Self> {
-        let mut widget = gtk::prelude::RootExt::focus(&shell.window)?;
-        if !widget.is_ancestor(&shell.content) {
+        let widget = gtk::prelude::RootExt::focus(&shell.window)?;
+        Self::capture_in(widget, shell.content.upcast_ref())
+    }
+
+    fn capture_in(mut widget: gtk::Widget, content: &gtk::Widget) -> Option<Self> {
+        if !widget.is_ancestor(content) {
             return None;
         }
         let mut target = None;
         let mut row = None;
-        while widget != shell.content {
+        while &widget != content {
             let name = widget.widget_name();
             if target.is_none() && (name.starts_with("to-focus-") || widget.is::<gtk::ListView>()) {
                 target = Some((name.to_string(), widget.clone()));
@@ -155,7 +159,7 @@ impl Focus {
             .map(|entry| Selection::new(entry.position(), entry.selection_bounds()));
         let item = target.downcast_ref::<gtk::ListView>().and_then(selected_id);
         let course = if name == "section-results" {
-            find_named(shell.content.upcast_ref(), "course-results")
+            find_named(content, "course-results")
                 .and_then(|list| list.downcast::<gtk::ListView>().ok())
                 .and_then(|list| selected_id(&list))
         } else {
@@ -171,6 +175,10 @@ impl Focus {
     }
 
     pub(super) fn restore(self, page: &gtk::Widget, area: i32) {
+        self.restore_or(page, primary(area));
+    }
+
+    fn restore_or(self, page: &gtk::Widget, fallback: &str) {
         // Restoring the course recreates its section list. Resolve the section
         // only after that change, and never reuse an index for a different CRN.
         if let Some(id) = self.course {
@@ -195,7 +203,7 @@ impl Focus {
                     .map(|row| row.upcast());
             }
         }
-        let Some(widget) = target.or_else(|| find_named(page, primary(area))) else {
+        let Some(widget) = target.or_else(|| find_named(page, fallback)) else {
             return;
         };
         if widget.grab_focus() {
@@ -205,6 +213,17 @@ impl Focus {
                 entry.select_region(selection.anchor, selection.caret);
             }
         }
+    }
+}
+
+// Banner can finish loading while the user is tabbing through the detail
+// window. Preserve that window's action or section without presenting it.
+pub(super) fn replace_detail_page(detail: &feedback::DetailWindow, page: &gtk::Widget) {
+    let focus = gtk::prelude::RootExt::focus(&detail.window)
+        .and_then(|widget| Focus::capture_in(widget, &detail.overlay.child()?));
+    detail.overlay.set_child(Some(page));
+    if let Some(focus) = focus {
+        focus.restore_or(page, "to-focus-course-save");
     }
 }
 

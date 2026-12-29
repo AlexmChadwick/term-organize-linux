@@ -1359,6 +1359,11 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     });
     let add = gtk::Button::with_label("Add to schedule");
     accessibility::label(&add, &format!("Add {key} to schedule"));
+    if !preview {
+        focus::mark(&save, "course-save");
+        focus::mark(&add, "course-add");
+        focus::mark(&refresh_sections, "course-refresh");
+    }
     add.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
@@ -1711,11 +1716,13 @@ fn fill_section_details(
     buttons.set_margin_start(12);
     buttons.set_margin_bottom(8);
     let copy = gtk::Button::with_label("Copy CRN");
+    focus::mark(&copy, &format!("copy-{}", section.crn));
     accessibility::label(&copy, &format!("Copy CRN {}", section.crn));
     let crn = line.section.crn.clone();
     let shell_copy = shell.clone();
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
+    focus::mark(&watch, &format!("watch-section-{}", section.crn));
     accessibility::label(&watch, &format!("Watch CRN {}", section.crn));
     let shell_watch = shell.clone();
     let section = line.section.clone();
@@ -5582,7 +5589,7 @@ fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         clamp.set_tightening_threshold(480);
         clamp.set_vexpand(true);
         clamp.set_child(Some(&page));
-        detail.overlay.set_child(Some(&clamp));
+        focus::replace_detail_page(&detail, clamp.upcast_ref());
     }
 }
 
