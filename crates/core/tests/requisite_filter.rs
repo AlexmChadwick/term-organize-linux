@@ -78,6 +78,7 @@ fn none_is_a_loaded_course_with_the_requisite_omitted() {
             coreq.clone(),
             test_only.clone(),
             unknown.clone(),
+            empty_group.clone(),
         ],
         sections: vec![
             section("10001", &open),
@@ -85,6 +86,7 @@ fn none_is_a_loaded_course_with_the_requisite_omitted() {
             section("10003", &coreq),
             section("10004", &test_only),
             section("10005", &unknown),
+            section("10006", &empty_group),
         ],
         subjects: vec![],
         attributes: vec![],
@@ -118,7 +120,7 @@ fn none_is_a_loaded_course_with_the_requisite_omitted() {
     let untouched = search::search(&query(SearchFilters::default()), &index);
     assert_eq!(
         codes(&untouched),
-        vec!["CS 1100", "CS 1800", "CS 2500", "CS 2501", "CS 9999"]
+        vec!["CS 1000", "CS 1100", "CS 1800", "CS 2500", "CS 2501", "CS 9999"]
     );
 }
 

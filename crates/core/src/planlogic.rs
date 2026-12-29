@@ -173,6 +173,9 @@ fn unmet(requisite: &Requisite, covered: &HashSet<CourseKey>) -> Option<String> 
                 )),
             }
         }
+        // An explicit empty choice is unmet, but supplies no names to join.
+        // Keep it visible even when it is one part of a larger requirement.
+        Requisite::Or(items) if items.is_empty() => Some("an unspecified course".into()),
         Requisite::Or(items) => {
             if items.iter().any(|i| unmet(i, covered).is_none()) {
                 return None;

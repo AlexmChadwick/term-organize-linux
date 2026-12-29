@@ -2815,6 +2815,13 @@ struct DegreeSnap {
     catalog_path: String,
 }
 
+fn corequisite_warning(key: &CourseKey, term: &DegreePlanTerm, text: &str) -> String {
+    format!(
+        "{key} in {} needs {text} to meet its corequisites",
+        term.short_name()
+    )
+}
+
 fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
     let shell_ref = shell.borrow();
     let state = shell_ref.state.borrow();
@@ -2880,11 +2887,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
                 Some(&coreqs),
                 &equivalences,
             ) {
-                checks.push(format!(
-                    "{} in {} needs {text} as a corequisite",
-                    key,
-                    term.short_name()
-                ));
+                checks.push(corequisite_warning(key, term, &text));
             }
         }
     }
@@ -5659,6 +5662,43 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod degree_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_corequisite_choices_have_readable_warnings_alone_and_in_a_group() {
+        let term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+        let plan = DegreePlan {
+            terms: vec![term.clone()],
+            ..DegreePlan::default()
+        };
+        let key = CourseKey::parse("CS 3000").unwrap();
+        for (coreqs, expected) in [
+            (json!({"or":[]}),
+             "CS 3000 in Spring 2027 needs an unspecified course to meet its corequisites"),
+            (json!({"and":[{"s":"CS","n":"3001"},{"or":[]}]}),
+             "CS 3000 in Spring 2027 needs CS 3001 and an unspecified course to meet its corequisites"),
+        ] {
+            let index = CatalogIndex::build(serde_json::from_value(json!({
+                "version": 1, "term": {"code":"202730","bannerDescription":"Spring 2027"},
+                "subjects": [], "sections": [], "campuses": [], "attributes": [],
+                "courses": [{"subject":"CS","number":"3000","title":"Project",
+                             "detailsLoaded":true,"coreqs":coreqs}]
+            })).unwrap());
+            assert!(!index.course(&key).unwrap().has_no_corequisites());
+            let status = planlogic::corequisite_status(
+                &key, 0, &plan, Some(&index), None, &CourseEquivalences::none()
+            );
+            let PrereqStatus::Missing(text) = status else {
+                panic!("expected an unmet corequisite");
+            };
+            assert_eq!(corequisite_warning(&key, &term, &text), expected);
+        }
+    }
 }
 
 #[cfg(test)]
