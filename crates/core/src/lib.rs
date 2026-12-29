@@ -36,6 +36,7 @@ pub mod planlogic;
 pub mod professors;
 pub mod program_catalog;
 pub mod program_parser;
+pub mod program_setup;
 pub mod reorder;
 pub mod reorganize;
 pub mod rooms;
