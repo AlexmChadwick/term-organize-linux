@@ -1,7 +1,7 @@
 //! Variable-credit courses keep Banner's low and high. Each degree-plan row
-//! and each schedule row stores its own chosen value. Hours, sync, and a
-//! catalog refresh use that value: a missing choice becomes the default, and
-//! a saved choice is clamped into a new range.
+//! and each schedule row stores its own chosen value. A missing schedule
+//! choice stays unset and uses the course default for that term when read.
+//! A catalog refresh clamps a saved choice into the new range.
 
 use std::collections::{HashMap, HashSet};
 use termorganize_core::catalog::{self, BannerSection};
@@ -297,7 +297,8 @@ fn schedule_and_degree_rows_keep_each_copy_in_sync() {
 #[test]
 fn a_schedule_draft_copies_each_rows_credits_and_does_not_merge() {
     let rows = vec![schedule_row(Some(2.0), None), schedule_row(Some(6.0), None)];
-    let draft = planlogic::new_degree_plan_draft("Plan", None, &[schedule(rows, true)], 2026, 10);
+    let draft =
+        planlogic::new_degree_plan_draft("Plan", None, &[schedule(rows, true)], &[], 2026, 10);
     assert_eq!(draft.terms.len(), 1);
     assert_eq!(draft.terms[0].courses.len(), 2);
     assert!((draft.terms[0].courses[0].credits - 2.0).abs() < 1e-9);
@@ -306,12 +307,12 @@ fn a_schedule_draft_copies_each_rows_credits_and_does_not_merge() {
     assert!(draft.terms[0].courses[1].crn.is_none());
 }
 
-fn fall_index(courses: Vec<Course>) -> CatalogIndex {
+fn term_index(code: &str, courses: Vec<Course>) -> CatalogIndex {
     CatalogIndex::build(TermCatalog {
         version: 1,
         term: Term {
-            code: "202710".into(),
-            banner_description: "Fall 2026".into(),
+            code: code.into(),
+            banner_description: String::new(),
         },
         generated_at: 0.0,
         sections_updated_at: 0.0,
@@ -324,8 +325,53 @@ fn fall_index(courses: Vec<Course>) -> CatalogIndex {
 }
 
 #[test]
+fn draft_uses_the_term_default_after_refresh_without_saving_it() {
+    let fall = term_index("202710", vec![readings(1.0, 3.0, None)]);
+    let spring = term_index("202730", vec![readings(1.0, 3.0, Some(2.0))]);
+    let mut data = UserData::default();
+    data.plans.push(schedule(
+        vec![schedule_row(None, None), schedule_row(Some(3.0), None)],
+        true,
+    ));
+    let mut next = schedule(vec![schedule_row(None, None)], true);
+    next.term_code = "202730".into();
+    data.plans.push(next);
+
+    planlogic::clamp_saved_credits(&mut data, &fall);
+    planlogic::clamp_saved_credits(&mut data, &spring);
+    let draft =
+        planlogic::new_degree_plan_draft("Draft", None, &data.plans, &[spring, fall], 2026, 10);
+    assert_eq!(draft.terms[0].courses[0].credits, 1.0);
+    assert_eq!(draft.terms[0].courses[1].credits, 3.0);
+    assert_eq!(draft.terms[1].courses[0].credits, 2.0);
+    assert_eq!(data.plans[0].courses[0].credits, None);
+    assert_eq!(data.plans[1].courses[0].credits, None);
+}
+
+#[test]
+fn draft_falls_back_to_four_only_for_new_unlisted_rows_without_a_choice() {
+    let source = plan_with(vec![degree_row(2.0, None)]);
+    let mut unlisted = schedule_row(None, None);
+    unlisted.key = CourseKey::parse("CS 3000").unwrap();
+    let fall = schedule(vec![schedule_row(None, None), unlisted], true);
+    let mut spring = schedule(
+        vec![schedule_row(None, None), schedule_row(Some(3.0), None)],
+        true,
+    );
+    spring.term_code = "202730".into();
+    let index = term_index("202710", vec![readings(1.0, 3.0, None)]);
+    let plans = [fall, spring];
+    let draft =
+        planlogic::new_degree_plan_draft("Draft", Some(&source), &plans, &[index], 2026, 10);
+    assert_eq!(draft.terms[0].courses[0].credits, 2.0);
+    assert_eq!(draft.terms[0].courses[1].credits, 4.0);
+    assert_eq!(draft.terms[1].courses[0].credits, 4.0);
+    assert_eq!(draft.terms[1].courses[1].credits, 3.0);
+}
+
+#[test]
 fn schedule_totals_use_the_chosen_value() {
-    let index = fall_index(vec![readings(1.0, 8.0, Some(4.0))]);
+    let index = term_index("202710", vec![readings(1.0, 8.0, Some(4.0))]);
     let plan = schedule(
         vec![
             schedule_row(Some(8.0), None),
@@ -380,7 +426,7 @@ fn old_files_leave_missing_choices_unset_and_a_refresh_clamps_a_saved_choice() {
 
     let widened = readings(2.0, 6.0, Some(4.0));
     let algorithms = fixed("3000", 4.0);
-    let index = fall_index(vec![widened, algorithms]);
+    let index = term_index("202710", vec![widened, algorithms]);
     planlogic::clamp_saved_credits(&mut data, &index);
 
     assert_eq!(data.plans[0].courses[0].credits, None);
@@ -414,7 +460,7 @@ fn switching_terms_leaves_other_semesters_and_completed_credits_alone() {
     spring.term_code = "202730".into();
     data.plans = vec![fall, spring.clone()];
 
-    let index = fall_index(vec![readings(0.0, 3.0, Some(2.0))]);
+    let index = term_index("202710", vec![readings(0.0, 3.0, Some(2.0))]);
     planlogic::clamp_saved_credits(&mut data, &index);
     assert_eq!(data.plans[0].courses[0].credits, Some(3.0));
     assert_eq!(data.plans[0].courses[1].credits, Some(0.0));

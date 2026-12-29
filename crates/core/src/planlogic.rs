@@ -451,10 +451,13 @@ fn split_offered(
     (offered, unavailable)
 }
 
+/// Copy primary schedules into a draft. New rows without a saved choice use
+/// the course default for the schedule's exact term, or 4 credits if unlisted.
 pub fn new_degree_plan_draft(
     name: &str,
     source: Option<&DegreePlan>,
     schedule_plans: &[SchedulePlan],
+    catalogs: &[CatalogIndex],
     now_year: i32,
     now_month: u32,
 ) -> DegreePlan {
@@ -545,6 +548,9 @@ pub fn new_degree_plan_draft(
             draft.terms.push(DegreePlanTerm::new(season, year));
             draft.terms.len() - 1
         };
+        let index = catalogs
+            .iter()
+            .find(|index| index.catalog.term.code == plan.term_code);
         let mut claimed = HashSet::new();
         for course in &plan.courses {
             let pin = chosen_crn(course.pinned_crn.as_deref()).map(str::to_string);
@@ -560,11 +566,13 @@ pub fn new_degree_plan_draft(
                 }
                 continue;
             }
-            let mut added = DegreePlanCourse::catalog(
-                course.key.clone(),
-                course.key.to_string(),
-                course.credits.unwrap_or(4.0),
-            );
+            let credits = course.credits.unwrap_or_else(|| {
+                index
+                    .and_then(|index| index.course(&course.key))
+                    .map_or(4.0, Course::default_credits)
+            });
+            let mut added =
+                DegreePlanCourse::catalog(course.key.clone(), course.key.to_string(), credits);
             added.crn = pin;
             claimed.insert(added.id);
             draft.terms[position].courses.push(added);

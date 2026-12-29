@@ -66,6 +66,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | PDF import of a View Plan export | `pdftotext -layout`, then `degree_format::parse` | ported |
 | Edit semesters and courses, checks, totals | Add semester, add a code, drag between semesters, duplicate and prerequisite checks, credit totals, offering line on each course | ported |
+| Credits in a draft from primary schedules | `planlogic::new_degree_plan_draft` keeps a saved choice. With no choice, a matched row keeps its credits and a new row uses the course default for that term, falling back to 4 if unlisted. Only core tests call this helper. It uses course defaults even for pinned sections | partial |
 | Export PDF in the same layout | `degree_format::pdf` (A4, Helvetica, 115-dash rule, hour labels) | ported |
 | Autofill missing catalog courses | Audit leftovers that exist in the snapshot | ported |
 | Requirements from catalog.northeastern.edu | “Load requirements” fetches the path and runs `program_parser`. Saved next to user data | ported |

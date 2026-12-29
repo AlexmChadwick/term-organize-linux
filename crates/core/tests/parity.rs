@@ -866,7 +866,7 @@ fn prerequisite_summaries_and_autofill() {
         vec![CourseKey::parse("CS 9999").unwrap()]
     );
 
-    let mut schedule = SchedulePlan {
+    let schedule = SchedulePlan {
         id: Uuid::new_v4(),
         name: "Plan A".into(),
         term_code: "202730".into(),
@@ -903,7 +903,7 @@ fn prerequisite_summaries_and_autofill() {
         updated_at: 0.0,
     };
     let draft =
-        planlogic::new_degree_plan_draft("Draft", Some(&primary), &[schedule.clone()], 2026, 10);
+        planlogic::new_degree_plan_draft("Draft", Some(&primary), &[schedule], &[], 2026, 10);
     assert_eq!(draft.completed.len(), primary.completed.len());
     assert_ne!(draft.completed[0].id, primary.completed[0].id);
     let spring_term = draft
@@ -919,7 +919,6 @@ fn prerequisite_summaries_and_autofill() {
             .collect::<Vec<_>>(),
         vec!["CS 3650", "CS 4530", "CS 2963", "MATH 2331"]
     );
-    let _ = &mut schedule;
 
     assert!(
         DegreePlanTerm::new(PlanSeason::SummerA, 2027).matches_term(&Term {

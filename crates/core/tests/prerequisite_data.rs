@@ -1214,7 +1214,7 @@ fn plansKeepTheirEquivalences() {
     value.as_object_mut().unwrap().remove("courseEquivalences");
     let older: DegreePlan = serde_json::from_value(value.clone()).unwrap();
     assert!(older.course_equivalences.is_empty() && older.name == "Plan");
-    let draft = planlogic::new_degree_plan_draft("Draft", Some(&plan), &[], 2026, 10);
+    let draft = planlogic::new_degree_plan_draft("Draft", Some(&plan), &[], &[], 2026, 10);
     assert_eq!(
         draft
             .course_equivalences
