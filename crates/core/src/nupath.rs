@@ -356,9 +356,14 @@ impl<F: AttributeSource> AttributeRepository<F> {
         }
         let mut terms = self.fetcher.terms().unwrap_or_default();
         terms.retain(|term| {
-            term.code.len() == 6
-                && term.code.bytes().all(|b| b.is_ascii_digit())
-                && term.college() == College::Neu
+            // Banner uses YYYY, season (1 through 6), then college (0 for
+            // semester). Term::college defaults to Neu even for unknown codes.
+            let code = term.code.as_bytes();
+            code.len() == 6
+                && code[..4].iter().all(u8::is_ascii_digit)
+                && !code.starts_with(b"0000")
+                && matches!(code[4], b'1'..=b'6')
+                && code[5] == b'0'
         });
         // An empty or unusable Banner response cannot establish a negative result.
         // Check before adding local terms, which the search below skips.

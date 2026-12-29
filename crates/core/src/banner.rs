@@ -1878,6 +1878,7 @@ mod tests {
             "[]",
             r#"[{"code":"202735"},{"code":"202732"}]"#,
             r#"[{},{"code":""},{"code":"broken"}]"#,
+            r#"[{"code":"000010"},{"code":"202790"},{"code":"202739"}]"#,
         ] {
             let (client, server) = tcp_fixture([("200 OK", "", response)]);
             let mut repo = AttributeRepository::new(client, &directory);
