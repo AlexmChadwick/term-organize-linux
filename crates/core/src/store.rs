@@ -510,6 +510,7 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
         for plan in &mut copy.degree_plans {
             plan.student_name = None;
             plan.student_id = None;
+            plan.imported_from = None;
         }
     }
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
@@ -522,13 +523,14 @@ pub fn import_json(text: &str) -> UserData {
 }
 
 /// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores `student_name`/`student_id` from the local plan with the same id.
+/// and restores private audit fields from the local plan with the same id.
 pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
     let mut data = import_json(text);
     for plan in &mut data.degree_plans {
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
             plan.student_name = mine.student_name.clone().or(plan.student_name.take());
             plan.student_id = mine.student_id.clone().or(plan.student_id.take());
+            plan.imported_from = mine.imported_from.clone().or(plan.imported_from.take());
         }
     }
     data
@@ -627,6 +629,22 @@ mod tests {
         plan.student_name = student.map(|(name, _)| name.to_string());
         plan.student_id = student.map(|(_, id)| id.to_string());
         plan
+    }
+
+    #[test]
+    fn redacted_json_omits_audit_filename_and_sync_keeps_it_local() {
+        let mut plan = student_plan("Plan", Some(("SyntheticName", "TEST-ID")));
+        plan.imported_from = Some("SyntheticName-TEST-ID.pdf".into());
+        let local = UserData {
+            degree_plans: vec![plan],
+            ..UserData::default()
+        };
+        let redacted = export_json(&local, false);
+        for private in ["SyntheticName", "TEST-ID", "importedFrom"] {
+            assert!(!redacted.contains(private));
+        }
+        assert_eq!(import_folder_json(&redacted, &local), local);
+        assert!(export_json(&local, true).contains("SyntheticName-TEST-ID.pdf"));
     }
 
     #[test]

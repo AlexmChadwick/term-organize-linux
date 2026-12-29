@@ -12,7 +12,7 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist are stored locally. You can export a copy or enable folder sync. A degree-audit PDF and its filename can contain a student name and ID. The app keeps the student fields and source filename in your local plan. Folder sync always omits all three. JSON exports omit them unless you enable "Include student name and ID in exports". The local MCP server does not return the student name or ID.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
@@ -60,7 +60,7 @@ Shortcuts:
 | Ctrl+Q | Quit |
 | F9 or Ctrl+Alt+0 | Show or hide the sidebar |
 
-Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove the limit. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
+Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove its limit. For schedule credits, one value sets an exact target. Clear both the minimum and maximum and press Enter to remove the credit target. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
 In Preferences, press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type.
 
