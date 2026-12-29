@@ -31,14 +31,8 @@ modules:
     build-commands:
       # flatpak-builder's dir source can skip dotfiles, so write the vendor config here.
       - mkdir -p .cargo && cp packaging/cargo-vendor.config.toml .cargo/config.toml
-      - cargo build --release --locked --offline --manifest-path Cargo.toml
-      - install -Dm755 target/release/termorganize /app/bin/termorganize
-      - install -Dm644 data/catalog/term-202710.catalog /app/share/termorganize/catalog/term-202710.catalog
-      - install -Dm644 data/catalog/term-202730.catalog /app/share/termorganize/catalog/term-202730.catalog
-      - install -Dm644 data/legal/LICENSE.txt /app/share/termorganize/LICENSE.txt
-      - install -Dm644 packaging/org.termorganize.TermOrganize.desktop /app/share/applications/org.termorganize.TermOrganize.desktop
-      - install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml /app/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
-      - install -Dm644 packaging/org.termorganize.TermOrganize.svg /app/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
+      - cargo build --release --locked --offline -p termorganize
+      - packaging/install-app.sh target/release/termorganize /app
       - install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini /app/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
       - install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service /app/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
       - install -Dm644 packaging/termorganize-seat-watch.service /app/lib/systemd/user/termorganize-seat-watch.service

@@ -76,11 +76,11 @@ flatpak-builder --user --disable-rofiles-fuse --force-clean --delete-build-dirs 
 flatpak build-bundle --arch=x86_64 "$repo" "$flatpak_out" org.termorganize.TermOrganize
 
 echo "Building the host release binary"
-cargo build --release --locked --offline
+cargo build --release --locked --offline -p termorganize
 
 app_out="dist/TermOrganize-${tag}-x86_64.AppImage"
 echo "Building ${app_out}"
-tools="dist/.tools"
+tools="$root/dist/.tools"
 mkdir -p "$tools"
 linuxdeploy="$tools/linuxdeploy-x86_64.AppImage"
 gtk_plugin="$tools/linuxdeploy-plugin-gtk.sh"
@@ -95,21 +95,9 @@ if [[ ! -x "$gtk_plugin" ]]; then
   chmod +x "$gtk_plugin"
 fi
 
-appdir="dist/AppDir"
+appdir="$root/dist/AppDir"
 rm -rf "$appdir"
-mkdir -p \
-  "$appdir/usr/bin" \
-  "$appdir/usr/share/termorganize/catalog" \
-  "$appdir/usr/share/icons/hicolor/scalable/apps" \
-  "$appdir/usr/share/applications" \
-  "$appdir/usr/share/metainfo"
-install -Dm755 target/release/termorganize "$appdir/usr/bin/termorganize"
-install -Dm644 data/catalog/term-*.catalog -t "$appdir/usr/share/termorganize/catalog/"
-install -Dm644 data/legal/LICENSE.txt "$appdir/usr/share/termorganize/LICENSE.txt"
-install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml \
-  "$appdir/usr/share/metainfo/org.termorganize.TermOrganize.metainfo.xml"
-install -Dm644 packaging/org.termorganize.TermOrganize.svg \
-  "$appdir/usr/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg"
+packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
 
 # linuxdeploy expects the plugin name on PATH.
 export PATH="$tools:$PATH"
@@ -118,19 +106,20 @@ export VERSION="$tag"
 export DEPLOY_GTK_VERSION=4
 export APPIMAGE_EXTRACT_AND_RUN=1
 export LDAI_OUTPUT="$root/$app_out"
-rm -f "$app_out" TermOrganize*.AppImage Term_Organize*.AppImage ./*.AppImage
+rm -f "$app_out"
 (
-  cd "$root"
+  # Keep any default-named output separate from other local builds.
+  cd "$build"
   "$linuxdeploy" --appimage-extract-and-run \
-    --appdir "$root/$appdir" \
-    --executable "$root/$appdir/usr/bin/termorganize" \
+    --appdir "$appdir" \
+    --executable "$appdir/usr/bin/termorganize" \
     --desktop-file "$root/packaging/org.termorganize.TermOrganize.desktop" \
     --icon-file "$root/packaging/org.termorganize.TermOrganize.svg" \
     --plugin gtk \
     --output appimage
 )
 if [[ ! -f "$app_out" ]]; then
-  found=$(find "$root" -maxdepth 2 -name '*.AppImage' ! -path '*/.tools/*' -print -quit)
+  found=$(find "$build" -maxdepth 1 -name '*.AppImage' -print -quit)
   if [[ -z "$found" ]]; then
     echo "linuxdeploy did not write an AppImage" >&2
     exit 1

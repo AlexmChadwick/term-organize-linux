@@ -1,12 +1,12 @@
 [Desktop Entry]
 Name=Term Organize
-GenericName=Northeastern term planner
-Comment=Search courses, build schedules, and check a degree plan. Unofficial app with no affiliation to Northeastern or Sandbox.
+GenericName=Unofficial course planner
+Comment=Search courses, build schedules, and check a degree plan. Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.
 Exec=termorganize %u
 Icon=org.termorganize.TermOrganize
 Terminal=false
 Type=Application
-Categories=Education;Office;
+Categories=Education;
 StartupNotify=true
 Keywords=Northeastern;courses;schedule;degree;CRN;Banner;NUpath;
 MimeType=application/pdf;x-scheme-handler/termorganize;x-scheme-handler/neuclasssearch;

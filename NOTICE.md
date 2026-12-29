@@ -13,18 +13,14 @@ version 3 (SPDX: `AGPL-3.0-only`).
 This program is distributed in the hope that it will be useful, but **WITHOUT ANY
 WARRANTY**; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. See the GNU Affero General Public License for more details. The full
-license text is in [`LICENSE`](LICENSE); the same text ships inside the app and can be read
-under **Settings › Acknowledgements & Licenses**.
+license text is in `LICENSE` in the source tree and in `share/termorganize/LICENSE.txt`
+alongside this notice in the Flatpak and AppImage.
 
-If you distribute this app (for example through TestFlight or the App Store) you must make
-its complete corresponding source code available to recipients under the same license
-(AGPL-3.0 §6). Before distributing, set `LegalText.sourceCodeURL`
-(`NEUClassSearch/Logic/Settings/LegalText.swift`) to where the source can be downloaded;
-the app's About and Licenses screens then show that link in their source-code offer. Note
-that app-store terms may impose restrictions that conflict with the AGPL; only the
-copyright holders (including SearchNEU's) can grant an exception for their code.
+If you distribute this app you must make its complete corresponding source code available
+to recipients under the same license (AGPL-3.0 §6). The Linux About window and Settings
+use `SOURCE_CODE_URL` in `crates/core/src/legal.rs` for the source link.
 
-## Based on SearchNEU
+## Swift sources behind the Linux port
 
 This app is a modified work based on **SearchNEU** (<https://github.com/sandboxnu/searchneu>).
 SearchNEU is copyright (C) Sandbox at Northeastern University and the SearchNEU contributors
@@ -64,8 +60,8 @@ affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University
 Course, section, seat and instructor information is retrieved from Northeastern
 University's public class search (<https://nubanner.neu.edu/StudentRegistrationSsb>),
 the same source SearchNEU uses. Course titles, descriptions and other catalog content are
-© Northeastern University. The bundled snapshot
-(`NEUClassSearch/Resources/Catalog/term-202710.catalog`) was generated on 2026-10-03 with
+© Northeastern University. Linux ships the Fall 2026 and Spring 2027 snapshots from
+`data/catalog`. The original Fall 2026 snapshot was generated on 2026-10-03 with
 `Tools/build-catalog-snapshot.sh`. It includes the instructor names and the
 `northeastern.edu` and `neu.edu` addresses (including their subdomains) that
 Northeastern publishes in its class search. Any other address Banner had stored
@@ -91,7 +87,7 @@ reimplemented from a sample export; no code, templates or other material from th
 audit system are included, and the PDF library that system uses is not used here (exports
 are drawn with Apple's UIKit). Imported plans stay on the device.
 
-## Third-party software
+## Software in the original Apple app
 
 No third-party libraries or assets are used; the only third-party code is the
 SearchNEU-derived code listed above. The app uses only Apple system frameworks (such as
@@ -112,8 +108,8 @@ descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sen
 
 The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library in
 `crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
-(`crates/core/vendor/lzfse/LICENSE`). HTTP uses the `ureq` crate. Neither is covered by the
-SearchNEU grant; both are separate third-party components.
+(`crates/core/vendor/lzfse/LICENSE`). Both packages include the full Apple notice in
+`share/termorganize/LICENSE-LZFSE.txt`. HTTP uses the `ureq` crate. Neither is covered by the
+SearchNEU grant. The Rust dependencies and their versions are listed in `Cargo.lock`.
 
-The unofficial notice is unchanged: this program is not affiliated with, endorsed by, or
-sponsored by Northeastern University or Sandbox.
+Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.
