@@ -12,7 +12,11 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account or collect analytics or tracking data. It stores schedules, degree plans and the watchlist locally. You can export a backup or sync to a folder you choose.
+
+A degree-audit PDF can contain a student name and ID. The app keeps those fields and the source filename in the local plan. Folder sync and MCP omit them. Exports also omit them by default, including student details after a recognized label in a plan name or program. Turning on "Include student name and ID in exports" includes student details in the PDF and JSON backup. The backup also keeps the source filename.
+
+Restoring a backup turns off folder sync and student details in exports. A backup or folder copy can contain empty lists. If the lists contain entries, the app recovers the readable ones and rejects the file if none are readable. If a folder copy fails to load, the app pauses writes to that folder and keeps saving locally. Fix the folder copy and reopen the app to retry.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
