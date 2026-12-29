@@ -615,8 +615,9 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     if description.graphemes(true).nth(MAX_DESCRIPTION).is_some() {
         return Err(InterpretError::TooLong);
     }
-    let wishes = weekday_clauses(description);
-    let draft = extract(&wishes).grounded(&wishes);
+    let (wishes, blocks) = take_blocks(&weekday_clauses(description));
+    let mut draft = extract(&wishes).grounded(&wishes);
+    draft.blocked_times = (!blocks.is_empty()).then_some(blocks);
     if draft.is_empty() {
         return Err(InterpretError::NothingFound);
     }
@@ -825,8 +826,6 @@ fn extract(text: &str) -> PreferencesDraft {
     } else if lower.contains("in person") || lower.contains("in-person") {
         draft.format = Some(DraftFormat::InPerson);
     }
-    let blocks = find_blocks(text, &lower);
-    draft.blocked_times = (!blocks.is_empty()).then_some(blocks);
     draft
 }
 
@@ -978,22 +977,29 @@ fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
     (start < end).then_some((start, end))
 }
 
-fn find_blocks(text: &str, lower: &str) -> Vec<DraftBlock> {
+// Reserve timed days before reading whole days off or their strength. Even
+// an invalid interval must not turn "no classes on Monday from ..." into a
+// full day off or make a separate request for Friday off mandatory.
+fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"({}){DAY_TIME_SEP}(?:from\s+)?({CLOCK})\.?\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
+            r"(?:\b{OFF_PREFIX}\s+)?({}){DAY_TIME_SEP}(?:from\s+)?({CLOCK})\.?\s*(?:{DASH_CLASS}|to)\s*({CLOCK})",
             day_list()
         ))
         .unwrap()
     });
+    let lower = text.to_ascii_lowercase();
+    let mut remaining = String::with_capacity(text.len());
     let mut blocks = Vec::new();
     let mut previous_end = 0;
     // ASCII lowercasing preserves byte offsets so labels can use the original spelling.
-    for m in BLOCK.captures_iter(lower) {
+    for m in BLOCK.captures_iter(&lower) {
         let range = m.get(0).unwrap();
         let prefix = &text[previous_end..range.start()];
-        previous_end = m.get(3).unwrap().end();
-        if !ends_clock(&text[previous_end..]) {
+        remaining.push_str(prefix);
+        remaining.push(';');
+        previous_end = range.end();
+        if blocks.len() == PreferencesDraft::MAX_BLOCKS || !ends_clock(&lower[previous_end..]) {
             continue;
         }
         let Some((start, end)) = block_range(&m[2], &m[3]) else {
@@ -1010,11 +1016,9 @@ fn find_blocks(text: &str, lower: &str) -> Vec<DraftBlock> {
             start: clock_string(start),
             end: clock_string(end),
         });
-        if blocks.len() == PreferencesDraft::MAX_BLOCKS {
-            break;
-        }
     }
-    blocks
+    remaining.push_str(&text[previous_end..]);
+    (remaining, blocks)
 }
 
 fn label_before(window: &str) -> String {

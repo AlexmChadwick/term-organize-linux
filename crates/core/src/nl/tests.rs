@@ -293,6 +293,34 @@ fn days_off_and_commitments_do_not_claim_the_same_weekday_list() {
 }
 
 #[test]
+fn timed_exclusions_reserve_only_the_interval() {
+    let base = existing_survey();
+    for text in [
+        "No classes on Monday from 6pm to 8pm",
+        "Nothing on Monday: 6-8pm",
+    ] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.days_off, None, "{text}");
+        assert_eq!(draft.filled_count(), 1, "{text}");
+        let mut p = draft.applied(&base);
+        let block = p.blocked_times.pop().unwrap();
+        assert_eq!(block.days, DaySet::MONDAY, "{text}");
+        assert_eq!((block.start, block.end), (1080, 1200), "{text}");
+        assert_eq!(block.strength, PreferenceStrength::Required);
+        assert!(!block.overlaps(DaySet::MONDAY, 540, 600));
+        assert_eq!(p, base, "{text}");
+    }
+
+    let draft = interpret("No classes Monday 6-8pm, Wednesdays off").unwrap();
+    let p = draft.applied(&base);
+    assert_eq!(p.days_off, DaySet::WEDNESDAY);
+    assert_eq!(p.days_off_strength, PreferenceStrength::Preferred);
+
+    let draft = interpret("No classes on Monday from 8pm to 6pm, hybrid classes").unwrap();
+    assert_eq!(draft.applied(&base), base);
+}
+
+#[test]
 fn end_times_keep_explicit_clocks_and_infer_afternoon() {
     for (text, end) in [
         ("done by 5", "17:00"),
