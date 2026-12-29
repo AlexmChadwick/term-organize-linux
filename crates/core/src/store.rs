@@ -583,54 +583,59 @@ fn sync_folder(data: &UserData) -> Option<&Path> {
 /// A rejected copy must survive later local edits, including preference changes.
 #[derive(Default)]
 pub struct FolderSync {
-    paused: std::collections::HashSet<PathBuf>,
+    writable: BTreeMap<PathBuf, bool>,
 }
 
 impl FolderSync {
     pub fn pull(&mut self, dir: &Path, data: &mut UserData) -> Result<(), String> {
-        let Some(folder) = sync_folder(data).map(Path::to_owned) else {
+        let Some(folder) = sync_folder(data) else {
             return Ok(());
         };
-        let result = pull_folder(dir, &folder.join("user.json"), data);
-        if result.is_err() {
-            self.paused.insert(folder);
-        } else {
-            self.paused.remove(&folder);
+        // Local edits can make a rejected copy look older on the next launch.
+        // Validate it before allowing writes, but only adopt a newer copy.
+        let result = read_folder(folder, data);
+        self.writable.insert(folder.to_owned(), result.is_ok());
+        if let Some((time, imported)) = result? {
+            if should_pull_folder(Some(time), user_file_mtime(dir)) {
+                *data = imported;
+            }
         }
-        result
+        Ok(())
     }
 
     /// Commit locally first. A paused or unavailable folder cannot prevent a local save.
     pub fn save(
-        &self,
+        &mut self,
         dir: &Path,
         local: &UserData,
         stamp: &FileStamp,
     ) -> Result<(UserData, FileStamp), String> {
         let (data, stamp) = save_merging(dir, local, stamp)?;
-        if let Some(folder) = sync_folder(&data).filter(|path| !self.paused.contains(*path)) {
-            let _ = std::fs::create_dir_all(folder);
-            let _ = std::fs::write(folder.join("user.json"), export_json(&data, false));
+        if let Some(folder) = sync_folder(&data) {
+            // Enabling sync or changing folders can bypass the startup pull.
+            let writable = self
+                .writable
+                .entry(folder.to_owned())
+                .or_insert_with(|| read_folder(folder, &data).is_ok());
+            if *writable {
+                let _ = std::fs::create_dir_all(folder);
+                let _ = std::fs::write(folder.join("user.json"), export_json(&data, false));
+            }
         }
         Ok((data, stamp))
     }
 }
 
-fn pull_folder(dir: &Path, remote: &Path, data: &mut UserData) -> Result<(), String> {
-    let remote_time = match std::fs::metadata(remote).and_then(|m| m.modified()) {
+fn read_folder(folder: &Path, data: &UserData) -> Result<Option<(SystemTime, UserData)>, String> {
+    let remote = folder.join("user.json");
+    let remote_time = match std::fs::metadata(&remote).and_then(|m| m.modified()) {
         Ok(time) => time,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("Could not check the folder copy ({error})")),
     };
-    // Local edits can make a rejected copy look older on the next launch.
-    // Validate it before allowing writes, but only adopt a newer copy.
     let text = std::fs::read_to_string(remote)
         .map_err(|error| format!("Could not read the folder copy ({error})"))?;
-    let imported = import_folder_json(&text, data)?;
-    if should_pull_folder(Some(remote_time), user_file_mtime(dir)) {
-        *data = imported;
-    }
-    Ok(())
+    Ok(Some((remote_time, import_folder_json(&text, data)?)))
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -1162,6 +1167,30 @@ mod tests {
             fs::read_to_string(&remote).unwrap(),
             export_json(&saved, false)
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabling_folder_sync_after_launch_checks_the_destination_before_writing() {
+        let dir = temp_dir("enable-sync");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        let rejected = r#"{"version":2,"degreePlans":[]}"#;
+        fs::write(&remote, rejected).unwrap();
+        let mut local = UserData::default();
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let mut sync = FolderSync::default();
+        sync.pull(&dir, &mut local).unwrap();
+        local.preferences.folder_sync_enabled = true;
+        sync.save(&dir, &local, &FileStamp::empty()).unwrap();
+        assert!(
+            load_user_checked(&dir)
+                .unwrap()
+                .preferences
+                .folder_sync_enabled
+        );
+        assert_eq!(fs::read_to_string(remote).unwrap(), rejected);
         fs::remove_dir_all(dir).unwrap();
     }
 
