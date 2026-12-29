@@ -31,7 +31,7 @@ The server accepts LF and CRLF, skips blank lines and discards an unfinished lin
 
 JSON-RPC errors use `-32700` for invalid JSON, `-32600` for an invalid request (including a batch), `-32601` for an unknown method and `-32602` for invalid method parameters. The reply carries the request ID when available, otherwise `null`. Only `ping` and `initialize` requests are accepted before initialization. Notifications receive no reply.
 
-For `tools/call`, pass a string `name` and an optional `arguments` object. A value of the wrong type inside that object is a tool error with code `invalid_argument`. The text block and `structuredContent` contain the same JSON for both tool errors and successes.
+For `tools/call`, pass a string `name` and an optional `arguments` object. A missing required argument or a value of the wrong type inside that object produces `invalid_argument`. The message names the top-level schema field, such as `plan_id` or `expected_revision`, without quoting the submitted value. Errors inside a list or object name the containing argument. The text block and `structuredContent` contain the same JSON for both tool errors and successes.
 
 ## Run
 

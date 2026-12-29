@@ -249,30 +249,51 @@ fn storage_errors_keep_the_path_and_reason_without_echoing_file_contents() {
 }
 
 #[test]
-fn argument_errors_use_the_invalid_argument_object() {
+fn argument_errors_name_the_schema_field_without_echoing_client_data() {
     let mut client = Client::start(&[]);
     client.initialize();
     let cases = [
-        ("get_plan", json!({})),
+        ("get_plan", json!({}), "Missing required argument 'plan_id'"),
+        (
+            "get_plan",
+            json!({"PRIVATE_MARKER": "anything"}),
+            "Missing required argument 'plan_id'",
+        ),
         (
             "create_plan",
-            json!({ "name": "Bad terms", "terms": [{ "term": "Fall 2026" }] }),
+            json!({ "name": "Bad terms", "terms": [{ "term": "PRIVATE_MARKER" }] }),
+            "Invalid argument 'terms'",
         ),
         (
             "rename_plan",
             json!({ "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled" }),
+            "Missing required argument 'expected_revision'",
         ),
         (
             "rename_plan",
-            json!({ "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled", "expected_revision": "1" }),
+            json!({ "plan_id": "11111111-1111-1111-1111-111111111111", "name": "Untitled", "expected_revision": "PRIVATE_MARKER" }),
+            "Invalid argument 'expected_revision'",
+        ),
+        (
+            "search_courses",
+            json!({"term":"202710","level":"PRIVATE_MARKER"}),
+            "Invalid argument 'level'",
+        ),
+        (
+            "suggest_schedule",
+            json!({"term":"202710","courses":[{"subject":"CS","number":{"PRIVATE_MARKER":1}}]}),
+            "Invalid argument 'courses'",
         ),
     ];
-    for (index, (name, arguments)) in cases.into_iter().enumerate() {
+    for (index, (name, arguments, expected)) in cases.into_iter().enumerate() {
         let body = client.call(index as i32 + 2, name, arguments);
         assert_eq!(body["error"]["code"], "invalid_argument");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(expected), "{message}");
+        assert!(!body.to_string().contains("PRIVATE_MARKER"));
     }
     assert_eq!(
-        client.call(6, "missing", json!({}))["error"]["code"],
+        client.call(9, "missing", json!({}))["error"]["code"],
         "unknown_tool"
     );
     assert!(!client.dir.join("user.json").exists());

@@ -2,13 +2,17 @@
 //! MCP stdio server. Protocol revision 2025-06-18.
 
 use crate::tools::{self, ToolError};
-use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::handler::server::common::FromContextPart;
+use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::model::{
     CallToolResponse, CallToolResult, Implementation, ProtocolVersion, ServerCapabilities,
     ServerConfig,
 };
+use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use serde_path_to_error::Segment;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use termorganize_core::email::redact_json_emails;
@@ -66,16 +70,37 @@ pub fn resolve_mcp_data_dir(flag: Option<&Path>, mcp_env: Option<&str>) -> PathB
     termorganize_core::store::data_dir()
 }
 
-// Deserializer messages can contain the rejected value. Do not reflect it
-// in either representation of a tool error.
-fn invalid_arguments() -> CallToolResponse {
-    finish(Err(ToolError::invalid(
-        "Check the required arguments and their types in tools/list.",
-    )))
-    .into()
+// Keep rmcp's Parameters<T> schema while tracking which argument failed.
+// Deserializer messages and deeper path segments can contain client data.
+#[derive(JsonSchema)]
+#[schemars(transparent)]
+struct Parameters<T>(T);
+
+impl<S, T: DeserializeOwned> FromContextPart<ToolCallContext<'_, S>> for Parameters<T> {
+    fn from_context_part(context: &mut ToolCallContext<S>) -> Result<Self, rmcp::ErrorData> {
+        let arguments = Value::Object(context.arguments.take().unwrap_or_default());
+        serde_path_to_error::deserialize(arguments)
+            .map(Self)
+            .map_err(|error| {
+                let field = match error.path().iter().next() {
+                    Some(Segment::Map { key }) => Some(Value::String(key.clone())),
+                    _ => None,
+                };
+                rmcp::ErrorData::invalid_params("Invalid tool arguments.", field)
+            })
+    }
 }
 
-fn finish(result: Result<serde_json::Value, ToolError>) -> CallToolResult {
+fn invalid_arguments(invalid: Option<&str>, missing: Option<&str>) -> CallToolResponse {
+    let message = match (invalid, missing) {
+        (Some(name), _) => format!("Invalid argument '{name}'. See its schema in tools/list."),
+        (None, Some(name)) => format!("Missing required argument '{name}'."),
+        (None, None) => "Check the required arguments and their types in tools/list.".into(),
+    };
+    finish(Err(ToolError::invalid(message))).into()
+}
+
+fn finish(result: Result<Value, ToolError>) -> CallToolResult {
     let failed = result.is_err();
     let mut body = match result {
         // The store supplies local paths and diagnostics, never plan text.
@@ -343,23 +368,43 @@ impl ServerHandler for TermOrganize {
             )))
             .into());
         }
-        if !self.tool_router.has_route(name) {
+        let Some(tool) = self.tool_router.get(name) else {
             return Ok(finish(Err(ToolError::unknown_tool(
                 "Unknown tool. See tools/list for available tools.",
             )))
             .into());
-        }
-        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        };
+        // A missing field has no path in the input. Remember the schema's
+        // first absent required field before the router takes the arguments.
+        let schema = &tool.input_schema;
+        let missing = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .and_then(|keys| {
+                keys.iter().filter_map(Value::as_str).find(|&key| {
+                    !request
+                        .arguments
+                        .as_ref()
+                        .is_some_and(|args| args.contains_key(key))
+                })
+            });
+        let context = ToolCallContext::new(self, request, context);
         match self.tool_router.call(context).await {
             // Our own errors are structured. rmcp can report a schema
             // mismatch as either a text-only error or INVALID_PARAMS.
             Ok(CallToolResponse::Complete(result))
                 if result.is_error == Some(true) && result.structured_content.is_none() =>
             {
-                Ok(invalid_arguments())
+                Ok(invalid_arguments(None, missing))
             }
             Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
-                Ok(invalid_arguments())
+                // Only expose names declared by this tool, never arbitrary keys.
+                let field = error.data.as_ref().and_then(Value::as_str).filter(|&name| {
+                    schema
+                        .get("properties")
+                        .is_some_and(|props| props.get(name).is_some())
+                });
+                Ok(invalid_arguments(field, missing))
             }
             other => other,
         }
