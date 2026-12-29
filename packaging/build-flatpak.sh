@@ -2,7 +2,7 @@
 # Fetch the manifest sources once, then deny downloads throughout compilation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-id=org.termorganize.TermOrganize
+id=io.github.alexmchadwick.term_organize_linux.TermOrganize
 tag=$(python3 packaging/check-version.py)
 manifest="$id.yml"
 out=dist/flathub
@@ -29,7 +29,7 @@ if [[ ${OFFLINE:-0} != 1 ]]; then
 fi
 "${builder[@]}" --disable-download --sandbox --force-clean --delete-build-dirs \
   --repo="$work/repo" "$work/build" "$out/$manifest"
-packaging/verify-install.sh "$work/build/files"
+packaging/verify-install.sh "$work/build/files" "$id"
 test -x "$work/build/files/bin/pdftotext"
 test -s "$work/build/files/share/licenses/poppler/COPYING"
 flatpak build --runtime "$work/build" /app/bin/pdftotext -v

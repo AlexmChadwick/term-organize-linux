@@ -1,5 +1,5 @@
 # Re-pin the application source and regenerate cargo-sources.json for each release.
-id: org.termorganize.TermOrganize
+id: io.github.alexmchadwick.term_organize_linux.TermOrganize
 runtime: org.gnome.Platform
 runtime-version: "51"
 sdk: org.gnome.Sdk
@@ -36,6 +36,7 @@ modules:
     build-options:
       append-path: /usr/lib/sdk/rust-stable/bin
       env:
+        TERMORGANIZE_APP_ID: io.github.alexmchadwick.term_organize_linux.TermOrganize
         CARGO_HOME: /run/build/termorganize/cargo
         CARGO_NET_OFFLINE: "true"
         CARGO_TARGET_DIR: /tmp/termorganize-target
@@ -44,14 +45,12 @@ modules:
       - |
         set -e
         trap 'cargo clean' EXIT
-        packaging/install-app.sh /app
-      - install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini /app/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-      - install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service /app/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
+        packaging/install-app.sh /app "$TERMORGANIZE_APP_ID"
       - install -Dm644 packaging/termorganize-seat-watch.service /app/lib/systemd/user/termorganize-seat-watch.service
       - install -Dm644 packaging/termorganize-seat-watch.timer /app/lib/systemd/user/termorganize-seat-watch.timer
-      - sed -i "s|/usr/bin/termorganize|/app/bin/termorganize|g" /app/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service /app/lib/systemd/user/termorganize-seat-watch.service
+      - sed -i "s|/usr/bin/termorganize|/app/bin/termorganize|g" /app/lib/systemd/user/termorganize-seat-watch.service
     sources:
       - type: git
         url: https://github.com/AlexmChadwick/term-organize-linux.git
-        commit: cd38568bfb09bea30848fc807cad030c77e3cd5c
+        commit: 9d6af9f2dc29e51387ad84575bbb32ec576e6994
       - cargo-sources.json

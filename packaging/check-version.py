@@ -17,7 +17,7 @@ local = {p["name"]: p["version"] for p in packages if "source" not in p}
 if local != dict.fromkeys(["termorganize", "termorganize-core", "term-organize-mcp"], version):
     raise SystemExit(f"Workspace versions in Cargo.lock disagree with {version}: {local}")
 
-manifest = Path("packaging/org.termorganize.TermOrganize.yml").read_text()
+manifest = Path("packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml").read_text()
 if f'TERMORGANIZE_VERSION: "{version}"' not in manifest:
     raise SystemExit(f"Expected manifest version {version}")
 metadata = ET.parse("packaging/org.termorganize.TermOrganize.metainfo.xml")

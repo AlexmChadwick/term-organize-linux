@@ -47,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
-          name: flathub-submission
+          name: flatpak-build-inputs
           path: dist/flathub/
           if-no-files-found: error
 
@@ -74,7 +74,7 @@ jobs:
           packaging/build-flatpak.sh --prepare
           cd dist/flathub
           flock /workspace/.native-build.lock dbus-run-session -- bash -euo pipefail <<'SH'
-          id=org.termorganize.TermOrganize
+          id=io.github.alexmchadwick.term_organize_linux.TermOrganize
           flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest "$id.yml"
           flatpak run --command=flathub-build org.flatpak.Builder "$id.yml"
           flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo

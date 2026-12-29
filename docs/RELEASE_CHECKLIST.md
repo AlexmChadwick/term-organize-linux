@@ -10,10 +10,10 @@ This is a preparation checklist. The commands in the final approval sections are
 | 2. Verify the workspace | done | CI runs formatting, all-target checks, locked tests, Clippy, the release build, D-Bus and GTK smoke checks. |
 | 3. Check store metadata | done | The desktop entry and metainfo include the unofficial notice. Both screenshots were reviewed and the hosted PNGs match the checked-in files. |
 | 4. Rehearse packaging | done | The [unsigned rehearsal](https://github.com/AlexmChadwick/term-organize-linux/actions/runs/52569252752) built the AppImage, tarball and sandboxed Flatpak and skipped signing. |
-| 5. Confirm rights and final copy | needs Alex | Confirm control of termorganize.org for the existing app ID, catalog redistribution permission, the release date and screenshot captions. |
+| 5. Confirm rights and final copy | needs Alex | Review the repository-based Flatpak ID, catalog redistribution permission, the release date and screenshot captions. |
 | 6. Authorize the release commit and signing key | needs Alex | Review the stacked changes and verify the approved commit on main. Both CI secret names exist. Only the authorized tag run can test their values. |
 | 7. Create the tag, verify the signed draft and publish | needs Alex | No v1.1.0 tag or release was created during preparation. Leave the existing v1.1.0-rc.1 draft alone. |
-| 8. Submit to Flathub | blocked | Requires steps 5 to 7, a final tagged manifest, Flathub repository lint and separate approval to submit. |
+| 8. Submit to Flathub | blocked | Requires an independently human-authored manifest, disclosure, a stable release and a human submission under the linked Flathub requirements. |
 
 ## 1. Check the release inputs
 
@@ -31,7 +31,8 @@ export CARGO_HOME="$(mktemp -d /tmp/termorganize-cargo.XXXXXXXX)"
 export CARGO_TARGET_DIR="$(mktemp -d /tmp/termorganize-target.XXXXXXXX)"
 export BUILD_LOCK=/workspace/.native-build.lock
 export RELEASE_TAG=v1.1.0
-id=org.termorganize.TermOrganize
+native_id=org.termorganize.TermOrganize
+id=io.github.alexmchadwick.term_organize_linux.TermOrganize
 git status --short
 git rev-parse HEAD
 python3 packaging/check-version.py
@@ -74,8 +75,8 @@ SH
 ## 3. Verify AppStream and screenshots
 
 ```bash
-desktop-file-validate "packaging/$id.desktop"
-appstreamcli validate "packaging/$id.metainfo.xml"
+desktop-file-validate "packaging/$native_id.desktop"
+appstreamcli validate "packaging/$native_id.metainfo.xml"
 flatpak-builder --show-manifest "packaging/$id.yml" >/dev/null
 ```
 
@@ -111,7 +112,7 @@ The last Flatpak pass reuses the same sources and installed runtimes. To prepare
 
 ## 5. Alex's review
 
-Check the source offer, [NOTICE.md](../NOTICE.md), licenses and the unofficial notice in the app, README, release notes, desktop entry and store description. Confirm the [Flathub ID requirements](https://docs.flathub.org/docs/for-app-authors/requirements) for `org.termorganize.TermOrganize` and permission to redistribute the two university snapshots. The existing metainfo date is the candidate date, 2026-10-20. Set the approved date before tagging if it changes and rerun validation.
+Check the source offer, [NOTICE.md](../NOTICE.md), licenses and the unofficial notice in the app, README, release notes, desktop entry and store description. Confirm the [Flathub ID requirements](https://docs.flathub.org/docs/for-app-authors/requirements) for `io.github.alexmchadwick.term_organize_linux.TermOrganize` and permission to redistribute the two university snapshots. The existing metainfo date is the candidate date, 2026-10-20. Set the approved date before tagging if it changes and rerun validation.
 
 ```bash
 git diff origin/main -- README.md NOTICE.md LICENSE data/catalog packaging docs CHANGELOG.md
@@ -156,7 +157,7 @@ gh run watch "${RUN_ID:?supply the tag run ID}" --exit-status
 gh release view v1.1.0 --json isDraft,tagName,assets
 verify_dir=$(mktemp -d)
 gh release download v1.1.0 --dir "$verify_dir"
-gh run download "$RUN_ID" -n flathub-submission -D "$verify_dir/flathub"
+gh run download "$RUN_ID" -n flatpak-build-inputs -D "$verify_dir/flathub"
 (cd "$verify_dir" && sha256sum --check SHA256SUMS)
 gh release view v1.1.0 --web
 ```
@@ -165,7 +166,9 @@ Follow the [signature and install checks](RELEASE_NOTES_1.1.0.md) in the downloa
 
 ## 8. Separate Flathub handoff
 
-The release PR runs a local Flathub build and lints its repository. Repeat with the two files from the tagged `flathub-submission` artifact. Confirm the Git source contains both `tag: v1.1.0` and the reviewed commit. Run the [Flathub submission checks](https://docs.flathub.org/docs/for-app-authors/submission) before opening any submission.
+The [Flathub requirements](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy) prohibit AI-assisted submission manifests. The tagged `flatpak-build-inputs` artifact is for reproducing the GitHub build only. Alex must independently author the submission manifest, disclose generated material and its approximate extent, and handle the submission and review personally. This preparation involved the Linux packaging scripts, CI, metadata, release documentation and app ID integration. Generate dependency inputs from the approved lockfile using independently selected upstream tooling.
+
+The PR tests the GitHub build with Flathub tools. To repeat those checks on the tagged build inputs, confirm the Git source contains both `tag: v1.1.0` and the reviewed commit.
 
 ```bash
 flatpak install --user -y flathub org.flatpak.Builder
@@ -180,4 +183,4 @@ flatpak install --user -y flathub org.flatpak.Builder
 )
 ```
 
-After separate approval, follow the linked submission instructions for a fork of `flathub/flathub` based on `new-pr`. Place only `org.termorganize.TermOrganize.yml` and `cargo-sources.json` at its root. Retain the review template. Explain network access for public course refreshes, Wayland and fallback X11 with shared IPC for the UI, DRI for rendering and notifications for seat alerts. Include the unofficial disclaimer. Flathub review and publication are independent of the GitHub release.
+Repeat the [official submission checks](https://docs.flathub.org/docs/for-app-authors/submission) with the independently prepared files. Keep the unofficial disclaimer visible in any store description. The sandbox requests networking for public course refreshes, Wayland and fallback X11 with shared IPC for the UI, DRI for rendering and notification access for seat alerts. No home directory permission is needed. Flathub review and publication are independent of the GitHub release.

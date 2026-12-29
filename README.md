@@ -139,7 +139,7 @@ With the build dependencies above plus `appstream`, `desktop-file-utils`, `librs
 ```bash
 export CARGO_TARGET_DIR=$(mktemp -d)
 python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
-flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
+flatpak-builder --show-manifest packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml >/dev/null
 appdir=$(mktemp -d)
 packaging/install-app.sh "$appdir/usr"
 packaging/verify-install.sh "$appdir/usr"
