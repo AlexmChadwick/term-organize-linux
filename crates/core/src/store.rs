@@ -208,9 +208,6 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
         return Err(format!("{source} has no Term Organize data collections"));
     }
     let mut data = UserData::from_object_lossy(object, version);
-    for plan in &mut data.degree_plans {
-        crate::degree_format::repair_legacy_headers(plan);
-    }
     keep_one_primary(&mut data);
     Ok(data)
 }
@@ -720,9 +717,8 @@ mod tests {
             let restored = import_json(&legacy).unwrap();
             assert_eq!(restored.degree_plans[0].student_name, None);
             assert_eq!(restored.degree_plans[0].student_id, None);
-            for data in [&fresh, &restored] {
-                assert_eq!(data.degree_plans[0].program.as_deref(), Some("CS"));
-            }
+            assert_eq!(fresh.degree_plans[0].program.as_deref(), Some("CS"));
+            assert_eq!(restored.degree_plans[0].program.as_deref(), Some(program));
             for data in [fresh, restored, UserData::from_json_lossy(&legacy)] {
                 for output in redacted_outputs(&data) {
                     assert!(output.contains("CS"));
@@ -735,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_student_suffixes_are_repaired_on_load_and_restore() {
+    fn legacy_student_suffixes_stay_local_after_load_and_restore() {
         let fixture = r#"{"degreePlans":[{
             "name":"Fall StudentID: PRIVATE_ID",
             "program":"Honors Program: RoboticsStudent : PRIVATE_NAME",
@@ -749,8 +745,12 @@ mod tests {
         let restored = import_json(fixture).unwrap();
         for data in [&checked, &stamped, &restored] {
             let plan = &data.degree_plans[0];
-            assert_eq!(plan.name, "Fall");
-            assert_eq!(plan.program.as_deref(), Some("Honors Program: Robotics"));
+            assert_eq!(plan.name, "Fall StudentID: PRIVATE_ID");
+            assert_eq!(
+                plan.program.as_deref(),
+                Some("Honors Program: RoboticsStudent : PRIVATE_NAME")
+            );
+            assert_eq!(crate::degree_format::export_name(plan, false), "Fall");
             assert_eq!(plan.student_name, None);
             assert_eq!(plan.student_id, None);
             assert_eq!(plan.imported_from.as_deref(), Some("PRIVATE_FILE.pdf"));

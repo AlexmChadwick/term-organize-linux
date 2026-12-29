@@ -19,6 +19,8 @@ SHARED CONTRACT
 
 The server does not use the network, does not log in, and does not return student name or student ID. Those fields can sit in the file after a PDF import. They stay there for the app, and they are left out of every MCP response.
 
+Some older PDF imports put student details at the end of the plan name. The server hides the first `Student:`, `Student Name:` or `Student ID:` label and everything after it, including when the words run together. A rename to `Transfer Student: Spring 2027` therefore returns `Transfer` to the client. The full name stays in the local file.
+
 Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
 
 ## Run

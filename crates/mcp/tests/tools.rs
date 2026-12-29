@@ -186,6 +186,63 @@ fn ambiguous_pdf_headers_stay_local_when_reading_plans() {
 }
 
 #[test]
+fn imported_plan_rename_survives_reload_and_unrelated_save_with_a_legacy_id() {
+    let dir = temp_dir("rename-import");
+    let path = dir.join("user.json");
+    let id = Uuid::new_v4();
+    let program = "CS Student ID: 123";
+    let name = "Transfer Student: Spring 2027";
+    let legacy = serde_json::json!({"degreePlans":[{
+        "id": id, "name": "Original", "program": program, "importedFrom": "PRIVATE_FILE.pdf"
+    }]});
+    fs::write(&path, legacy.to_string()).unwrap();
+    let renamed = tools::rename_plan(
+        &dir,
+        tools::RenameArgs {
+            plan_id: id.to_string(),
+            name: name.into(),
+            expected_revision: 1,
+        },
+    )
+    .unwrap();
+    let (mut loaded, stamp) = store::load_stamped(&dir);
+    assert_eq!(loaded.degree_plans[0].name, name);
+    assert_eq!(loaded.degree_plans[0].program.as_deref(), Some(program));
+    loaded.preferences.show_weekends = true;
+    store::save_merging(&dir, &loaded, &stamp).unwrap();
+
+    // Check the saved bytes independently of the app and MCP readers.
+    let disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk["degreePlans"][0]["name"], name);
+    assert_eq!(disk["degreePlans"][0]["program"], program);
+    assert_eq!(disk["preferences"]["showWeekends"], true);
+    let saved = planfile::read_user(&dir).unwrap();
+    assert_eq!(saved.degree_plans, loaded.degree_plans);
+    assert_eq!(store::plan_revision(&saved, id), 2);
+    let shared = store::export_json(&saved, false);
+    let public: serde_json::Value = serde_json::from_str(&shared).unwrap();
+    assert_eq!(public["degreePlans"][0]["name"], "Transfer");
+    assert_eq!(public["degreePlans"][0]["program"], "CS");
+    assert_eq!(
+        store::import_folder_json(&shared, &saved)
+            .unwrap()
+            .degree_plans,
+        saved.degree_plans
+    );
+
+    let listed = tools::list_plans(&dir).unwrap();
+    let fetched = tools::get_plan(&dir, &id.to_string()).unwrap();
+    for response in [&renamed, &listed["plans"][0], &fetched] {
+        assert_eq!(response["name"], "Transfer");
+        assert_eq!(response["revision"], 2);
+        assert!(!response.to_string().contains("Spring 2027"));
+        assert!(response.get("program").is_none());
+        assert!(!response.to_string().contains("PRIVATE_FILE"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn write_tools_round_trip_through_the_app_loader() {
     let dir = temp_dir("writes");
     let created = tools::create_plan(
