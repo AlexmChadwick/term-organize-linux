@@ -806,6 +806,12 @@ fn build_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     }
 }
 
+// At large text sizes the filters alone can be taller than the window.
+// Let GTK scroll focused controls into view, including on a zero-result search.
+fn search_viewport(page: &gtk::Box) -> gtk::Widget {
+    gtk::ScrolledWindow::builder().child(page).build().upcast()
+}
+
 fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let (query, filters, sort, hits) = {
         let shell_ref = shell.borrow();
@@ -988,7 +994,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         root.append(&dim_label(
             "Nothing matches. Try a course code, a shorter word, or clear a filter.",
         ));
-        return root.upcast();
+        return search_viewport(&root);
     }
     let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
     preview.set_widget_name("course-preview");
@@ -1025,7 +1031,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ));
     install_proportional_pane(&split, 0.46);
     root.append(&split);
-    root.upcast()
+    search_viewport(&root)
 }
 
 struct CourseRowText {
@@ -1094,7 +1100,7 @@ fn course_list(
             let code = gtk::Label::new(None);
             code.set_widget_name("code-label");
             code.add_css_class("heading");
-            code.set_width_chars(12);
+            code.set_wrap(true);
             code.set_xalign(0.0);
             let name = gtk::Label::new(None);
             name.set_widget_name("title-label");
@@ -1102,24 +1108,24 @@ fn course_list(
             name.set_xalign(0.0);
             name.set_wrap(true);
             name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-            name.set_lines(2);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name.set_max_width_chars(48);
             let cps = dim_label("");
             cps.set_widget_name("cps-label");
             cps.set_visible(false);
             let title_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
             title_box.set_hexpand(true);
+            title_box.append(&code);
             title_box.append(&name);
             title_box.append(&cps);
             let credits = meta_label("");
             credits.set_widget_name("credits-label");
             let seats = meta_label("");
             seats.set_widget_name("seats-label");
-            row.append(&code);
+            let stats = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            stats.append(&credits);
+            stats.append(&seats);
             row.append(&title_box);
-            row.append(&credits);
-            row.append(&seats);
+            row.append(&stats);
             gap::attach_named_course_drag(&row);
             let row_menu = row.clone();
             let mut entries = vec![
@@ -1333,18 +1339,21 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     root.set_margin_bottom(8);
     let bar = wrapping_box();
     let save = gtk::Button::with_label("Save");
+    accessibility::label(&save, &format!("Save {key}"));
     save.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
         move |_| save_course(&shell, &key)
     });
     let refresh_sections = gtk::Button::with_label("Refresh sections");
+    accessibility::label(&refresh_sections, &format!("Refresh sections for {key}"));
     refresh_sections.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
         move |_| gap::load_live_course(&shell, &key, true)
     });
     let add = gtk::Button::with_label("Add to schedule");
+    accessibility::label(&add, &format!("Add {key} to schedule"));
     add.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
@@ -1484,9 +1493,11 @@ fn section_list(
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let title = gtk::Label::new(None);
             title.set_widget_name("section-title");
+            title.set_wrap(true);
             title.set_xalign(0.0);
             let seats = gtk::Label::new(None);
             seats.set_widget_name("section-seats");
+            seats.set_wrap(true);
             seats.set_hexpand(true);
             seats.set_xalign(1.0);
             top.append(&title);
@@ -1709,6 +1720,31 @@ fn fill_section_details(
     host.append(&buttons);
 }
 
+fn subject_row(code: &str, name: &str) -> gtk::ListBoxRow {
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    row.set_hexpand(true);
+    row.set_margin_top(6);
+    row.set_margin_bottom(6);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    let code_label = gtk::Label::new(Some(code));
+    code_label.set_xalign(0.0);
+    code_label.add_css_class("heading");
+    let name_label = dim_label(&soft_wrap(name, 32));
+    name_label.set_xalign(0.0);
+    name_label.set_hexpand(true);
+    name_label.set_wrap(true);
+    name_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    name_label.set_tooltip_text(Some(name));
+    row.append(&code_label);
+    row.append(&name_label);
+    let item = gtk::ListBoxRow::new();
+    item.set_child(Some(&row));
+    focus::mark(&item, &format!("subject-{code}"));
+    accessibility::label(&item, &format!("{code}, {name}"));
+    item
+}
+
 fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let (subjects, selected, courses) = {
         let shell_ref = shell.borrow();
@@ -1752,27 +1788,9 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
     list.set_widget_name("to-list-subjects");
+    accessibility::label(&list, "Subjects");
     for (code, name) in &subjects {
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        row.set_hexpand(true);
-        row.set_margin_top(6);
-        row.set_margin_bottom(6);
-        row.set_margin_start(12);
-        row.set_margin_end(12);
-        let code_label = gtk::Label::new(Some(code));
-        code_label.set_xalign(0.0);
-        code_label.add_css_class("heading");
-        let name_label = dim_label(&soft_wrap(name, 32));
-        name_label.set_xalign(0.0);
-        name_label.set_hexpand(true);
-        name_label.set_wrap(true);
-        name_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        name_label.set_tooltip_text(Some(name));
-        row.append(&code_label);
-        row.append(&name_label);
-        let item = gtk::ListBoxRow::new();
-        item.set_child(Some(&row));
-        focus::mark(&item, &format!("subject-{code}"));
+        let item = subject_row(code, name);
         list.append(&item);
     }
     if let Some(selected) = &selected {
@@ -1821,6 +1839,21 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     paned.upcast()
 }
 
+fn empty_saved_page() -> adw::StatusPage {
+    let status = adw::StatusPage::new();
+    status.set_icon_name(Some("starred-symbolic"));
+    status.set_title("Nothing saved yet");
+    status.set_description(Some("Open a course and choose Save."));
+    status.set_vexpand(true);
+    // Keep the same shortcut destination when the last saved row disappears.
+    let find = gtk::Button::with_label("Find courses to save");
+    find.set_action_name(Some("win.focus-search"));
+    find.set_widget_name("saved-courses");
+    find.set_halign(gtk::Align::Center);
+    status.set_child(Some(&find));
+    status
+}
+
 fn saved_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let rows = {
         let shell_ref = shell.borrow();
@@ -1844,16 +1877,32 @@ fn saved_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Courses you starred in this term. Delete removes one from the list.",
     );
     if rows.is_empty() {
-        let status = adw::StatusPage::new();
-        status.set_icon_name(Some("starred-symbolic"));
-        status.set_title("Nothing saved yet");
-        status.set_description(Some("Open a course and choose Save."));
-        status.set_vexpand(true);
-        root.append(&status);
+        root.append(&empty_saved_page());
         return root.upcast();
     }
     root.append(&course_list(shell, &rows, true, |_| {}));
     root.upcast()
+}
+
+fn professor_row(display: &str, count: usize) -> gtk::ListBoxRow {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(8);
+    row.set_margin_bottom(8);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    let label = gtk::Label::new(Some(display));
+    label.set_hexpand(true);
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    row.append(&label);
+    let unit = if count == 1 { "course" } else { "courses" };
+    let total = format!("{count} {unit}");
+    row.append(&dim_label(&total));
+    let item = gtk::ListBoxRow::new();
+    item.set_child(Some(&row));
+    accessibility::label(&item, &format!("{display}, {total}"));
+    item
 }
 
 fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -1898,23 +1947,13 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     root.append(&entry);
     let list = gtk::ListBox::new();
+    accessibility::label(&list, "Professor results");
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
     let names: Rc<Vec<String>> = Rc::new(people.iter().map(|(name, _, _)| name.clone()).collect());
     for (name, display, count) in &people {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.set_margin_top(8);
-        row.set_margin_bottom(8);
-        row.set_margin_start(12);
-        row.set_margin_end(12);
-        let label = gtk::Label::new(Some(display));
-        label.set_hexpand(true);
-        label.set_xalign(0.0);
-        row.append(&label);
-        row.append(&dim_label(&format!("{count} courses")));
-        let item = gtk::ListBoxRow::new();
-        item.set_child(Some(&row));
+        let item = professor_row(display, *count);
         attach_context_menu(
             &item,
             vec![
@@ -1968,7 +2007,12 @@ fn professor_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     back.set_halign(gtk::Align::Start);
     back.connect_clicked({
         let shell = shell.clone();
-        move |_| {
+        move |button| {
+            if let Some(detail) = button.root().and_downcast::<adw::Window>() {
+                detail.close();
+                shell.borrow().window.present();
+                return;
+            }
             shell.borrow().state.borrow_mut().professor = None;
             refresh(&shell);
         }
@@ -1998,7 +2042,6 @@ fn professor_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 section.schedule_summary(),
                 seat_wait_label(section)
             ));
-            row.set_subtitle_lines(2);
             group.add(&row);
         }
         root.append(&group);
@@ -2192,6 +2235,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             if *primary { " · primary" } else { "" }
         )));
         label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         label.set_margin_top(8);
         label.set_margin_bottom(8);
         label.set_margin_start(8);
@@ -2743,6 +2788,8 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     for (id, name) in &snap.plans {
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         label.set_margin_top(8);
         label.set_margin_bottom(8);
         label.set_margin_start(8);
@@ -2864,8 +2911,8 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         group.set_title("Requirements");
         for line in &snap.audit {
             let row = adw::ActionRow::new();
+            row.set_use_markup(false);
             row.set_title(line);
-            row.set_title_lines(3);
             group.add(&row);
         }
         main.append(&group);
@@ -5096,8 +5143,14 @@ fn sidebar_row(icon: &str, title: &str) -> gtk::ListBoxRow {
     row.set_margin_bottom(8);
     row.set_margin_start(10);
     row.set_margin_end(10);
-    row.append(&gtk::Image::from_icon_name(icon));
+    row.append(
+        &gtk::Image::builder()
+            .icon_name(icon)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build(),
+    );
     let label = gtk::Label::new(Some(title));
+    label.set_wrap(true);
     label.set_xalign(0.0);
     label.set_hexpand(true);
     row.append(&label);
@@ -5170,7 +5223,7 @@ fn meta_label(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("dim-label");
     label.set_xalign(1.0);
-    label.set_wrap(false);
+    label.set_wrap(true);
     label
 }
 

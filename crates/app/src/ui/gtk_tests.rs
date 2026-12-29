@@ -250,3 +250,89 @@ fn week_chart_scales_with_text_and_makes_space_for_weekends() {
     assert!(large.0 > small.0 && large.1 > small.1);
     assert!(weekend.0 > large.0);
 }
+
+#[gtk::test]
+#[ignore = "requires a display with GTK_A11Y=test"]
+fn catalog_rows_have_names_independent_of_visual_line_breaks() {
+    adw::init().unwrap();
+    let subject = subject_row("TEST", "Example subject with a long multiword title");
+    assert_eq!(subject.accessible_role(), gtk::AccessibleRole::ListItem);
+    assert_label(
+        &subject,
+        c"TEST, Example subject with a long multiword title",
+    );
+    let professor = professor_row("Example instructor", 1);
+    assert_eq!(professor.accessible_role(), gtk::AccessibleRole::ListItem);
+    assert_label(&professor, c"Example instructor, 1 course");
+    assert_label(
+        &professor_row("Example instructor", 3),
+        c"Example instructor, 3 courses",
+    );
+    let row = sidebar_row("starred-symbolic", "Saved");
+    assert_eq!(
+        row.child()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .accessible_role(),
+        gtk::AccessibleRole::Presentation
+    );
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn empty_saved_has_a_keyboard_destination_after_last_deletion() {
+    adw::init().unwrap();
+    let status = empty_saved_page();
+    let window = adw::Window::builder().content(&status).build();
+    let search = gio::SimpleAction::new("focus-search", None);
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action(&search);
+    window.insert_action_group("win", Some(&actions));
+    activate(&window);
+    let target = find_named(status.upcast_ref(), "saved-courses")
+        .unwrap()
+        .downcast::<gtk::Button>()
+        .unwrap();
+    assert!(target.grab_focus());
+    assert_eq!(target.action_name().as_deref(), Some("win.focus-search"));
+    window.destroy();
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn keyboard_focus_reveals_results_below_oversized_filters() {
+    adw::init().unwrap();
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let search = gtk::SearchEntry::new();
+    let filters = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    filters.set_height_request(1000);
+    let last = gtk::Button::with_label("Result");
+    page.append(&search);
+    page.append(&filters);
+    page.append(&last);
+    let scroll = search_viewport(&page)
+        .downcast::<gtk::ScrolledWindow>()
+        .unwrap();
+    let window = adw::Window::builder()
+        .default_width(520)
+        .default_height(400)
+        .content(&scroll)
+        .build();
+    activate(&window);
+    assert!(search.grab_focus());
+    assert!(page.child_focus(gtk::DirectionType::TabForward));
+    assert!(last.has_focus());
+    let adjustment = scroll.vadjustment();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while adjustment.value() + adjustment.page_size() < 1000.0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "result not scrolled into view"
+        );
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(adjustment.value() > 0.0);
+    window.destroy();
+}
