@@ -177,6 +177,11 @@ pub fn index_for_code(code: &str) -> Option<CatalogIndex> {
 }
 
 fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
+    // Drop the previous receiver even when switching back to the open term.
+    // Late successes and failures must neither write a cache nor change the menu.
+    if let Some(source) = shell.borrow_mut().term_download.take() {
+        source.remove();
+    }
     if shell.borrow().state.borrow().index.catalog.term.code == code {
         return;
     }
@@ -189,7 +194,7 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
         &format!("Downloading term {code} from Banner. This can take a minute."),
     );
     let code = code.to_string();
-    let (knowledge, subjects, campuses, attributes, description) = {
+    let (knowledge, description) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let knowledge = state
@@ -211,22 +216,16 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
                     .to_string()
             })
             .unwrap_or_default();
-        (
-            knowledge,
-            state.index.catalog.subjects.clone(),
-            state.index.catalog.campuses.clone(),
-            state.index.catalog.attributes.clone(),
-            description,
-        )
+        (knowledge, description)
     };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let client = BannerClient::default();
         let result = (|| {
             let sections = client.fetch_all_sections(&code)?;
-            let subjects = client.fetch_subjects(&code).ok().or(Some(subjects));
-            let campuses = client.fetch_campuses(&code).ok().or(Some(campuses));
-            let attributes = client.fetch_attributes(&code).ok().or(Some(attributes));
+            let subjects = client.fetch_subjects(&code).ok();
+            let campuses = client.fetch_campuses(&code).ok();
+            let attributes = client.fetch_attributes(&code).ok();
             let existing = catalog::load_cached(&code);
             let term = Term {
                 code: code.clone(),
@@ -243,49 +242,57 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
                 &knowledge,
                 now,
             );
-            catalog::save_cached(&merged)?;
-            Ok::<_, String>(merged.term.code)
+            Ok::<_, String>(CatalogIndex::build(merged))
         })();
         let _ = tx.send(result);
     });
-    let shell = shell.clone();
-    glib::timeout_add_local(Duration::from_millis(400), move || match rx.try_recv() {
-        Ok(Ok(code)) => {
-            if let Some(index) = index_for_code(&code) {
-                toast(&shell, &format!("Loaded {}", index.catalog.term.name()));
-                install_index(&shell, index);
+    let target = shell.clone();
+    let source = glib::timeout_add_local(Duration::from_millis(400), move || {
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Term download stopped".into()),
+        };
+        target.borrow_mut().term_download = None;
+        match result {
+            Ok(index) => {
+                match catalog::save_cached(&index.catalog) {
+                    Ok(()) => toast(&target, &format!("Loaded {}", index.catalog.term.name())),
+                    Err(error) => toast(&target, &format!("Loaded this term for the session. Could not save the catalog ({error}).")),
+                }
+                install_index(&target, index);
             }
-            glib::ControlFlow::Break
+            Err(error) => {
+                toast(&target, &format!("Could not download that term ({error})."));
+                // Keep the Banner entries in the menu so a failed download can be retried.
+                let shell = target.borrow();
+                let state = shell.state.borrow();
+                if let Some(i) = state
+                    .term_codes
+                    .iter()
+                    .position(|code| code == &state.index.catalog.term.code)
+                {
+                    shell.guard.set(true);
+                    shell.term_menu.set_selected(i as u32);
+                    shell.guard.set(false);
+                }
+            }
         }
-        Ok(Err(error)) => {
-            toast(&shell, &format!("Could not download that term ({error})."));
-            let current = shell
-                .borrow()
-                .state
-                .borrow()
-                .index
-                .catalog
-                .term
-                .code
-                .clone();
-            let terms = known_terms(&shell.borrow().state.borrow().index);
-            apply_term_model(&shell, &terms, &current);
-            glib::ControlFlow::Break
-        }
-        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        glib::ControlFlow::Break
     });
+    shell.borrow_mut().term_download = Some(source);
 }
 
 fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
-    let code = index.catalog.term.code.clone();
     {
         let shell_ref = shell.borrow();
         let mut state = shell_ref.state.borrow_mut();
-        state.data.preferences.selected_term_code = Some(code.clone());
-        planlogic::clamp_saved_credits(&mut state.data, &index.catalog.courses);
+        state.data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
+        planlogic::clamp_saved_credits(&mut state.data, &index);
         state.index = index;
         state.generated.clear();
+        state.picked = 0;
+        state.plan = None;
         state.course = None;
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
@@ -293,8 +300,6 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         shell_ref.lookups.borrow_mut().reset();
         persist(&mut state);
     }
-    let terms = known_terms(&shell.borrow().state.borrow().index);
-    apply_term_model(shell, &terms, &code);
     refresh(shell);
 }
 

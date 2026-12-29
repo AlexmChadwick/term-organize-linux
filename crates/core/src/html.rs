@@ -19,6 +19,20 @@ fn named_entity(name: &str) -> Option<&'static str> {
         "ldquo" => "“",
         "hellip" => "…",
         "eacute" => "é",
+        "egrave" => "è",
+        "aacute" => "á",
+        "iacute" => "í",
+        "oacute" => "ó",
+        "uacute" => "ú",
+        "ntilde" => "ñ",
+        "ccedil" => "ç",
+        "uuml" => "ü",
+        "ouml" => "ö",
+        "auml" => "ä",
+        "trade" => "™",
+        "deg" => "°",
+        "times" => "×",
+        "frac12" => "½",
         "copy" => "©",
         "reg" => "®",
         "bull" => "•",
@@ -40,7 +54,7 @@ pub fn decode_entities(input: &str) -> String {
             i += 1;
             continue;
         }
-        let end = (i + 1..chars.len().min(i + 13)).find(|&j| chars[j] == ';');
+        let end = (i + 1..chars.len().min(i + 12)).find(|&j| chars[j] == ';');
         let Some(semi) = end else {
             out.push('&');
             i += 1;

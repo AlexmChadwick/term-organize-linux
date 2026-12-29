@@ -16,8 +16,13 @@ pub struct Course {
     #[serde(default)]
     pub max_credits: f64,
     /// Banner `creditHours`. For a variable-credit course this is only the default.
-    /// Older catalogs omit it; the default is then 4 when that sits in the range.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Swift catalogs call this defaultCredits. Older Linux caches used creditHours.
+    #[serde(
+        default,
+        rename = "defaultCredits",
+        alias = "creditHours",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credit_hours: Option<f64>,
     #[serde(default)]
     pub attributes: Vec<String>,
@@ -66,7 +71,7 @@ impl Course {
         if !self.is_variable_credit() {
             return self.min_credits;
         }
-        let reported = self.credit_hours.unwrap_or(4.0);
+        let reported = self.credit_hours.unwrap_or(self.min_credits);
         if reported + 1e-9 >= self.min_credits && reported <= self.max_credits + 1e-9 {
             clamp_whole_credits(reported, self.min_credits, self.max_credits)
         } else {
