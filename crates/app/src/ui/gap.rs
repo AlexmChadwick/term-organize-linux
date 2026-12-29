@@ -452,7 +452,6 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         .title(&title)
         .default_width(760)
         .default_height(680)
-        .content(&clamp)
         .build();
     window.set_widget_name(&super::course_window_name(key));
     window.connect_close_request({
@@ -461,11 +460,11 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         move |closing| {
             let name = super::course_window_name(&key);
             let shell_ref = shell.borrow();
-            let other_open = shell_ref
-                .windows
-                .borrow()
-                .iter()
-                .any(|w| w != closing && w.widget_name().as_str() == name && w.is_visible());
+            let other_open = shell_ref.windows.borrow().iter().any(|w| {
+                w.window != *closing
+                    && w.window.widget_name().as_str() == name
+                    && w.window.is_visible()
+            });
             if !other_open {
                 let term = shell_ref.state.borrow().index.catalog.term.code.clone();
                 shell_ref.lookups.borrow_mut().leave(&term, &key);
@@ -473,11 +472,7 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             glib::Propagation::Proceed
         }
     });
-    if let Some(app) = shell.borrow().window.application() {
-        window.set_application(Some(&app));
-    }
-    window.present();
-    shell.borrow().windows.borrow_mut().push(window);
+    feedback::present_detail(shell, window, &clamp);
 }
 
 type LookupResult = Result<Option<course_page::MissingCoursePage>, String>;
@@ -719,7 +714,7 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 .windows
                 .borrow()
                 .iter()
-                .any(|w| w.widget_name().as_str() == name && w.is_visible());
+                .any(|w| w.window.widget_name().as_str() == name && w.window.is_visible());
             let found = match &result {
                 Ok(Some(page)) => Some(page.info.clone()),
                 _ => None,
@@ -896,13 +891,8 @@ pub fn open_professor_window(shell: &Rc<RefCell<Shell>>, name: &str) {
         .title(name)
         .default_width(720)
         .default_height(640)
-        .content(&page)
         .build();
-    if let Some(app) = shell.borrow().window.application() {
-        window.set_application(Some(&app));
-    }
-    window.present();
-    shell.borrow().windows.borrow_mut().push(window);
+    feedback::present_detail(shell, window, &page);
 }
 
 pub fn attach_course_drag(widget: &impl IsA<gtk::Widget>, key: &CourseKey) {

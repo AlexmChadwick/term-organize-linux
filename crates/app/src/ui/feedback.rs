@@ -21,6 +21,104 @@ fn needs_announcement(version: (u32, u32)) -> bool {
     version < (1, 6)
 }
 
+/// Keep the overlay and its queue when a live course update replaces the page.
+pub(super) struct DetailWindow {
+    pub window: adw::Window,
+    pub overlay: adw::ToastOverlay,
+    notices: Notices,
+}
+
+impl DetailWindow {
+    pub(super) fn new(window: adw::Window, page: &impl IsA<gtk::Widget>) -> Self {
+        let overlay = adw::ToastOverlay::new();
+        overlay.set_child(Some(page));
+        window.set_content(Some(&overlay));
+        Self {
+            window,
+            overlay,
+            notices: Default::default(),
+        }
+    }
+}
+
+pub(super) fn present_detail(
+    shell: &Rc<RefCell<Shell>>,
+    window: adw::Window,
+    page: &impl IsA<gtk::Widget>,
+) {
+    let detail = Rc::new(DetailWindow::new(window, page));
+    detail
+        .window
+        .set_application(shell.borrow().window.application().as_ref());
+    detail.window.connect_close_request({
+        let shell = Rc::downgrade(shell);
+        move |closing| {
+            if let Some(shell) = shell.upgrade() {
+                shell
+                    .borrow()
+                    .windows
+                    .borrow_mut()
+                    .retain(|item| item.window != *closing);
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    shell.borrow().windows.borrow_mut().push(detail.clone());
+    detail.window.present();
+}
+
+pub(super) fn notify_active_detail(windows: &[Rc<DetailWindow>], text: &str, error: bool) -> bool {
+    let Some(detail) = windows
+        .iter()
+        .find(|detail| detail.window.is_active() && detail.window.is_visible())
+    else {
+        return false;
+    };
+    show_notice(
+        detail.window.upcast_ref(),
+        &detail.notices,
+        text,
+        error,
+        |toast| detail.overlay.add_toast(toast),
+    );
+    true
+}
+
+fn show_notice(
+    parent: &gtk::Window,
+    notices: &Notices,
+    text: &str,
+    error: bool,
+    show: impl FnOnce(adw::Toast),
+) {
+    let toast = adw::Toast::builder().title(text).use_markup(false).build();
+    if error {
+        toast.set_priority(adw::ToastPriority::High);
+        toast.set_timeout(6);
+    }
+    let interrupted = {
+        let mut pending = notices.borrow_mut();
+        pending.retain(|notice| notice.upgrade().is_some());
+        enqueue(&mut pending, toast.downgrade(), error)
+    };
+    if needs_announcement((adw::major_version(), adw::minor_version())) {
+        parent.announce(
+            text,
+            if error {
+                gtk::AccessibleAnnouncementPriority::High
+            } else {
+                gtk::AccessibleAnnouncementPriority::Medium
+            },
+        );
+    }
+    show(toast);
+    // A high priority toast pauses the visible one. Dismiss it only once
+    // the error is showing, so queued notices stay put and nothing replays.
+    if let Some(previous) = interrupted.and_then(|notice| notice.upgrade()) {
+        previous.dismiss();
+    }
+}
+
 impl Shell {
     pub(super) fn dialog_parent(&self) -> gtk::Window {
         self.preferences
@@ -35,41 +133,18 @@ impl Shell {
         if text.is_empty() {
             return;
         }
-        let toast = adw::Toast::builder().title(text).use_markup(false).build();
-        if error {
-            toast.set_priority(adw::ToastPriority::High);
-            toast.set_timeout(6);
+        if notify_active_detail(&self.windows.borrow(), text, error) {
+            return;
         }
         let parent = self.dialog_parent();
-        let settings = parent.downcast_ref::<adw::PreferencesWindow>();
-        let interrupted = {
-            let mut pending = if settings.is_some() {
-                self.preferences_notices.borrow_mut()
-            } else {
-                self.notices.borrow_mut()
-            };
-            pending.retain(|notice| notice.upgrade().is_some());
-            enqueue(&mut pending, toast.downgrade(), error)
-        };
-        if needs_announcement((adw::major_version(), adw::minor_version())) {
-            parent.announce(
-                text,
-                if error {
-                    gtk::AccessibleAnnouncementPriority::High
-                } else {
-                    gtk::AccessibleAnnouncementPriority::Medium
-                },
-            );
-        }
-        if let Some(settings) = settings {
-            settings.add_toast(toast);
+        if let Some(settings) = parent.downcast_ref::<adw::PreferencesWindow>() {
+            show_notice(&parent, &self.preferences_notices, text, error, |toast| {
+                settings.add_toast(toast)
+            });
         } else {
-            self.toast.add_toast(toast);
-        }
-        // A high priority toast pauses the visible one. Dismiss it only once
-        // the error is showing, so queued notices stay put and nothing replays.
-        if let Some(previous) = interrupted.and_then(|notice| notice.upgrade()) {
-            previous.dismiss();
+            show_notice(&parent, &self.notices, text, error, |toast| {
+                self.toast.add_toast(toast)
+            });
         }
     }
 

@@ -98,7 +98,7 @@ struct Shell {
     sidebar: gtk::ListBox,
     guard: Cell<bool>,
     rendered_area: Cell<i32>,
-    windows: RefCell<Vec<adw::Window>>,
+    windows: RefCell<Vec<Rc<feedback::DetailWindow>>>,
     term_menu: gtk::DropDown,
     /// Divider share captured before an external reload, consumed by the rebuilt page.
     reload_pane_share: Cell<Option<f64>>,
@@ -5649,8 +5649,8 @@ fn update_prefs(shell: &Rc<RefCell<Shell>>, change: impl FnOnce(&mut SchedulePre
 fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     let name = course_window_name(key);
     let windows = shell.borrow().windows.borrow().clone();
-    for window in windows {
-        if window.widget_name().as_str() != name || !window.is_visible() {
+    for detail in windows {
+        if detail.window.widget_name().as_str() != name || !detail.window.is_visible() {
             continue;
         }
         let page = course_page(shell, key, false);
@@ -5660,7 +5660,7 @@ fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         clamp.set_tightening_threshold(480);
         clamp.set_vexpand(true);
         clamp.set_child(Some(&page));
-        window.set_content(Some(&clamp));
+        detail.overlay.set_child(Some(&clamp));
     }
 }
 
