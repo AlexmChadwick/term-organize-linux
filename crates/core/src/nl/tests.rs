@@ -679,6 +679,9 @@ fn denied_caps_do_not_override_the_survey_or_a_separate_maximum() {
         "Do not limit me to 2 classes a day",
         "I don't want only 2 classes a day",
         "I never want 2 classes a day",
+        "I don't think I want a maximum of 2 classes a day",
+        "There is no need to limit me to 2 classes a day",
+        "No maximum of 2 classes a day",
     ] {
         assert!(
             matches!(interpret(text), Err(InterpretError::NothingFound)),
@@ -693,6 +696,9 @@ fn denied_caps_do_not_override_the_survey_or_a_separate_maximum() {
         "I don't want more than 2 classes a day",
         "Not more than 2 classes a day",
         "I want a maximum of 2 classes a day",
+        "I don't like long days so max 2 classes a day",
+        "I can't focus for long because I want only 2 classes a day",
+        "No Fridays with a max of 2 classes a day",
     ] {
         assert_eq!(
             interpret(text).unwrap().applied(&base),
@@ -794,6 +800,7 @@ fn denied_preferences_leave_time_bands_unchanged() {
         "I do not prefer nights or evenings",
         "I don’t really prefer nights, mornings and evenings",
         "I never prefer nights",
+        "I don't think I prefer nights",
     ] {
         assert!(
             matches!(interpret(text), Err(InterpretError::NothingFound)),
@@ -810,6 +817,9 @@ fn denied_preferences_leave_time_bands_unchanged() {
         "I don't prefer mornings but prefer nights",
         "I don't ever prefer mornings but I prefer nights",
         "I do not usually prefer mornings and prefer nights",
+        "I don't prefer mornings because I prefer nights",
+        "I can't focus early so I prefer nights",
+        "I'm not an early riser I prefer nights",
     ] {
         assert_eq!(interpret(text).unwrap().applied(&base), preferred, "{text}");
     }

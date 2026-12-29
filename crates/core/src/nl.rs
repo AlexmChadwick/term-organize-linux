@@ -625,16 +625,28 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
 }
 
 // A denial can precede modifiers or the whole request ("don't ever
-// prefer", "don't want a maximum"). Stop at a separate wish.
+// prefer", "don't want a maximum"). It does not carry into a separate wish
+// ("don't like mornings so I prefer nights", "not a morning person I prefer").
 fn negated(prefix: &str) -> bool {
-    prefix
-        .rsplit([',', ';', '.', '!', '?', '\n'])
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .rev()
-        .take_while(|w| !matches!(*w, "and" | "or" | "but" | "yet" | "&"))
-        .any(|w| matches!(w, "no" | "not" | "never") || w.ends_with("n't") || w.ends_with("n’t"))
+    static BREAK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"[,;.!?\n&]|\b(?:and|or|but|yet|so|because|since|while|though|although)\b",
+        ))
+        .unwrap()
+    });
+    // "No Fridays" excludes a day, so a bare "no" does not deny what follows.
+    static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:not|never|no (?:way|need|desire|max(?:imum)?|limit)|\w+n['’]t)\b")
+            .unwrap()
+    });
+    static SUBJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w+)\s+i\b").unwrap());
+    let clause = BREAK.split(prefix).last().unwrap_or_default();
+    DENIAL.find_iter(clause).last().is_some_and(|denial| {
+        // "Don't think I prefer" still denies the preference.
+        SUBJECT
+            .captures_iter(&clause[denial.start()..])
+            .all(|m| matches!(&m[1], "think" | "believe" | "say" | "feel" | "that" | "way"))
+    })
 }
 
 fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
