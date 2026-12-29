@@ -32,13 +32,13 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Variable credits.** A course whose low and high credit values differ is variable credit. Search shows the range. On a schedule row and on a degree-plan semester, that course has a whole-number stepper labeled like `Credits: 4 (1 to 8)`. The value stays inside the catalog range.
 
-**Schedules.** Add courses, mark which ones are required, and generate. **Autofill** skips courses already in the schedule and reports how many it added. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
+**Schedules.** Add courses, mark which ones are required, and generate. **Autofill** skips courses already in the schedule and reports how many it added. Expand **Meeting times** to read or copy the full day, time, course code and CRN for each timed meeting. The week grid scales with text size and scrolls horizontally when needed. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
 
 **Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
 
 **Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
 
-**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. In Free rooms, choose the day of the week and enter the matching date in `YYYY-MM-DD` format. The page draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
+**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. In Free rooms, choose the day of the week and enter the matching date in `YYYY-MM-DD` format. Tab from the building search into the results. Up and Down move between rooms. Each row lists free times and scheduled classes in time order under a bar from 7:00 AM to 10:00 PM. In high contrast, solid blocks are occupied and gaps are free. A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
 
 Shortcuts:
 
@@ -60,6 +60,8 @@ Shortcuts:
 | Ctrl+Q | Quit |
 | F9 or Ctrl+Alt+0 | Show or hide the sidebar |
 
+Use the arrow keys to browse subjects, professors, courses, sections and rooms. Tab leaves these lists. After removing the last saved course, **Find courses to save** takes you back to Search.
+
 Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove the limit. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
 In Preferences, press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type.
@@ -79,6 +81,8 @@ cargo run --release -p termorganize
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
 `cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb. The GTK widget and D-Bus tests run separately under Xvfb in CI. To run the widget tests locally, use `GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test dbus-run-session -- xvfb-run -a cargo test -p termorganize ui::gtk_tests:: -- --ignored --test-threads=1`.
+
+The [GTK accessibility audit](.github/workflows/gtk-audit.yml) runs [a synthetic desktop session](tests/gtk_audit.py) with Orca and Accerciser on Ubuntu 24.04. It checks the name and role of the focused control on each page, sends real keystrokes and checks Orca's speech log for room availability. The job uses high contrast and 18 pt text. Its `gtk-high-contrast` screenshots are available for one day to review wrapping, clipping and visible focus. Run this check in a disposable desktop with a private D-Bus session. Orca logs speech from the whole session.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
 

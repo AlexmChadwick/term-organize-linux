@@ -1,6 +1,7 @@
 """Inspect a synthetic session under Xvfb using Accerciser and Orca."""
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import subprocess
 import sys
@@ -50,6 +51,14 @@ def keys(*sequence):
     settle(0.5)
 
 
+def capture(view):
+    # Only the disposable Xvfb job supplies a screenshot directory.
+    if len(sys.argv) > 2:
+        directory = Path(sys.argv[2])
+        directory.mkdir(exist_ok=True)
+        subprocess.run(["scrot", str(directory / f"{view}.png")], check=True)
+
+
 def walk(root):
     yield root
     for child in root:
@@ -57,22 +66,48 @@ def walk(root):
             yield from walk(child)
 
 
-def inspect(app, viewer, view, details=True):
-    controls = []
-    focused = []
-    for item in walk(app):
-        states = item.getState()
-        role = item.getRoleName()
-        if states.contains(pyatspi.STATE_FOCUSED):
-            viewer.node.acc = item
-            viewer.onAccChanged(item)
-            focused.append(viewer.label_role.get_text())
-        if states.contains(pyatspi.STATE_FOCUSABLE) or role in ("image", "heading", "list"):
-            controls.append((role, item.name[:100]))
-    print(view, "focus", focused)
-    if details:
-        print(view, len(controls), "controls and landmarks", controls[24:50], controls[-16:])
-    return focused
+# Strings reported by the English GTK 4.14 AT-SPI backend. A role on its
+# own is insufficient for a row because the user needs its accessible name.
+AREAS = (
+    ("Search", "entry: Search courses", "toggle button: All course levels"),
+    ("Subjects", "list item: ", "push button: Sort by Code"),
+    ("Saved", "list item: CS 3000", "Main menu"),
+    ("Professors", "entry: Search professors", "list item: "),
+    ("Rooms", "entry: Search buildings", "Free"),
+    ("Schedules", "push button: New schedule", "list item: Example"),
+    ("Degrees", "push button: New degree plan", "push button: Import PDF"),
+    ("Watchlist", "push button: Check seats", "CRN 12345"),
+)
+
+
+def inspect(app, viewer, view, expected="", landmark=None):
+    # A page change replaces the tree. Retry from the application root if a
+    # proxy expires or GTK is still building the next page.
+    deadline = time.monotonic() + 15
+    while True:
+        focused = []
+        found = landmark is None
+        try:
+            for item in walk(app):
+                if not found and item.name == landmark:
+                    found = True
+                if item.getState().contains(pyatspi.STATE_FOCUSED):
+                    viewer.node.acc = item
+                    viewer.onAccChanged(item)
+                    focused.append(viewer.label_role.get_text())
+            if found and (not expected or any(expected in name for name in focused)):
+                print(view, "focus", focused)
+                if not view.endswith(" Tab"):
+                    capture(view)
+                return
+        except GLib.Error:
+            if time.monotonic() >= deadline:
+                raise
+        if time.monotonic() >= deadline:
+            if not found:
+                raise AssertionError(f"{view} missing {landmark!r}")
+            raise AssertionError(f"{view} expected {expected!r}, got {focused!r}")
+        settle(0.4)
 
 
 def action(name):
@@ -91,19 +126,85 @@ def stop(process):
         process.wait()
 
 
+def traverse(app, viewer):
+    inspect(app, viewer, "Welcome")
+    keys("Tab")
+    inspect(app, viewer, "Welcome Tab", "push button: Continue")
+    keys("Escape")
+    settle(1)
+    for index, (view, expected, target) in enumerate(AREAS, 1):
+        keys(f"ctrl+{index}")
+        settle(0.4)
+        inspect(app, viewer, view, expected)
+        keys("Tab")
+        inspect(app, viewer, view + " Tab", target)
+        keys("shift+Tab")
+        if view in ("Saved", "Professors"):
+            keys(f"ctrl+{index}")
+            if view == "Professors":
+                keys("Tab")
+            keys("Return")
+            settle(1)
+            title = "Save CS 3000" if view == "Saved" else "All professors"
+            inspect(app, viewer, view + " detail", title)
+            keys("Tab")
+            next_control = "Add CS 3000 to schedule" if view == "Saved" else "list item: CRN"
+            inspect(app, viewer, view + " detail Tab", next_control)
+            keys("alt+F4")
+            settle(1)
+        if view == "Rooms":
+            keys("ctrl+5", "Tab", "Down")
+            inspect(app, viewer, "Room results", "Free")
+        if view == "Schedules":
+            action("generate")
+            inspect(app, viewer, "Schedule preview", landmark="Meeting times")
+            # The chart sits below the survey in the right pane at 18 pt.
+            subprocess.run(["xdotool", "mousemove", "1050", "610", "click",
+                            "--repeat", "45", "--delay", "40", "5"], check=True)
+            settle(1)
+            capture("Week")
+
+    keys("ctrl+comma")
+    inspect(app, viewer, "Preferences", "Color scheme")
+    for control in ("Show weekends", "Check watched sections",
+                    "spin button: Minutes between seat checks"):
+        keys("Tab")
+        inspect(app, viewer, "Preferences Tab", control)
+    keys("alt+F4")
+    action("about")
+    inspect(app, viewer, "About", "push button: ")
+    keys("alt+F4")
+    # The portal may own these windows, so record their observed focus
+    # without requiring a particular file chooser or printer backend.
+    for key, title in (("ctrl+o", "PDF import"), ("ctrl+e", "Export"), ("ctrl+p", "Print")):
+        keys(key)
+        settle(1)
+        inspect(app, viewer, title)
+        keys("Tab")
+        inspect(app, viewer, title + " Tab")
+        keys("Escape")
+        settle(1)
+
+
 def audit(executable, folder):
     (folder / "user.json").write_text(json.dumps(fixture()))
     log = folder / "orca.log"
-    reader = subprocess.Popen(["orca", "--debug-file", str(log)])
-    settle(4)
-    try:
-        node = Node(None)
-    except TypeError:
-        node = Node()
-    viewer = InterfaceViewer(node, None)
-    viewer.init()
-    process = subprocess.Popen([executable], env=dict(os.environ, TERMORGANIZE_DATA=str(folder)))
-    try:
+    with ExitStack() as cleanup:
+        reader = subprocess.Popen(["orca", "--debug-file", str(log)])
+        cleanup.callback(stop, reader)
+        settle(4)
+        # Accerciser 3.46 added a window manager argument to Node.
+        try:
+            node = Node(None)
+        except TypeError:
+            node = Node()
+        viewer = InterfaceViewer(node, None)
+        viewer.init()
+        warnings = folder / "gtk.log"
+        stderr = cleanup.enter_context(warnings.open("w"))
+        process = subprocess.Popen([executable], stderr=stderr,
+                                   env=dict(os.environ, TERMORGANIZE_DATA=str(folder)))
+        cleanup.callback(stop, process)
         for _ in range(60):
             settle(0.5)
             app = next((a for a in node.desktop if a and a.get_process_id() == process.pid), None)
@@ -111,66 +212,20 @@ def audit(executable, folder):
                 break
         assert app and reader.poll() is None, "Missing application or screen reader"
         settle(1)
-        inspect(app, viewer, "Welcome")
-        keys("Tab")
-        inspect(app, viewer, "Welcome Tab", False)
-        keys("Escape")
-        settle(1)
-        for index, view in enumerate(("Search", "Subjects", "Saved", "Professors", "Rooms",
-                                      "Schedules", "Degrees", "Watchlist"), 1):
-            keys(f"ctrl+{index}")
-            settle(0.4)
-            inspect(app, viewer, view)
-            keys("Tab")
-            inspect(app, viewer, view + " Tab", False)
-            keys("shift+Tab")
-            if index in (3, 4):
-                keys(f"ctrl+{index}")
-                target = inspect(app, viewer, view + " before activation", False)
-                if index == 4 or "list: Saved courses" in target:
-                    keys("Tab")
-                keys("Return")
-                settle(1)
-                inspect(app, viewer, view + " detail")
-                if app.childCount > 1:
-                    keys("Tab")
-                    inspect(app, viewer, view + " detail Tab", False)
-                    keys("alt+F4")
-                    settle(1)
-            if index == 5:
-                keys("ctrl+5", "Tab", "Down")
-                inspect(app, viewer, "Room results", False)
-            if index == 6:
-                action("generate")
-                inspect(app, viewer, "Schedule preview")
-        keys("ctrl+comma")
-        inspect(app, viewer, "Preferences")
-        for _ in range(4):
-            keys("Tab")
-            inspect(app, viewer, "Preferences Tab", False)
-        keys("alt+F4")
-        action("about")
-        inspect(app, viewer, "About")
-        keys("alt+F4")
-        for key, title in (("ctrl+o", "PDF import"), ("ctrl+e", "Export"), ("ctrl+p", "Print")):
-            keys(key)
-            settle(1)
-            inspect(app, viewer, title)
-            keys("Tab")
-            inspect(app, viewer, title + " Tab", False)
-            keys("Escape")
-            settle(1)
+        traverse(app, viewer)
         assert reader.poll() is None
-    finally:
-        stop(reader)
-        stop(process)
-        if log.exists():
-            lines = log.read_text(errors="replace").splitlines()
-            print("Orca log lines", len(lines))
-            for line in lines:
-                if "SPEECH OUTPUT" in line:
-                    print(line.split(" {")[0][:220])
+    for line in warnings.read_text(errors="replace").splitlines():
+        print(line)
+        assert "exceeds AdwApplicationWindow" not in line and "Gtk-CRITICAL" not in line, line
+    lines = log.read_text(errors="replace").splitlines()
+    speech = [line.split(" {")[0] for line in lines if "SPEECH OUTPUT" in line]
+    for line in speech:
+        print(line[:220])
+    assert any("Room availability" in line or "Free 7:00" in line for line in speech), (
+        "Orca did not announce the room results"
+    )
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    audit(sys.argv[1], Path(tmp))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        audit(sys.argv[1], Path(tmp))

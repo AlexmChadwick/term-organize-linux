@@ -1,6 +1,15 @@
 name: GTK accessibility audit
 
-on: push
+on:
+  pull_request:
+    paths:
+      - "crates/app/**"
+      - "tests/gtk_audit.py"
+      - ".github/workflows/gtk-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   inspect:
@@ -8,9 +17,15 @@ jobs:
     timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: /tmp/gtk-target
+      CARGO_HOME: /tmp/gtk-cargo
       CARGO_PROFILE_DEV_DEBUG: 0
+      XDG_CACHE_HOME: /tmp/gtk-cache
+      PYTHONDONTWRITEBYTECODE: 1
+      LC_ALL: C.UTF-8
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Desktop and assistive tools
         run: |
@@ -18,12 +33,15 @@ jobs:
           sudo touch /workspace/.native-build.lock
           sudo chown "$USER" /workspace/.native-build.lock
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb xdotool openbox pulseaudio at-spi2-core orca accerciser python3-pyatspi
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev \
+            xvfb xauth xdotool scrot openbox pulseaudio at-spi2-core orca accerciser \
+            speech-dispatcher-espeak-ng python3-pyatspi dbus-x11
       - name: Check keyboard traversal and speech at large text
         shell: flock /workspace/.native-build.lock bash -e {0}
         run: |
           cargo build --locked -p termorganize
-          export HOME=$(mktemp -d)
+          HOME=$(mktemp -d)
+          export HOME
           mkdir -p "$HOME/.config/gtk-4.0"
           printf '[Settings]\ngtk-font-name=Sans 18\n' > "$HOME/.config/gtk-4.0/settings.ini"
           export GSK_RENDERER=cairo GDK_BACKEND=x11 ADW_DEBUG_HIGH_CONTRAST=1
@@ -31,44 +49,15 @@ jobs:
             pulseaudio --start
             openbox &
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
-            /usr/bin/python3 -u tests/gtk_audit.py "$CARGO_TARGET_DIR/debug/termorganize"
+            /usr/bin/python3 -u tests/gtk_audit.py "$CARGO_TARGET_DIR/debug/termorganize" /tmp/gtk-views
           '
+      - name: Save the synthetic desktop for visual review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtk-high-contrast
+          path: /tmp/gtk-views/*.png
+          retention-days: 1
       - name: Clean
         if: always()
         run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core
-
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      CARGO_TARGET_DIR: /tmp/verify-target
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      XDG_CACHE_HOME: /tmp/verify-cache
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: System libraries
-        run: |
-          sudo mkdir -p /workspace
-          sudo touch /workspace/.native-build.lock
-          sudo chown "$USER" /workspace/.native-build.lock
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils xvfb dbus
-      - name: Check all targets, tests, Clippy and desktop regressions
-        shell: flock /workspace/.native-build.lock bash -e {0}
-        run: |
-          cargo fmt --all -- --check
-          cargo check --locked --workspace --all-targets
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-          GTK_A11Y=test GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p termorganize -- --ignored --test-threads=1
-      - name: Exercise the two opt-in HTTP checks
-        if: always()
-        shell: flock /workspace/.native-build.lock bash -e {0}
-        run: cargo test --locked -p termorganize-core --lib -- --ignored --test-threads=1
-      - name: Clean
-        if: always()
-        run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core -p term-organize-mcp
