@@ -76,6 +76,8 @@ struct State {
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
     folder_sync: store::FolderSync,
+    /// Carries notices out of `persist`, which has no window to report to.
+    toasts: adw::ToastOverlay,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -277,6 +279,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         missing_watch: HashSet::new(),
         stamp,
         folder_sync,
+        toasts: adw::ToastOverlay::new(),
     }));
     load_saved_requirements(&state);
 
@@ -330,7 +333,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     menu_button.set_menu_model(Some(&menu_model()));
     header.pack_end(&menu_button);
 
-    let toast = adw::ToastOverlay::new();
+    let toast = state.borrow().toasts.clone();
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
@@ -451,10 +454,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     window.present();
     if let Some(error) = folder_error {
-        self::toast(
-            &shell,
-            &format!("Folder sync paused. {error}. Reopen the app to retry."),
-        );
+        self::toast(&shell, &folder_paused_message(&error));
     }
     if smoke {
         let app = app.clone();
@@ -4886,6 +4886,15 @@ fn persist(state: &mut State) {
         state.data = data;
         state.stamp = stamp;
     }
+    if let Some(error) = state.folder_sync.take_notice() {
+        let toast = adw::Toast::new(&folder_paused_message(&error));
+        toast.set_timeout(0);
+        state.toasts.add_toast(toast);
+    }
+}
+
+fn folder_paused_message(error: &str) -> String {
+    format!("Folder sync paused. {error}. Reopen the app to retry.")
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
