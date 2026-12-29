@@ -143,6 +143,7 @@ fn bundled_instructor_emails_stay_on_northeastern_domains() {
                 if let Some(email) = instructor["email"].as_str() {
                     for address in email.split(' ') {
                         let (local, domain) = address.split_once('@').expect("complete address");
+                        assert!(is_northeastern_address(address), "CRN {}", section.crn);
                         assert!(!local.is_empty() && !local.contains(char::is_whitespace));
                         assert!(
                             domain.eq_ignore_ascii_case("northeastern.edu")

@@ -17,13 +17,13 @@ SHARED CONTRACT
 
 `term-organize-mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io) server. It speaks JSON-RPC 2.0 over stdin and stdout, protocol version `2025-06-18`, one JSON object per line. It does not use Content-Length framing. It reads the bundled Fall 2026 (`202710`) and Spring 2027 (`202730`) catalogs only. It can also read and update degree plans in the same `user.json` the Term Organize app loads.
 
-The server does not use the network, does not log in, and does not return student name or student ID. Those fields can sit in the file after a PDF import. They stay there for the app, and they are left out of every MCP response.
+The server does not use the network, does not log in, and does not return the stored student name or student ID fields. Those fields can sit in the file after a PDF import. They stay there for the app. The paragraphs below cover copies of those values in other text.
 
 Instructor addresses pass through the app's filter (`crates/core/src/email.rs`). Only the exact domains `northeastern.edu` and `neu.edu` qualify, regardless of ASCII case. Multiple qualifying addresses share one space-separated field. If none qualify, the field is omitted. The server also filters addresses in free text before creating the two copies of each tool result. It removes addresses with a quoted local part, such as `"test alias"@example.org`, even on an allowed domain.
 
 Storage errors preserve local file paths, including directory names that contain `@`. A malformed plan file produces a path and a diagnostic without quoting the file contents.
 
-The server collects nonempty student names and IDs from all plans in the same `user.json`. It replaces exact standalone matches in plan names, course titles and row labels with `[redacted]`, even on plans created by hand. Matching is case-sensitive. A letter or digit immediately before or after a value prevents a match. Stored text stays intact. Avoid putting personal information in free text or request IDs. The server cannot recognize arbitrary personal details and must return request IDs to the client.
+The server collects nonempty student names and IDs from all plans in the same `user.json`. It replaces exact standalone matches in plan names, course titles and row labels with `[redacted]`, even on plans created by hand. Matching is case-sensitive. A letter or digit immediately before or after a value prevents a match, and overlapping occurrences are each checked. A match that runs into an address hides the whole address. Removing an address can join the words around it, so these three fields are matched again after address filtering. Stored text stays intact. Avoid putting personal information in free text or request IDs. The server cannot recognize arbitrary personal details and must return request IDs to the client.
 
 ## Stdio errors
 

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
+use termorganize_core::email::{prose_addresses_in, redact_json_emails};
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::model::{
     Course, CourseKey, CourseSection, DaySet, DegreePlan, DegreePlanCourse, DegreePlanTerm,
@@ -617,18 +618,62 @@ fn private_fields(plans: &[DegreePlan]) -> HashSet<&str> {
         .collect()
 }
 
-// Match against the original display text so overlapping names and IDs are
-// hidden in full, regardless of plan order. Keep course keys and IDs intact.
+const REDACTED: &str = "[redacted]";
+
+// Match the original display text first, so a name that runs into an address is
+// still seen whole. Removing an address can join the words around it, so filter
+// and match again until the text is stable. The server's own address filter
+// then has nothing left to change. Keep course keys and IDs intact.
 fn plan_text(fields: &HashSet<&str>, text: &str) -> String {
+    let mut clean = hide_fields(fields, text);
+    loop {
+        let mut filtered = Value::String(clean.clone());
+        redact_json_emails(&mut filtered);
+        let next = hide_fields(fields, filtered.as_str().unwrap_or_default());
+        if next == clean {
+            return clean;
+        }
+        clean = next;
+    }
+}
+
+fn hide_fields(fields: &HashSet<&str>, text: &str) -> String {
+    let range = |part: &str| {
+        let start = part.as_ptr() as usize - text.as_ptr() as usize;
+        (start, start + part.len())
+    };
+    let markers: Vec<(usize, usize)> = text
+        .match_indices(REDACTED)
+        .map(|(_, marker)| range(marker))
+        .collect();
+    // A match that takes part of an address or an earlier marker takes all of
+    // it. Cutting an address apart would hide it from the address filter.
+    let whole: Vec<(usize, usize)> = prose_addresses_in(text)
+        .into_iter()
+        .map(range)
+        .chain(markers.iter().copied())
+        .collect();
     let mut spans = Vec::new();
     for &private in fields {
-        for (start, _) in text.match_indices(private) {
-            let end = start + private.len();
-            if !text[..start].ends_with(char::is_alphanumeric)
-                && !text[end..].starts_with(char::is_alphanumeric)
-            {
-                spans.push((start, end));
+        // match_indices skips overlaps, even past a candidate rejected here.
+        for (mut start, _) in text.char_indices() {
+            if !text[start..].starts_with(private) {
+                continue;
             }
+            let mut end = start + private.len();
+            if text[..start].ends_with(char::is_alphanumeric)
+                || text[end..].starts_with(char::is_alphanumeric)
+                || markers.iter().any(|&(a, b)| a <= start && end <= b)
+            {
+                continue;
+            }
+            for &(a, b) in &whole {
+                if start < b && a < end {
+                    start = start.min(a);
+                    end = end.max(b);
+                }
+            }
+            spans.push((start, end));
         }
     }
     spans.sort_unstable();
@@ -637,7 +682,7 @@ fn plan_text(fields: &HashSet<&str>, text: &str) -> String {
     for (start, end) in spans {
         if start >= last {
             clean.push_str(&text[last..start]);
-            clean.push_str("[redacted]");
+            clean.push_str(REDACTED);
         }
         last = last.max(end);
     }
@@ -1419,6 +1464,49 @@ mod tests {
         assert_eq!(
             plan_text(&fields, "TEST NAME (TEST)"),
             "[redacted] ([redacted])"
+        );
+    }
+
+    fn named(name: &str) -> [DegreePlan; 1] {
+        [DegreePlan {
+            student_name: Some(name.into()),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn a_rejected_match_does_not_hide_an_overlapping_one() {
+        let plans = named("LI LI");
+        let fields = private_fields(&plans);
+        assert_eq!(plan_text(&fields, "ALI LI LI"), "ALI [redacted]");
+        assert_eq!(plan_text(&fields, "LI LI LI"), "[redacted]");
+        assert_eq!(plan_text(&fields, "ALI LI LIT"), "ALI LI LIT");
+    }
+
+    #[test]
+    fn address_cleanup_and_name_matching_cannot_undo_each_other() {
+        let plans = named("Jane Doe");
+        let fields = private_fields(&plans);
+        for (stored, shown) in [
+            ("Jane contact@outside.test Doe", "[redacted]"),
+            ("Jane  Doe contact@outside.test", "[redacted] "),
+            ("Jane Doe@outside.test", "[redacted]"),
+            ("Plan x@bad .test drop@outside.test", "Plan "),
+        ] {
+            assert_eq!(plan_text(&fields, stored), shown, "{stored}");
+        }
+        let plans = named("doe");
+        let fields = private_fields(&plans);
+        assert_eq!(
+            plan_text(&fields, "Ask jane.doe@outside.test"),
+            "Ask [redacted]"
+        );
+        // A value that occurs inside the marker must not wrap it again.
+        let plans = named("redacted");
+        let fields = private_fields(&plans);
+        assert_eq!(
+            plan_text(&fields, "redacted [redacted]"),
+            "[redacted] [redacted]"
         );
     }
 

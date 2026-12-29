@@ -743,6 +743,57 @@ fn imported_fields_are_private_on_other_plans_and_new_writes() {
 }
 
 #[test]
+fn imported_names_stay_hidden_after_address_cleanup_and_overlapping_matches() {
+    use termorganize_core::model::{DegreePlan, DegreePlanCourse, DegreePlanTerm, PlanSeason};
+    use termorganize_core::{store, UserData};
+
+    let mut client = Client::start(&[]);
+    let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+    term.courses.push(DegreePlanCourse::other(
+        "Jane contact@outside.test Doe",
+        "Jane  Doe contact@outside.test",
+        3.0,
+    ));
+    let mut data = UserData::default();
+    let joined = data.add_degree_plan(DegreePlan {
+        name: "Jane contact@outside.test Doe".into(),
+        terms: vec![term],
+        ..Default::default()
+    });
+    let overlapped = data.add_degree_plan(DegreePlan {
+        name: "ALI LI LI".into(),
+        ..Default::default()
+    });
+    for name in ["Jane Doe", "LI LI"] {
+        data.add_degree_plan(DegreePlan {
+            student_name: Some(name.into()),
+            ..Default::default()
+        });
+    }
+    store::save_user(&client.dir, &data).unwrap();
+    client.initialize();
+
+    // Client::call checks that the text block matches structuredContent.
+    let listed = client.call(2, "list_plans", json!({}));
+    assert_eq!(listed["plans"][0]["name"], "[redacted]");
+    assert_eq!(listed["plans"][1]["name"], "ALI [redacted]");
+    let read = client.call(3, "get_plan", json!({"plan_id":joined}));
+    assert_eq!(read["name"], "[redacted]");
+    let row = &read["terms"][0]["courses"][0];
+    assert_eq!(row["label"], "[redacted]");
+    assert_eq!(row["title"], "[redacted] ");
+    let other = client.call(4, "get_plan", json!({"plan_id":overlapped}));
+    assert_eq!(other["name"], "ALI [redacted]");
+
+    let saved = store::load_user_checked(&client.dir).unwrap();
+    for (after, before) in saved.degree_plans.iter().zip(&data.degree_plans) {
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.terms, before.terms);
+    }
+    client.finish();
+}
+
+#[test]
 fn pinned_section_has_the_same_availability_and_instructors_across_tools() {
     let mut client = Client::start(&[]);
     client.initialize();
