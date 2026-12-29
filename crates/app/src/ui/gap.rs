@@ -1290,8 +1290,26 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
         return;
     }
 
-    // One worker owns the attribute cache at a time. Publish local answers
-    // before asking Banner about courses absent from every loaded term.
+    drop(state);
+    drop(shell_ref);
+    start_attribute_lookup(
+        shell,
+        loading,
+        indexes,
+        AttributeRepository::new(BannerClient::default(), store::data_dir()),
+    );
+}
+
+// One worker owns the attribute cache at a time. Publish local answers
+// before asking Banner about courses absent from every loaded term.
+pub(super) fn start_attribute_lookup(
+    shell: &Rc<RefCell<Shell>>,
+    loading: &HashSet<CourseKey>,
+    indexes: Vec<CatalogIndex>,
+    mut repo: AttributeRepository<impl termorganize_core::nupath::AttributeSource + Send + 'static>,
+) {
+    let shell_ref = shell.borrow();
+    let mut state = shell_ref.state.borrow_mut();
     state.loading_attributes = true;
     let term = state.index.catalog.term.code.clone();
     let sections_updated_at = state.index.catalog.sections_updated_at;
@@ -1303,7 +1321,6 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
         .collect();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut repo = AttributeRepository::new(BannerClient::default(), store::data_dir());
         repo.forget_missing(&retry);
         let local = repo.local_answers(&keys, &indexes);
         let remaining: Vec<_> = keys
@@ -1326,7 +1343,7 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
             Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
             Err(TryRecvError::Disconnected) => (HashMap::new(), true),
         };
-        let redraw = {
+        {
             let shell_ref = shell.borrow();
             let mut state = shell_ref.state.borrow_mut();
             state.loading_attributes = !done;
@@ -1344,11 +1361,8 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
                     }
                 }
             }
-            state.area == 6
-        };
-        if redraw {
-            refresh(&shell);
         }
+        refresh_degree_data(&shell, false);
         if done {
             glib::ControlFlow::Break
         } else {
@@ -1462,7 +1476,7 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
                 &shell,
                 &format!("Checked {checked} terms. {found} older catalog entries."),
             );
-            refresh(&shell);
+            refresh_degree_data(&shell, true);
             glib::ControlFlow::Break
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -1750,9 +1764,12 @@ fn petition_card(
     card.add_css_class("card");
     card.add_css_class("semester-card");
     card.append(&heading_label(&question.question()));
-    card.append(&selectable(&question.explanation()));
+    let explanation = selectable(&question.explanation());
+    explanation.set_widget_name(&format!("petition-explanation-{}", question.id()));
+    card.append(&explanation);
     let minimum = CourseNumberChoice::suggested_minimum(&question.ranges, None);
     let entry = gtk::Entry::builder()
+        .name(format!("petition-minimum-{}", question.id()))
         .placeholder_text("Minimum, like 2000")
         .text(minimum.to_string())
         .build();

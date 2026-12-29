@@ -47,3 +47,7 @@ jobs:
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
             cargo test -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
+      - name: Degree editor focus during attribute lookups
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            cargo test -p termorganize ui::degree_tests::degree_edits_survive_local_and_delayed_banner_answers -- --ignored --exact

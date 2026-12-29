@@ -304,7 +304,6 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         }
     }
     apply_scheme(&data.preferences);
-    let term_name = index.catalog.term.name();
     let state = Rc::new(RefCell::new(initial_state(
         index,
         data,
@@ -313,6 +312,12 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     )));
     load_saved_requirements(&state);
 
+    let shell = build_shell(app, state);
+    show_shell(app, shell, open, smoke);
+}
+
+fn build_shell(app: &adw::Application, state: Rc<RefCell<State>>) -> Rc<RefCell<Shell>> {
+    let term_name = state.borrow().index.catalog.term.name();
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("navigation-sidebar");
     sidebar.set_selection_mode(gtk::SelectionMode::Single);
@@ -383,17 +388,17 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         .build();
     window.add_css_class("termorganize");
 
-    let shell = Rc::new(RefCell::new(Shell {
+    Rc::new(RefCell::new(Shell {
         state,
         content,
-        toast: toast.clone(),
-        window: window.clone(),
-        split: split.clone(),
+        toast,
+        window,
+        split,
         title,
-        sidebar: sidebar.clone(),
+        sidebar,
         guard: Cell::new(false),
         windows: RefCell::new(Vec::new()),
-        term_menu: term.clone(),
+        term_menu: term,
         keep_focus: Cell::new(None),
         reload_pane_share: Cell::new(None),
         user_monitor: None,
@@ -401,7 +406,18 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         details_attempted: RefCell::new(HashSet::new()),
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
-    }));
+    }))
+}
+
+fn show_shell(
+    app: &adw::Application,
+    shell: Rc<RefCell<Shell>>,
+    open: Option<String>,
+    smoke: bool,
+) {
+    let sidebar = shell.borrow().sidebar.clone();
+    let split = shell.borrow().split.clone();
+    let window = shell.borrow().window.clone();
     gap::install_css();
     gap::install_term_menu(&shell, smoke);
 
@@ -2791,12 +2807,9 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     plan_title.set_wrap(true);
     main.append(&plan_title);
     main.append(&dim_label(&snap.totals));
-    if !snap.checks.is_empty() {
-        main.append(&heading_label("Checks"));
-        for line in &snap.checks {
-            main.append(&selectable(line));
-        }
-    }
+    let checks = degree_panel("degree-checks");
+    show_degree_checks(&checks, &snap.checks);
+    main.append(&checks);
     let catalog = adw::PreferencesGroup::new();
     catalog.set_title("Catalog");
     catalog.set_description(Some(
@@ -2811,33 +2824,17 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     catalog.add(&path);
     main.append(&catalog);
-    if !snap.audit.lines.is_empty() {
-        let group = adw::PreferencesGroup::new();
-        group.set_title("Requirements");
-        for line in &snap.audit.lines {
-            let row = adw::ActionRow::new();
-            row.set_use_markup(false);
-            row.set_title(line);
-            row.set_title_lines(3);
-            group.add(&row);
-        }
-        main.append(&group);
-    }
-    if !snap.audit.retry.is_empty() {
-        let button = gtk::Button::with_label("Retry NUpath lookup");
-        let shell = shell.clone();
-        let keys = snap.audit.retry.clone();
-        button.connect_clicked(move |_| {
-            shell.borrow().state.borrow_mut().retry_unresolved(&keys);
-            refresh(&shell);
-        });
-        main.append(&button);
-    }
+    let requirements = degree_panel("degree-audit");
+    show_requirements(&requirements, shell, &snap.audit);
+    main.append(&requirements);
     main.append(&gap::equivalence_section(shell));
     main.append(&gap::petition_section(shell, &snap.audit));
     main.append(&heading_label("Semesters"));
-    main.append(&gap::semester_section(shell));
+    let semesters = degree_panel("degree-semesters");
+    semesters.append(&gap::semester_section(shell));
+    main.append(&semesters);
     let add = gtk::Entry::builder()
+        .name("degree-add-course")
         .placeholder_text("Add CS 3000 to the last semester")
         .build();
     add.connect_activate({
@@ -2859,6 +2856,99 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .build(),
     ));
     paned.upcast()
+}
+
+fn degree_panel(name: &str) -> gtk::Box {
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    panel.set_widget_name(name);
+    panel
+}
+
+fn clear_panel(panel: &gtk::Box) {
+    while let Some(child) = panel.first_child() {
+        panel.remove(&child);
+    }
+}
+
+fn show_degree_checks(panel: &gtk::Box, checks: &[String]) {
+    clear_panel(panel);
+    panel.set_visible(!checks.is_empty());
+    if !checks.is_empty() {
+        panel.append(&heading_label("Checks"));
+        for line in checks {
+            panel.append(&selectable(line));
+        }
+    }
+}
+
+fn show_requirements(panel: &gtk::Box, shell: &Rc<RefCell<Shell>>, audit: &AuditSnap) {
+    clear_panel(panel);
+    panel.set_visible(!audit.lines.is_empty());
+    if !audit.lines.is_empty() {
+        let group = adw::PreferencesGroup::new();
+        group.set_title("Requirements");
+        for (i, line) in audit.lines.iter().enumerate() {
+            let row = adw::ActionRow::new();
+            if i == 0 {
+                row.set_widget_name("degree-audit-summary");
+            }
+            row.set_use_markup(false);
+            row.set_title(line);
+            row.set_title_lines(3);
+            group.add(&row);
+        }
+        panel.append(&group);
+    }
+    if !audit.retry.is_empty() {
+        let button = gtk::Button::with_label("Retry NUpath lookup");
+        let shell = shell.clone();
+        let keys = audit.retry.clone();
+        button.connect_clicked(move |_| {
+            shell.borrow().state.borrow_mut().retry_unresolved(&keys);
+            refresh_degree_data(&shell, false);
+        });
+        panel.append(&button);
+    }
+}
+
+// Attribute replies change the audit totals, but never the plan or the rules
+// behind the petition controls. Keep the live editors and their focus intact.
+fn refresh_degree_data(shell: &Rc<RefCell<Shell>>, history_changed: bool) {
+    let (root, snap) = {
+        let shell_ref = shell.borrow();
+        let state = shell_ref.state.borrow();
+        if state.area != 6 {
+            return;
+        }
+        (shell_ref.content.clone(), degree_snapshot(&state))
+    };
+    let panel = |name| {
+        find_named(root.upcast_ref(), name)?
+            .downcast::<gtk::Box>()
+            .ok()
+    };
+    let Some(requirements) = panel("degree-audit") else {
+        return;
+    };
+    gap::load_degree_data(shell, &snap.audit.loading);
+    show_requirements(&requirements, shell, &snap.audit);
+    for question in &snap.audit.questions {
+        let name = format!("petition-explanation-{}", question.id());
+        if let Some(label) =
+            find_named(root.upcast_ref(), &name).and_then(|w| w.downcast::<gtk::Label>().ok())
+        {
+            label.set_text(&question.explanation());
+        }
+    }
+    if history_changed {
+        if let Some(checks) = panel("degree-checks") {
+            show_degree_checks(&checks, &snap.checks);
+        }
+        if let Some(semesters) = panel("degree-semesters") {
+            clear_panel(&semesters);
+            semesters.append(&gap::semester_section(shell));
+        }
+    }
 }
 
 struct DegreeSnap {
@@ -5893,11 +5983,10 @@ mod degree_tests {
                 .starts_with("Planned · Integration Experience is satisfied through co-op")));
     }
 
-    #[test]
-    fn petition_card_and_summary_count_the_same_experience_credit() {
+    fn state_with_petition() -> State {
         let course = CourseKey::parse("CS 4535").unwrap();
         let plan = DegreePlan {
-            completed: vec![DegreePlanCourse::catalog(course.clone(), "Practicum", 4.0)],
+            completed: vec![DegreePlanCourse::catalog(course, "Practicum", 4.0)],
             substitutions: vec![serde_json::from_value(serde_json::json!({
                 "ruleID": "target", "ruleTitle": "Elective",
                 "change": {"replace": {"likeRuleID": "source", "count": 1}}
@@ -5918,6 +6007,13 @@ mod degree_tests {
                     }}}
                 ]
             }])).unwrap();
+        state
+    }
+
+    #[test]
+    fn petition_card_and_summary_count_the_same_experience_credit() {
+        let course = CourseKey::parse("CS 4535").unwrap();
+        let mut state = state_with_petition();
         resolve_loaded(&mut state, &[]);
         let snap = degree_snapshot(&state).audit;
         assert!(snap.lines[0].starts_with("1/4 requirements met"));
@@ -5931,6 +6027,131 @@ mod degree_tests {
             .misses
             .iter()
             .any(|line| line.contains("CS 4535 · Below CS 5000")));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run under Xvfb in CI"]
+    fn degree_edits_survive_local_and_delayed_banner_answers() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+        use termorganize_core::nupath::AttributeSource;
+
+        struct DelayedBanner(mpsc::Receiver<()>);
+
+        impl AttributeSource for DelayedBanner {
+            fn terms(&self) -> Result<Vec<Term>, String> {
+                Ok(vec![Term {
+                    code: "202630".into(),
+                    banner_description: "Spring".into(),
+                }])
+            }
+
+            fn section_attributes(
+                &self,
+                term: &str,
+                courses: &[CourseKey],
+            ) -> Result<HashMap<CourseKey, HashSet<String>>, String> {
+                let key = CourseKey::parse("CS 5100").unwrap();
+                assert_eq!(term, "202630");
+                assert_eq!(courses, std::slice::from_ref(&key));
+                self.0.recv_timeout(Duration::from_secs(15)).unwrap();
+                Ok(HashMap::from([(key, HashSet::from(["NCFQ".into()]))]))
+            }
+        }
+
+        fn wait_until(ready: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(Instant::now() < deadline, "GTK did not receive the reply");
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("org.termorganize.DegreeTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let mut state = state_with_petition();
+        state.area = 6;
+        state.offering.checked_terms.push("202710".into());
+        let remote = CourseKey::parse("CS 5100").unwrap();
+        state.data.degree_plans[0]
+            .completed
+            .push(DegreePlanCourse::catalog(remote.clone(), "", 4.0));
+        let pending = degree_snapshot(&state).audit;
+        let id = pending.questions[0].id();
+        let indexes = vec![state.index.clone()];
+        let state = Rc::new(RefCell::new(state));
+        let shell = build_shell(&app, state.clone());
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let (release, delayed) = mpsc::channel();
+        gap::start_attribute_lookup(
+            &shell,
+            &pending.loading,
+            indexes,
+            AttributeRepository::new(DelayedBanner(delayed), &dir),
+        );
+        refresh(&shell);
+        let window = shell.borrow().window.clone();
+        window.present();
+        let root = shell.borrow().content.clone();
+        let widget = |name: &str| find_named(root.upcast_ref(), name).unwrap();
+        let course = widget("degree-add-course")
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        let minimum = widget(&format!("petition-minimum-{id}"))
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        let check = |focused: &gtk::Entry, position: i32| {
+            assert_eq!(course.text(), "CS 32");
+            assert_eq!(minimum.text(), "350");
+            assert!(course.is_ancestor(&root) && minimum.is_ancestor(&root));
+            assert!(gtk::prelude::GtkWindowExt::focus(&window)
+                .unwrap()
+                .is_ancestor(focused));
+            assert_eq!(focused.position(), position);
+            let audit = degree_snapshot(&state.borrow()).audit;
+            let summary = widget("degree-audit-summary")
+                .downcast::<adw::ActionRow>()
+                .unwrap();
+            assert_eq!(summary.title().as_str(), audit.lines[0]);
+            let label = widget(&format!("petition-explanation-{id}"))
+                .downcast::<gtk::Label>()
+                .unwrap();
+            assert_eq!(label.text().as_str(), audit.questions[0].explanation());
+            audit
+        };
+
+        course.set_text("CS 32");
+        minimum.set_text("350");
+        assert!(course.grab_focus());
+        course.set_position(4);
+        wait_until(|| state.borrow().attribute_lookups.len() == 1);
+        let local = check(&course, 4);
+        assert_eq!(local.loading, HashSet::from([remote]));
+        assert!(local.lines[0].contains("NUpath unknown and excluded"));
+        assert!(local.questions[0]
+            .explanation()
+            .contains("every checked requirement is met"));
+
+        assert!(minimum.grab_focus());
+        minimum.set_position(2);
+        release.send(()).unwrap();
+        wait_until(|| !state.borrow().loading_attributes);
+        let resolved = check(&minimum, 2);
+        assert!(resolved.lines[0].starts_with("2/4 requirements met"));
+        assert!(resolved.questions[0]
+            .explanation()
+            .contains("1 more requirement is met"));
+        assert!(resolved
+            .lines
+            .iter()
+            .any(|line| line.contains("CS 5100 completed")));
+        window.close();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
