@@ -71,7 +71,7 @@ cargo run --release -p termorganize
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-CI checks formatting, runs `cargo check` and Clippy on all workspace targets, runs the workspace tests and builds in release mode with the locked dependencies. It runs `termorganize --smoke` under Xvfb and the otherwise ignored background portal regression in a D-Bus session under Xvfb. After the workspace build, `python3 packaging/test-install.py` checks the three staged layouts against `cargo tree` and repeats the per-user install in a temporary directory.
+CI checks formatting, runs `cargo check` and Clippy on all workspace targets, runs the workspace tests and builds in release mode with the locked dependencies. It runs `termorganize --smoke` under Xvfb and the otherwise ignored background portal and divider reset tests in a D-Bus session under Xvfb. After the workspace build, `python3 packaging/test-install.py` checks the three staged layouts against `cargo tree` and repeats the per-user install in a temporary directory.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file by default.
 

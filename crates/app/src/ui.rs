@@ -3295,7 +3295,7 @@ fn install_proportional_pane(paned: &gtk::Paned, default_share: f64) {
     paned.set_shrink_start_child(true);
     paned.set_shrink_end_child(true);
     paned.set_position((960.0 * default_share).round() as i32);
-    paned.set_tooltip_text(Some("Drag the divider to resize. Drag it to the edge to hide the pane. Double-click it to restore the usual share."));
+    paned.set_tooltip_text(Some("Drag the divider to resize. Drag it to the edge to hide the pane. Double-click to restore the split from when the page opened or last reloaded."));
     let share = Rc::new(Cell::new(default_share));
     let collapsed = Rc::new(Cell::new(false));
     let applying = Rc::new(Cell::new(false));
@@ -5677,6 +5677,27 @@ mod portal_tests {
 #[cfg(test)]
 mod reload_layout {
     use super::{pane_share_after_reload, sidebar_after_reload};
+    use gtk::prelude::*;
+
+    #[gtk::test]
+    #[ignore = "run under Xvfb with the desktop regressions"]
+    fn double_click_restores_the_share_used_to_build_the_pane() {
+        for (saved, expected) in [(None, 320), (Some(0.41), 410), (Some(0.0), 0)] {
+            let pane = gtk::Paned::new(gtk::Orientation::Horizontal);
+            super::install_proportional_pane(&pane, pane_share_after_reload(saved, 0.32));
+            pane.allocate(1000, 400, -1, None);
+            pane.set_position(550);
+            assert_eq!(pane.position(), 550);
+
+            let controllers = pane.observe_controllers();
+            let click = (0..controllers.n_items())
+                .filter_map(|i| controllers.item(i)?.downcast::<gtk::GestureClick>().ok())
+                .find(|click| click.button() == 1)
+                .expect("divider click handler");
+            click.emit_by_name::<()>("released", &[&2, &550.0, &20.0]);
+            assert_eq!(pane.position(), expected);
+        }
+    }
 
     #[test]
     fn an_external_reload_keeps_the_sidebar_and_the_plan_list_width() {
