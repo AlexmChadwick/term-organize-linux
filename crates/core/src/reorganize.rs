@@ -15,7 +15,7 @@ use crate::model::{
 };
 use crate::offering;
 use crate::schedule::{self, Limits, ScheduleCourseInput, ScheduleSort};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 const MAX_MOVES: usize = 32;
 pub const NOTE: &str = "Courses move only among terms already on the plan. A destination needs a confirmed section in its own catalog. Terms without a matching catalog stay unchanged. This whole-plan pass is separate from the one-semester reorder. A pinned course moves only when the destination catalog has the same CRN. Otherwise it stays and is unresolved.";
@@ -580,14 +580,12 @@ fn prerequisite_block(
     incoming: Option<&str>,
 ) -> Option<String> {
     let simulated = simulate_move(terms, from, dest, key, incoming);
-    if move_keeps_order(&simulated, catalogs, key, terms[dest].sort) {
-        None
-    } else {
-        Some(format!(
-            "Moving {} {} would put it ahead of a prerequisite that is also in this plan.",
-            key.subject, key.number
-        ))
-    }
+    let (prerequisite, dependent) = order_conflict(&simulated, catalogs, key, terms[dest].sort)?;
+    Some(format!(
+        "Moving {key} to {} would break prerequisite order. {} must precede {dependent}.",
+        terms[dest].label,
+        prerequisite.summary()
+    ))
 }
 
 fn simulate_move(
@@ -610,18 +608,18 @@ fn simulate_move(
     terms
 }
 
-fn move_keeps_order(
+fn order_conflict(
     terms: &[WorkTerm],
     catalogs: &[CatalogIndex],
     moved: &CourseKey,
     destination: i64,
-) -> bool {
+) -> Option<(Requisite, CourseKey)> {
     let placed = placement(terms);
     // This row must qualify at its own destination, even if a different
     // section of the same number is pinned to another semester.
     if let Some(Some(requisite)) = known_prereq(catalogs, moved) {
-        if !prerequisite_holds(requisite, destination, &placed) {
-            return false;
+        if let Some(late) = late_prerequisite(requisite, destination, &placed) {
+            return Some((late, moved.clone()));
         }
     }
     for (other, sort) in &placed {
@@ -631,19 +629,19 @@ fn move_keeps_order(
         let Some(Some(requisite)) = known_prereq(catalogs, other) else {
             continue;
         };
-        if requisite.any_course(&|key| key == moved)
-            && !prerequisite_holds(requisite, *sort, &placed)
-        {
-            return false;
+        if requisite.any_course(&|key| key == moved) {
+            if let Some(late) = late_prerequisite(requisite, *sort, &placed) {
+                return Some((late, other.clone()));
+            }
         }
     }
-    true
+    None
 }
 
 /// The earliest occurrence can satisfy a later course. Checking each
 /// dependent at its earliest occurrence also protects all its later rows.
-fn placement(terms: &[WorkTerm]) -> HashMap<CourseKey, i64> {
-    let mut placed = HashMap::new();
+fn placement(terms: &[WorkTerm]) -> BTreeMap<CourseKey, i64> {
+    let mut placed = BTreeMap::new();
     for term in terms {
         for course in &term.courses {
             let first = placed.entry(course_key(course)).or_insert(term.sort);
@@ -653,27 +651,28 @@ fn placement(terms: &[WorkTerm]) -> HashMap<CourseKey, i64> {
     placed
 }
 
-/// An off-plan course prerequisite holds. A course that is on the plan holds
-/// only when its term is strictly earlier.
-fn prerequisite_holds(
+/// Report one blocking requirement. For alternatives every branch must
+/// fail, so keep the choices together instead of naming one as mandatory.
+fn late_prerequisite(
     requisite: &Requisite,
     course_sort: i64,
-    placed: &HashMap<CourseKey, i64>,
-) -> bool {
+    placed: &BTreeMap<CourseKey, i64>,
+) -> Option<Requisite> {
     match requisite {
-        Requisite::Course(key) => match placed.get(key) {
-            None => true,
-            Some(earlier) => *earlier < course_sort,
-        },
-        Requisite::Test { .. } => true,
+        Requisite::Course(key) => placed
+            .get(key)
+            .filter(|&&sort| sort >= course_sort)
+            .map(|_| requisite.clone()),
+        Requisite::Test { .. } => None,
         Requisite::And(items) => items
             .iter()
-            .all(|item| prerequisite_holds(item, course_sort, placed)),
+            .find_map(|item| late_prerequisite(item, course_sort, placed)),
         Requisite::Or(items) => {
-            items.is_empty()
-                || items
-                    .iter()
-                    .any(|item| prerequisite_holds(item, course_sort, placed))
+            let late = items
+                .iter()
+                .map(|item| late_prerequisite(item, course_sort, placed))
+                .collect::<Option<Vec<_>>>()?;
+            (!late.is_empty()).then_some(Requisite::Or(late))
         }
     }
 }
@@ -1196,7 +1195,10 @@ mod tests {
         assert!(result.moves.is_empty());
         assert_eq!(result.terms, plan);
         assert_eq!(result.unresolved.len(), 1);
-        assert!(result.unresolved[0].reason.contains("prerequisite"));
+        assert_eq!(
+            result.unresolved[0].reason,
+            "Moving CS 3500 to 202730 would break prerequisite order. CS 3500 must precede CS 4500."
+        );
     }
 
     #[test]
@@ -1269,6 +1271,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_preserves_alternatives_and_omits_satisfied_requirements() {
+        let course = |number| Requisite::Course(CourseKey::parse(number).unwrap());
+        let tree = Requisite::And(vec![
+            course("CS 1000"),
+            Requisite::Or(vec![course("CS 2000"), course("CS 3000")]),
+        ]);
+        let mut placed = BTreeMap::from([
+            (CourseKey::parse("CS 1000").unwrap(), 1),
+            (CourseKey::parse("CS 2000").unwrap(), 2),
+            (CourseKey::parse("CS 3000").unwrap(), 3),
+        ]);
+        let blocked = late_prerequisite(&tree, 2, &placed).unwrap();
+        assert_eq!(blocked.summary(), "CS 2000 or CS 3000");
+        assert_eq!(late_prerequisite(&tree, 3, &placed), None);
+        placed.remove(&CourseKey::parse("CS 3000").unwrap());
+        assert_eq!(late_prerequisite(&tree, 2, &placed), None);
+    }
+
+    #[test]
     fn a_planned_prerequisite_must_stay_in_an_earlier_term() {
         let fall = catalog_requiring("202710", "Fall 2026 Semester", &[]);
         let spring = catalog_requiring(
@@ -1303,8 +1324,9 @@ mod tests {
         assert!(outcome.moves.is_empty());
         assert_eq!(outcome.unresolved.len(), 1);
         assert_eq!(outcome.unresolved[0].number, "4500");
-        assert!(outcome.unresolved[0]
-            .reason
-            .contains("prerequisite that is also in this plan"));
+        assert_eq!(
+            outcome.unresolved[0].reason,
+            "Moving CS 4500 to 202730 would break prerequisite order. CS 3500 must precede CS 4500."
+        );
     }
 }
