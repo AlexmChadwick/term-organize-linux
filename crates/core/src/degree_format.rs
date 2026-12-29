@@ -280,7 +280,7 @@ pub fn printed_line(unix: i64) -> String {
     format!("Printed:  {}", format_ny(unix))
 }
 
-/// Use the same name for a PDF and its suggested filename.
+/// Apply the same privacy setting to the PDF header and suggested filename.
 pub fn export_name(plan: &DegreePlan, include_student: bool) -> &str {
     let name = if include_student {
         &plan.name
@@ -306,13 +306,15 @@ pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<
             plan.student_id.as_deref().unwrap_or("")
         ));
     }
-    let name = export_name(plan, include_student);
+    // Tabs and wide gaps introduce new columns on import. Normalize the
+    // values before adding the layout's own delimiters.
+    let name = collapse_spaces(export_name(plan, include_student));
     let mut program = plan.program.as_deref().unwrap_or("");
     if !include_student {
         program = public_value(program);
     }
     lines.push(format!("Degree Audit Plan Name:\t{name}"));
-    lines.push(format!("Program:\t\t{program}"));
+    lines.push(format!("Program:\t\t{}", collapse_spaces(program)));
     lines
 }
 

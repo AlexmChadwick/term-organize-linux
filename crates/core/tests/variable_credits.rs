@@ -401,7 +401,7 @@ fn view_plan_hour_labels_use_exact_credit_values() {
 
 #[test]
 fn view_plan_preserves_repeated_rows_and_their_chosen_hours() {
-    use termorganize_core::degree_format::{normalize_line, parse, pdf, pdf_text, text};
+    use termorganize_core::degree_format::{normalize_line, parse, text};
 
     let input = "Plan Name: Readings\nStudent: TEST_NAME\nStudentID: TEST_ID\n\
                  Completed Courses:\nCS 8982 (0.5 Hours) Readings\n\
@@ -417,7 +417,7 @@ fn view_plan_preserves_repeated_rows_and_their_chosen_hours() {
     let plan = &data.degree_plans[0];
     assert!(text(plan, 0, false).contains("Fall  2027 (12.0 Hours)"));
 
-    let check = |output: &str| {
+    check_view_plan_exports(plan, false, |output| {
         // Parsing recomputes this total from the rows and ignores the printed number.
         let header = output
             .lines()
@@ -447,9 +447,49 @@ fn view_plan_preserves_repeated_rows_and_their_chosen_hours() {
             .clone()
             .all(|r| r.label == "CS 8982" && r.title == "Readings"));
         assert_eq!(all.map(|r| r.id).collect::<HashSet<_>>().len(), 4);
-    };
-    check(&text(plan, 0, false));
-    let bytes = pdf(plan, 0, false);
+    });
+}
+
+#[test]
+fn view_plan_keeps_public_labels_inside_names_with_wide_gaps() {
+    use termorganize_core::degree_format::{parse, text};
+
+    for (name, program, expected_program) in [
+        ("Honors  Program: Robotics", "CS", "CS"),
+        (
+            "Honors\tProgram: Robotics",
+            "CS  Plan Name: AI",
+            "CS Plan Name: AI",
+        ),
+    ] {
+        let plan = DegreePlan {
+            name: name.into(),
+            program: Some(program.into()),
+            ..DegreePlan::default()
+        };
+        for include_student in [false, true] {
+            check_view_plan_exports(&plan, include_student, |output| {
+                let result = parse(output, None).unwrap();
+                assert_eq!(result.plan.name, "Honors Program: Robotics", "{output}");
+                assert_eq!(
+                    result.plan.program.as_deref(),
+                    Some(expected_program),
+                    "{output}"
+                );
+                assert!(result.skipped_lines.is_empty());
+            });
+        }
+        assert!(text(&plan, 0, false).contains(&format!(
+            "Degree Audit Plan Name:\tHonors Program: Robotics\nProgram:\t\t{expected_program}"
+        )));
+    }
+}
+
+fn check_view_plan_exports(plan: &DegreePlan, include_student: bool, check: impl Fn(&str)) {
+    use termorganize_core::degree_format::{pdf, pdf_text, text};
+
+    check(&text(plan, 0, include_student));
+    let bytes = pdf(plan, 0, include_student);
     check(&pdf_text(&bytes));
 
     // Exercise the same layout extraction as the app when Poppler is installed.
