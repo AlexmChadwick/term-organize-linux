@@ -862,7 +862,8 @@ fn clock_string(minutes: i32) -> String {
 
 // Capture the whole meridiem token, even when malformed. Otherwise the
 // boundary after "5" in "5 amx" lets the regex skip the suffix entirely.
-const CLOCK: &str = r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\s*[ap]\.?m\w*)?)\b";
+const CLOCK: &str =
+    r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\s*[ap]\.?\s*m\w*)?)\b";
 const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
 const DAY_JOIN: &str = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*)";
 const DAY_TIME_SEP: &str = r"(?:\s+|\s*[,:]\s*)";
@@ -993,10 +994,13 @@ fn bare_hour(clock: &str) -> bool {
 fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
     let mut start = minutes_from_clock(from)?;
     let mut end = minutes_from_clock(to)?;
-    if from.contains('a') && bare_hour(to) && end < start {
-        // An explicit morning start anchors a shift like "9am-5:30".
-        // Leave equal, zero-padded and explicit endpoints as written.
-        end += 12 * 60;
+    if bare_hour(to) && end < start && end < 12 * 60 {
+        // Share a leading PM or finish a morning shift in the afternoon.
+        // Without either meridiem, use the same daytime window as "9-5pm".
+        let daytime = bare_hour(from) && (9 * 60..12 * 60).contains(&start) && end < 6 * 60;
+        if from.contains(['a', 'p']) || daytime {
+            end += 12 * 60;
+        }
     } else if bare_hour(from) && start < 12 * 60 && to.contains('p') {
         // Share PM when it gives an increasing interval (6-8pm). Otherwise
         // allow a morning start for 9-5:30pm or 11-1pm, but reject 8-6pm.

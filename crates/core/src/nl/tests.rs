@@ -328,6 +328,7 @@ fn end_times_keep_explicit_clocks_and_infer_afternoon() {
         ("Done by 5:3 a.m.", "05:03"),
         ("finish by 5:30 and lunch", "17:30"),
         ("out by 5 a.m.", "05:00"),
+        ("out by 5 a. m.", "05:00"),
         ("end by 05:00", "05:00"),
         ("no classes after 6 p.m. please", "18:00"),
         ("nothing after noon", "12:00"),
@@ -387,9 +388,11 @@ fn malformed_meridiems_do_not_leave_a_bare_clock() {
     let base = existing_survey();
     for text in [
         "Done by 5 amx",
+        "Done by 5 a. mx",
         "Done by 5:3pmx",
         "Nothing before 10 A.Mx",
         "Work Tuesdays 6-8 pmx",
+        "Work Tuesdays 6-8 p. mx",
         "Work Tuesdays 6-8 P.M2",
         "Work Tuesdays 6 amx-8",
         "No classes on Monday from 6pm to 8 pmx",
@@ -417,6 +420,7 @@ fn trailing_pm_can_finish_a_shift_anywhere_in_the_five_oclock_hour() {
         ("Work Tuesdays 9-5:30pm", 540, 1050),
         ("Work Tuesdays 9:15-5:59pm", 555, 1079),
         ("Work Tuesdays 6-8pm", 1080, 1200),
+        ("Work Tuesdays 6-8 p. m.", 1080, 1200),
     ] {
         let draft = interpret(&format!("{text}, I need lunch")).unwrap();
         let p = draft.applied(&base);
@@ -429,7 +433,7 @@ fn trailing_pm_can_finish_a_shift_anywhere_in_the_five_oclock_hour() {
 }
 
 #[test]
-fn explicit_morning_shifts_can_have_a_bare_afternoon_finish() {
+fn shifts_can_have_a_bare_afternoon_or_evening_finish() {
     let base = existing_survey();
     let mut lunch_only = base.clone();
     lunch_only.lunch = Some(LunchBreak::default());
@@ -438,6 +442,10 @@ fn explicit_morning_shifts_can_have_a_bare_afternoon_finish() {
         ("9am-5:30", 540, 1050),
         ("9:15 a.m. to 5:59", 555, 1079),
         ("9am-11", 540, 660),
+        ("6pm-8", 1080, 1200),
+        ("6 p. m. to 8:30", 1080, 1230),
+        ("9-5", 540, 1020),
+        ("9:15-5:30", 555, 1050),
     ] {
         let draft = interpret(&format!("Work Tuesdays {range}, lunch")).unwrap();
         assert_eq!(draft.filled_count(), 2, "{range}");
@@ -455,6 +463,11 @@ fn explicit_morning_shifts_can_have_a_bare_afternoon_finish() {
         "9am-05",
         "9am-05:30",
         "09:00-5",
+        "6pm-6",
+        "6pm-08",
+        "8pm-6",
+        "6pm-8am",
+        "9-05",
     ] {
         let draft = interpret(&format!("Work Tuesdays {range}, lunch")).unwrap();
         assert_eq!(draft.blocked_times, None, "{range}");
