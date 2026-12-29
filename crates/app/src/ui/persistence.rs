@@ -319,6 +319,78 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_nested_imports_and_newer_pulls_preserve_both_local_files() {
+        let dir = test_dir();
+        let folder = dir.join("shared");
+        let path = Some(folder.display().to_string());
+        let mut stamp = store::FileStamp::empty();
+        let (mut sync, mut local) =
+            store::FolderSync::configure(&dir, &stamp.baseline, true, path).unwrap();
+        local.preferences.selected_term_code = Some("202710".into());
+        let mut plan = DegreePlan::default();
+        plan.completed
+            .push(DegreePlanCourse::other("Done", "Completed", 4.0));
+        let mut term = DegreePlanTerm::new(PlanSeason::Fall, 2026);
+        term.courses
+            .push(DegreePlanCourse::other("Next", "Planned", 3.0));
+        plan.terms.push(term);
+        local.add_degree_plan(plan);
+        assert_eq!(
+            save_changes(&dir, &mut local, &mut stamp, &mut sync),
+            Ok(None)
+        );
+        let schedule = local.create_plan("Schedule", "202710");
+        local.add_course(CourseKey::parse("CS 3000").unwrap(), schedule.id);
+        assert_eq!(
+            save_changes(&dir, &mut local, &mut stamp, &mut sync),
+            Ok(None)
+        );
+
+        let files = ["user.json", "user.json.bak", "folder-sync.json"];
+        let read_files = || files.map(|name| fs::read(dir.join(name)).unwrap());
+        let original = read_files();
+        assert_ne!(original[0], original[1]);
+        let shared = folder.join("user.json");
+        let file = gio::File::for_path(&shared);
+        let valid: serde_json::Value = serde_json::from_slice(&fs::read(&shared).unwrap()).unwrap();
+        for (path, key) in [
+            ("/degreePlans/0", "id only"),
+            ("/degreePlans/0", "completed"),
+            ("/degreePlans/0", "terms"),
+            ("/degreePlans/0/completed/0", "credits"),
+            ("/degreePlans/0/terms/0", "courses"),
+            ("/degreePlans/0/terms/0", "id"),
+            ("/degreePlans/0/terms/0/courses/0", "title"),
+            ("/degreePlans/0/terms/0/courses/0", "id"),
+            ("/plans/0", "courses"),
+        ] {
+            let mut partial = valid.clone();
+            let object = partial.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            if key == "id only" {
+                object.retain(|key, _| key == "id");
+            } else {
+                assert!(object.remove(key).is_some());
+            }
+            let text = partial.to_string();
+            fs::write(&shared, &text).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&shared)
+                .unwrap()
+                .set_modified(stamp.mtime.unwrap() + Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(read_import(&file, &local.preferences), Err(INVALID_IMPORT));
+            let (loaded, _, mut sync, warning) = load_startup(&dir, "202710", &[]);
+            assert!(warning.unwrap().contains("Cannot load folder"));
+            assert_eq!(loaded, local, "{path}/{key}");
+            assert!(sync.push(&dir, &loaded).is_err());
+            assert_eq!(fs::read_to_string(&shared).unwrap(), text);
+            assert_eq!(read_files(), original, "{path}/{key}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unreadable_non_utf8_and_incomplete_imports_preserve_existing_data() {
         let dir = test_dir();
         let mut local = UserData::default();

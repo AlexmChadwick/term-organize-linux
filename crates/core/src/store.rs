@@ -9,6 +9,8 @@
 use crate::merge;
 use crate::model::{DegreePlan, UserData};
 use crate::sync::{strip_device_fields, SyncedPreferences};
+use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -186,10 +188,10 @@ pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
 fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
-    parse_user_value(path, value)
+    parse_user_value(path, &value)
 }
 
-fn parse_user_value(path: &Path, value: serde_json::Value) -> Result<UserData, String> {
+fn parse_user_value(path: &Path, value: &Value) -> Result<UserData, String> {
     let Some(object) = value.as_object() else {
         return Err(format!(
             "{} is malformed JSON (expected an object)",
@@ -248,7 +250,7 @@ fn parse_user_value(path: &Path, value: serde_json::Value) -> Result<UserData, S
             }
         }
     }
-    let mut data: UserData = serde_json::from_value(value)
+    let mut data = UserData::deserialize(value)
         .map_err(|_| format!("{} is malformed JSON (invalid user data)", path.display()))?;
     keep_one_primary(&mut data);
     Ok(data)
@@ -689,25 +691,43 @@ pub fn import_snapshot(text: &str) -> Result<UserData, String> {
 }
 
 fn parse_snapshot(text: &str, replace_history: bool) -> Result<UserData, String> {
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    for field in [
-        "version",
-        "preferences",
-        "plans",
-        "saved",
-        "recents",
-        "dismissedEquivalences",
-        "degreePlans",
-        "watchlist",
-    ] {
-        if value.get(field).is_none() {
-            return Err(format!("Missing {field} in user data"));
+    let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let data = parse_user_value(Path::new("user.json"), &value)?;
+    // Local decoding accepts legacy defaults. A replacement must supply
+    // every field our exporter would write, even on individual course rows.
+    let mut exported = serde_json::to_value(&data).map_err(|e| e.to_string())?;
+    if !replace_history {
+        // Folder sync always keeps the device's search history.
+        if let Some(object) = exported.as_object_mut() {
+            object.remove("searchHistory");
         }
     }
-    if replace_history && value.get("searchHistory").is_none() {
-        return Err("Missing searchHistory in user data".into());
+    require_export_fields(&value, &exported)?;
+    Ok(data)
+}
+
+fn require_export_fields(input: &Value, exported: &Value) -> Result<(), String> {
+    match exported {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                let supplied = input
+                    .get(key)
+                    .ok_or_else(|| format!("Missing {key} in user data"))?;
+                require_export_fields(supplied, field)?;
+            }
+        }
+        Value::Array(rows) => {
+            let supplied = input
+                .as_array()
+                .filter(|items| items.len() == rows.len())
+                .ok_or("Invalid list in user data")?;
+            for (item, row) in supplied.iter().zip(rows) {
+                require_export_fields(item, row)?;
+            }
+        }
+        _ => {}
     }
-    parse_user_value(Path::new("user.json"), value)
+    Ok(())
 }
 
 pub fn import_json(text: &str) -> UserData {
@@ -1565,6 +1585,48 @@ mod tests {
                 assert_eq!(import_folder_json(&text, &local), local);
             }
         }
+    }
+
+    #[test]
+    fn only_legacy_local_files_can_omit_nested_export_fields() {
+        let dir = temp_dir("legacy-plan");
+        let mut local = UserData::default();
+        local.add_degree_plan(degree("Keep"));
+        let schedule = local.create_plan("Schedule", "202710");
+        local.add_course(
+            crate::model::CourseKey::parse("CS 3000").unwrap(),
+            schedule.id,
+        );
+        local.plans[0].preferences = Some(Default::default());
+        let complete = serde_json::to_value(&local).unwrap();
+        assert_eq!(import_snapshot(&complete.to_string()).unwrap(), local);
+        for path in [
+            "/degreePlans/0",
+            "/plans/0",
+            "/plans/0/filters",
+            "/plans/0/preferences",
+            "/plans/0/courses/0",
+            "/preferences",
+        ] {
+            for key in complete.pointer(path).unwrap().as_object().unwrap().keys() {
+                let mut partial = complete.clone();
+                partial
+                    .pointer_mut(path)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+                let text = partial.to_string();
+                assert!(import_snapshot(&text).is_err(), "{path}/{key}");
+                assert!(folder_snapshot(&text, &local).is_err(), "{path}/{key}");
+            }
+        }
+        let legacy = serde_json::json!({"degreePlans": [{"id": local.degree_plans[0].id}]});
+        fs::write(dir.join("user.json"), legacy.to_string()).unwrap();
+        let decoded = load_user_checked(&dir).unwrap();
+        assert_eq!(decoded.degree_plans[0].id, local.degree_plans[0].id);
+        assert!(decoded.degree_plans[0].terms.is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
