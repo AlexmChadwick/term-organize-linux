@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the release bundles: a single-file Flatpak and an x86_64 AppImage.
-# Vendors crates so flatpak-builder can compile without network inside the sandbox.
+# Run the manifest build separately from host packaging.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -46,31 +46,10 @@ PY
 echo "Fetching crates for ${tag}"
 cargo fetch --locked
 
-src=$(mktemp -d)
-repo=$(mktemp -d)
-build=$(mktemp -d)
-trap 'rm -rf "$src" "$repo" "$build"' EXIT
-
-echo "Vendoring crates into a clean tree"
-rsync -a Cargo.toml Cargo.lock LICENSE NOTICE.md crates data packaging "$src/"
-test -f "$src/crates/core/vendor/lzfse/src/lzfse_decode.c"
-(
-  cd "$src"
-  cargo vendor --locked vendor/cargo >/dev/null
-  mkdir -p .cargo
-  cp packaging/cargo-vendor.config.toml .cargo/config.toml
-)
-
-mkdir -p dist
+packaging/build-flatpak.sh
 flatpak_out="dist/TermOrganize-${tag}-x86_64.flatpak"
-echo "Building ${flatpak_out}"
-flatpak-builder --user --disable-rofiles-fuse --force-clean --delete-build-dirs \
-  --repo="$repo" --arch=x86_64 \
-  "$build" "$src/packaging/org.termorganize.TermOrganize.yml"
-packaging/verify-install.sh "$build/files"
-test -x "$build/files/bin/pdftotext"
-test -s "$build/files/share/licenses/poppler/COPYING"
-flatpak build-bundle --arch=x86_64 "$repo" "$flatpak_out" org.termorganize.TermOrganize
+build=$(mktemp -d)
+trap 'rm -rf "$build"' EXIT
 
 app_out="dist/TermOrganize-${tag}-x86_64.AppImage"
 echo "Building ${app_out}"

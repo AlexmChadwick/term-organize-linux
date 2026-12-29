@@ -66,6 +66,7 @@ jobs:
         run: |
           flock /workspace/.native-build.lock bash -euo pipefail <<'SH'
           python3 packaging/test-install.py
+          python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
           flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
           appdir=$(mktemp -d)
           packaging/install-app.sh "$appdir/usr"
