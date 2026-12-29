@@ -311,28 +311,41 @@ fn keyboard_focus_reveals_results_below_oversized_filters() {
     page.append(&search);
     page.append(&filters);
     page.append(&last);
-    let scroll = search_viewport(&page)
-        .downcast::<gtk::ScrolledWindow>()
-        .unwrap();
+    let scroll = search_viewport(&page);
     let window = adw::Window::builder()
         .default_width(520)
         .default_height(400)
         .content(&scroll)
         .build();
     activate(&window);
+    // X11 can give the toplevel focus before the viewport has allocated
+    // its child. GTK only scrolls to mapped, allocated descendants.
+    let adjustment = scroll.vadjustment();
+    let wait_for = |ready: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scroll offset {}, page size {}, upper {}",
+                adjustment.value(),
+                adjustment.page_size(),
+                adjustment.upper()
+            );
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_for(&|| last.is_mapped() && last.height() > 0 && adjustment.page_size() > 0.0);
+    window.set_focus_visible(true);
     assert!(search.grab_focus());
+    assert_eq!(adjustment.value(), 0.0);
     assert!(page.child_focus(gtk::DirectionType::TabForward));
     assert!(last.has_focus());
-    let adjustment = scroll.vadjustment();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while adjustment.value() + adjustment.page_size() < 1000.0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "result not scrolled into view"
-        );
-        glib::MainContext::default().iteration(false);
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_for(&|| {
+        last.compute_bounds(&scroll).is_some_and(|bounds| {
+            bounds.y() >= 0.0 && bounds.y() + bounds.height() <= scroll.height() as f32 + 1.0
+        })
+    });
     assert!(adjustment.value() > 0.0);
     window.destroy();
 }

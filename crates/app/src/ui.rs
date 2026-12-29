@@ -808,8 +808,12 @@ fn build_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
 
 // At large text sizes the filters alone can be taller than the window.
 // Let GTK scroll focused controls into view, including on a zero-result search.
-fn search_viewport(page: &gtk::Box) -> gtk::Widget {
-    gtk::ScrolledWindow::builder().child(page).build().upcast()
+fn search_viewport(page: &gtk::Box) -> gtk::ScrolledWindow {
+    let viewport = gtk::Viewport::builder()
+        .scroll_to_focus(true)
+        .child(page)
+        .build();
+    gtk::ScrolledWindow::builder().child(&viewport).build()
 }
 
 fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -994,7 +998,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         root.append(&dim_label(
             "Nothing matches. Try a course code, a shorter word, or clear a filter.",
         ));
-        return search_viewport(&root);
+        return search_viewport(&root).upcast();
     }
     let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
     preview.set_widget_name("course-preview");
@@ -1031,7 +1035,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ));
     install_proportional_pane(&split, 0.46);
     root.append(&split);
-    search_viewport(&root)
+    search_viewport(&root).upcast()
 }
 
 struct CourseRowText {
