@@ -299,6 +299,29 @@ mod tests {
     }
 
     #[test]
+    fn repeat_rejections_leave_the_schedule_unchanged_and_explain_the_duplicate() {
+        let key = CourseKey::parse("CS 8982").unwrap();
+        for (first, rejected) in [
+            (None, None),
+            (None, Some("12345")),
+            (Some("12345"), Some("12345")),
+        ] {
+            let mut plan = UserData::default().create_plan("Fall", "202710");
+            insert_schedule_course(&mut plan, &key, first, Some(3.0)).unwrap();
+            let before = plan.clone();
+            let message = insert_schedule_course(&mut plan, &key, rejected, Some(4.0)).unwrap_err();
+            assert!(message.contains("already added"), "{message}");
+            assert_eq!(plan, before);
+            if first.is_some() {
+                insert_schedule_course(&mut plan, &key, Some("23456"), Some(4.0)).unwrap();
+                assert_eq!(plan.selected_crns, ["12345", "23456"]);
+                assert_eq!(plan.courses.len(), 2);
+                assert_eq!(plan.courses[1].credits, Some(4.0));
+            }
+        }
+    }
+
+    #[test]
     fn failed_course_pdf_and_setting_saves_restore_the_last_commit() {
         let dir = test_dir();
         let mut data = UserData::default();

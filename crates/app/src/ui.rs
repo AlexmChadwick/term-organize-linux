@@ -3630,37 +3630,52 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
             state.plan = Some(id);
         }
         let id = current_plan_id(&state).unwrap();
-        if let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) {
-            let existing = plan
-                .courses
-                .iter()
-                .filter(|course| &course.key == key)
-                .map(|course| course.pinned_crn.as_deref())
-                .collect::<Vec<_>>();
-            if planlogic::repeated_course_allowed(existing, crn) {
-                let color = plan.next_color_index();
-                let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
-                plan.courses.push(PlanCourse {
-                    id: uuid::Uuid::new_v4(),
-                    key: key.clone(),
-                    is_required: true,
-                    excluded_crns: HashSet::new(),
-                    color_index: color,
-                    pinned_crn: pin.clone(),
-                    degree_row_id: None,
-                    credits: chosen_credits,
-                });
-                if let Some(pin) = pin {
-                    if !plan.selected_crns.iter().any(|item| item == &pin) {
-                        plan.selected_crns.push(pin);
-                    }
-                }
-                plan.updated_at = now_secs();
-            }
+        let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) else {
+            return;
+        };
+        if let Err(message) = insert_schedule_course(plan, key, crn, chosen_credits) {
+            save_notice(&state, &message, adw::ToastPriority::Normal);
+            return;
         }
         state.generated.clear();
         persist_with_notice(&mut state, Some(&format!("Added {key}")));
     }
+}
+
+fn insert_schedule_course(
+    plan: &mut SchedulePlan,
+    key: &CourseKey,
+    crn: Option<&str>,
+    credits: Option<f64>,
+) -> Result<(), String> {
+    let existing = plan
+        .courses
+        .iter()
+        .filter(|course| &course.key == key)
+        .map(|course| course.pinned_crn.as_deref());
+    if !planlogic::repeated_course_allowed(existing, crn) {
+        return Err(format!(
+            "{key} is already added. Choose a different section for each copy."
+        ));
+    }
+    let pin = planlogic::chosen_crn(crn).map(str::to_owned);
+    plan.courses.push(PlanCourse {
+        id: Uuid::new_v4(),
+        key: key.clone(),
+        is_required: true,
+        excluded_crns: HashSet::new(),
+        color_index: plan.next_color_index(),
+        pinned_crn: pin.clone(),
+        degree_row_id: None,
+        credits,
+    });
+    if let Some(pin) = pin {
+        if !plan.selected_crns.contains(&pin) {
+            plan.selected_crns.push(pin);
+        }
+    }
+    plan.updated_at = now_secs();
+    Ok(())
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
