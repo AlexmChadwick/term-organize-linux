@@ -29,13 +29,23 @@ Confirm your chosen filename appears with `OK`. Only files present in the direct
 
 ## Flatpak
 
+The Flatpak ID now uses the project's GitHub repository. If you used the earlier `org.termorganize.TermOrganize` bundle, close both versions first. Before the first launch, copy your local data on the same computer. The commands skip the copy if the destination already exists. Keep the original until you have verified your plans.
+
+```bash
+old="$HOME/.var/app/org.termorganize.TermOrganize/data/termorganize"
+new="$HOME/.var/app/io.github.alexmchadwick.term_organize_linux.TermOrganize/data"
+if [ -d "$old" ] && [ ! -e "$new/termorganize" ]; then
+  mkdir -p "$new" && cp -a "$old" "$new/"
+fi
+```
+
 The bundle includes `pdftotext` for PDF import. Install the GNOME 51 runtime from Flathub and the app from the downloaded file.
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user flathub org.gnome.Platform//51
 flatpak install --user ./TermOrganize-v1.1.0-x86_64.flatpak
-flatpak run org.termorganize.TermOrganize
+flatpak run io.github.alexmchadwick.term_organize_linux.TermOrganize
 ```
 
 ## AppImage

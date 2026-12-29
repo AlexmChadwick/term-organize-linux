@@ -14,6 +14,14 @@ use termorganize_core::search::{self, SearchQuery};
 use termorganize_core::store;
 use termorganize_core::watchlist;
 
+fn application_id() -> &'static str {
+    if std::env::var("FLATPAK_ID").as_deref() == Ok(store::FLATPAK_APP_ID) {
+        store::FLATPAK_APP_ID
+    } else {
+        store::NATIVE_APP_ID
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {

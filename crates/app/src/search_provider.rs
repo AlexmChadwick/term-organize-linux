@@ -1,6 +1,6 @@
 //! GNOME Shell search provider. Replaces the Mac app's Spotlight importer.
 //!
-//! Shell looks up `org.termorganize.TermOrganize.SearchProvider` on the session bus
+//! Shell looks up `<application ID>.SearchProvider` on the session bus
 //! and calls `org.gnome.Shell.SearchProvider2`.
 
 use crate::load_index;
@@ -55,7 +55,7 @@ pub fn serve() -> i32 {
     let owned = index.clone();
     gio::bus_own_name(
         gio::BusType::Session,
-        "org.termorganize.TermOrganize.SearchProvider",
+        &format!("{}.SearchProvider", crate::application_id()),
         gio::BusNameOwnerFlags::NONE,
         move |connection, _name| {
             let index = owned.clone();

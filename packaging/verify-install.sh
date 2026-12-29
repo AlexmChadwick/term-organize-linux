@@ -3,7 +3,7 @@
 set -euo pipefail
 
 prefix=${1:?expected install prefix}
-id=org.termorganize.TermOrganize
+id=${2:-org.termorganize.TermOrganize}
 share="$prefix/share"
 data="$share/termorganize"
 desktop="$share/applications/$id.desktop"
@@ -30,7 +30,7 @@ require_text "<launchable type=\"desktop-id\">$id.desktop</launchable>" "$metain
 require_text "<project_license>AGPL-3.0-only</project_license>" "$metainfo"
 require_text "$notice" "$metainfo"
 
-cmp "packaging/$id.svg" "$icon"
+cmp packaging/org.termorganize.TermOrganize.svg "$icon"
 for size in 64 128 256; do
   png="$share/icons/hicolor/${size}x${size}/apps/$id.png"
   if ! LC_ALL=C file -b "$png" | grep -q "^PNG image data, $size x $size,"; then
@@ -39,6 +39,16 @@ for size in 64 128 256; do
   fi
 done
 
+if [[ -n ${2:-} ]]; then
+  provider="$share/gnome-shell/search-providers/$id.search-provider.ini"
+  service="$share/dbus-1/services/$id.SearchProvider.service"
+  require_text "DesktopId=$id.desktop" "$provider"
+  require_text "BusName=$id.SearchProvider" "$provider"
+  require_text "Name=$id.SearchProvider" "$service"
+  require_text "Exec=/app/bin/termorganize --search-provider" "$service"
+  cmp LICENSE "$share/licenses/$id/termorganize/LICENSE"
+  cmp "$share/licenses/poppler/COPYING" "$share/licenses/$id/poppler/COPYING"
+fi
 test -s "$data/RUST-NOTICES.txt"
 cmp LICENSE "$data/LICENSE.txt"
 cmp NOTICE.md "$data/NOTICE.md"

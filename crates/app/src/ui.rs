@@ -132,7 +132,7 @@ pub(crate) fn course_window_name(key: &CourseKey) -> String {
 
 pub fn run(open: Option<String>, smoke: bool) {
     let app = adw::Application::builder()
-        .application_id("org.termorganize.TermOrganize")
+        .application_id(crate::application_id())
         .build();
     let open = Rc::new(open);
     app.connect_startup(install_actions);

@@ -1,10 +1,10 @@
 //! JSON user data under the XDG data directory, with one primary schedule and degree plan.
 //!
-//! The Flatpak app writes under `~/.var/app/org.termorganize.TermOrganize/data/termorganize`
+//! Flatpak uses `~/.var/app/<application ID>/data/termorganize`
 //! because that is `$XDG_DATA_HOME/termorganize` inside the sandbox. A native or AppImage
 //! build uses `$XDG_DATA_HOME/termorganize` or `~/.local/share/termorganize`. When
 //! `TERMORGANIZE_DATA` is unset, [`data_dir`] uses whichever of those already has
-//! `user.json` (the newer file if both do).
+//! the newest accessible `user.json`, including the earlier Flatpak location.
 
 use crate::merge;
 use crate::model::{DegreePlan, UserData};
@@ -14,15 +14,17 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const FLATPAK_APP_ID: &str = "org.termorganize.TermOrganize";
+pub const FLATPAK_APP_ID: &str = "io.github.alexmchadwick.term_organize_linux.TermOrganize";
+pub const NATIVE_APP_ID: &str = "org.termorganize.TermOrganize";
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const STALE_LOCK: Duration = Duration::from_secs(30);
 
 pub fn flatpak_data_dir(home: &Path) -> PathBuf {
-    home.join(".var/app")
-        .join(FLATPAK_APP_ID)
-        .join("data")
-        .join("termorganize")
+    sandbox_data_dir(home, FLATPAK_APP_ID)
+}
+
+fn sandbox_data_dir(home: &Path, id: &str) -> PathBuf {
+    home.join(".var/app").join(id).join("data/termorganize")
 }
 
 pub fn native_data_dir(home: Option<&Path>, xdg_data_home: Option<&Path>) -> PathBuf {
@@ -41,12 +43,13 @@ pub fn resolve_data_dir(home: Option<&Path>, xdg_data_home: Option<&Path>) -> Pa
     let Some(home) = home else {
         return native;
     };
-    let flatpak = flatpak_data_dir(home);
-    match (user_file_mtime(&native), user_file_mtime(&flatpak)) {
-        (Some(native_time), Some(flatpak_time)) if flatpak_time > native_time => flatpak,
-        (None, Some(_)) => flatpak,
-        _ => native,
-    }
+    // The first bundles used the native ID. Keep their data discoverable
+    // from native and MCP installs without granting the sandbox home access.
+    let legacy = sandbox_data_dir(home, NATIVE_APP_ID);
+    [legacy, flatpak_data_dir(home), native]
+        .into_iter()
+        .max_by_key(|dir| user_file_mtime(dir))
+        .expect("three candidate directories")
 }
 
 fn user_file_mtime(dir: &Path) -> Option<SystemTime> {

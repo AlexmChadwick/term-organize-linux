@@ -87,7 +87,7 @@ cargo clean
 
 CI runs formatting, locked workspace checks, tests, Clippy with warnings denied, a release build, installation checks and a GTK layout smoke test under Xvfb. See the [release checklist](docs/RELEASE_CHECKLIST.md) for the commands.
 
-Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
+Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. Native builds also check `~/.var/app/<ID>/data/termorganize/user.json` for the current Flatpak ID and the earlier `org.termorganize.TermOrganize` ID. The newest accessible file wins. See the [upgrade instructions](docs/RELEASE_NOTES_1.1.0.md#flatpak) before opening a new Flatpak for the first time. The app and `term-organize-mcp` share this file.
 
 ## Commands
 
