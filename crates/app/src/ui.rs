@@ -37,6 +37,7 @@ mod focus;
 mod gap;
 #[cfg(test)]
 mod gtk_tests;
+mod schedule_edits;
 mod validation;
 use feedback::{chosen_path, error_notice, toast};
 pub(crate) use gap::index_for_code;
@@ -1346,7 +1347,9 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     add.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
-        move |_| add_course_to_plan(&shell, &key)
+        move |_| {
+            add_course_to_plan(&shell, &key);
+        }
     });
     append_control(&bar, &save);
     append_control(&bar, &add);
@@ -2447,7 +2450,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             let Some(key) = CourseKey::parse(entry.text().trim()) else {
                 return feedback::invalid(&shell, entry, "Use a course code like CS 3000.");
             };
-            if add_pinned_course(&shell, &key, None) {
+            if add_course_to_plan(&shell, &key) {
                 refresh(&shell);
             }
         }
@@ -3747,36 +3750,21 @@ fn new_degree(shell: &Rc<RefCell<Shell>>) {
     focus::enter(&shell.borrow());
 }
 
-fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    add_pinned_course(shell, key, None);
-}
-
-fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) -> bool {
-    let known = shell.borrow().state.borrow().index.course(key).is_some();
-    let chosen_credits = shell
-        .borrow()
-        .state
-        .borrow()
-        .index
-        .course(key)
-        .and_then(|course| {
-            course
-                .is_variable_credit()
-                .then_some(course.default_credits())
-        });
-    if !known {
-        error_notice(shell, "That course isn’t in this term");
-        return false;
-    }
+fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) -> bool {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
-        if current_plan_id(&state).is_none() {
-            let plan = SchedulePlan {
+        let Some(course) = state.index.course(key) else {
+            shell.error("That course isn’t in this term");
+            return false;
+        };
+        let mut plan = current_plan_id(&state)
+            .and_then(|id| schedule::plan_by_id(&state.data, id))
+            .cloned()
+            .unwrap_or_else(|| SchedulePlan {
                 id: Uuid::new_v4(),
                 name: "My schedule".into(),
-                term_code: term,
+                term_code: state.index.catalog.term.code.clone(),
                 courses: vec![],
                 selected_crns: vec![],
                 filters: ScheduleFilters::default(),
@@ -3785,44 +3773,12 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                 is_primary: true,
                 created_at: now_secs(),
                 updated_at: now_secs(),
-            };
-            let id = state.data.add_schedule(plan);
-            state.plan = Some(id);
+            });
+        if !schedule_edits::append(&mut plan, course, None) {
+            shell.error("That course is already in this schedule.");
+            return false;
         }
-        let id = current_plan_id(&state).unwrap();
-        if let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) {
-            let existing = plan
-                .courses
-                .iter()
-                .filter(|course| &course.key == key)
-                .map(|course| course.pinned_crn.as_deref())
-                .collect::<Vec<_>>();
-            if planlogic::repeated_course_allowed(existing, crn) {
-                let color = plan.next_color_index();
-                let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
-                plan.courses.push(PlanCourse {
-                    id: uuid::Uuid::new_v4(),
-                    key: key.clone(),
-                    is_required: true,
-                    excluded_crns: HashSet::new(),
-                    color_index: color,
-                    pinned_crn: pin.clone(),
-                    degree_row_id: None,
-                    credits: chosen_credits,
-                });
-                if let Some(pin) = pin {
-                    if !plan.selected_crns.iter().any(|item| item == &pin) {
-                        plan.selected_crns.push(pin);
-                    }
-                }
-                plan.updated_at = now_secs();
-            } else {
-                shell.error("That course is already in this schedule.");
-                return false;
-            }
-        }
-        state.generated.clear();
-        if !shell.persist(&mut state) {
+        if !schedule_edits::save(&shell, &mut state, plan) {
             return false;
         }
     }
@@ -4257,32 +4213,26 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
 }
 
 fn autofill_schedule(shell: &Rc<RefCell<Shell>>) {
-    let keys = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        let term = state.index.catalog.term.clone();
-        planlogic::schedule_suggestions(
-            &term,
-            &state.data.degree_plans,
-            &state.data.plans,
-            current_plan_id(&state),
-            &HashSet::new(),
-            Some(&state.index),
-        )
-        .into_iter()
-        .next()
-        .map(|suggestion| (suggestion.courses, suggestion.crns))
-        .unwrap_or_default()
+    let added = {
+        let shell = shell.borrow();
+        let mut state = shell.state.borrow_mut();
+        let Some(mut plan) = current_plan_id(&state)
+            .and_then(|id| schedule::plan_by_id(&state.data, id))
+            .cloned()
+        else {
+            shell.error("Open a schedule first.");
+            return;
+        };
+        let added = schedule_edits::autofill(&mut plan, &state.data, &state.index);
+        if added > 0 && !schedule_edits::save(&shell, &mut state, plan) {
+            return;
+        }
+        added
     };
-    if keys.0.is_empty() {
-        error_notice(shell, "No degree-plan courses to add for this term");
-        return;
+    toast(shell, &schedule_edits::summary(added));
+    if added > 0 {
+        refresh(shell);
     }
-    for (offset, key) in keys.0.iter().enumerate() {
-        let crn = keys.1.get(offset).and_then(|crn| crn.as_deref());
-        add_pinned_course(shell, key, crn);
-    }
-    refresh(shell);
 }
 
 fn load_requirements(shell: &Rc<RefCell<Shell>>) {
