@@ -576,6 +576,8 @@ fn punctuated_minima_do_not_set_or_erase_daily_caps() {
     for text in [
         "3 classes a day, minimum",
         "4 hours daily (minimum)",
+        "3 classes a day, at minimum",
+        "4 hours daily (at minimum)",
         "Three classes per day, at least",
         "Four hours daily (or more)",
     ] {
@@ -591,12 +593,50 @@ fn punctuated_minima_do_not_set_or_erase_daily_caps() {
     expected.max_minutes_per_day = Some(300);
     for text in [
         "3 classes a day, minimum, at most five hours daily",
+        "3 classes a day, at minimum, at most five hours daily",
         "At most five hours daily and 4 hours daily (minimum)",
         "4 hours daily (minimum), at most five hours daily",
         "At most five hours daily, minimum 3 classes a day",
         "At most five hours daily, at least 3 classes a day",
     ] {
         assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
+    }
+    let mut expected = base.clone();
+    expected.max_classes_per_day = Some(2);
+    let draft = interpret("4 hours daily (at minimum) but at most 2 classes a day").unwrap();
+    assert_eq!(draft.applied(&base), expected);
+}
+
+#[test]
+fn denied_caps_do_not_override_the_survey_or_a_separate_maximum() {
+    let base = existing_survey();
+    let mut hours_only = base.clone();
+    hours_only.max_minutes_per_day = Some(300);
+    for text in [
+        "I don't want a maximum of 2 classes a day",
+        "Do not limit me to 2 classes a day",
+        "I don't want only 2 classes a day",
+        "I never want 2 classes a day",
+    ] {
+        assert!(
+            matches!(interpret(text), Err(InterpretError::NothingFound)),
+            "{text}"
+        );
+        let draft = interpret(&format!("{text} but at most 5 hours daily")).unwrap();
+        assert_eq!(draft.applied(&base), hours_only, "{text}");
+    }
+    let mut classes_only = base.clone();
+    classes_only.max_classes_per_day = Some(2);
+    for text in [
+        "I don't want more than 2 classes a day",
+        "Not more than 2 classes a day",
+        "I want a maximum of 2 classes a day",
+    ] {
+        assert_eq!(
+            interpret(text).unwrap().applied(&base),
+            classes_only,
+            "{text}"
+        );
     }
 }
 
@@ -686,6 +726,9 @@ fn denied_preferences_leave_time_bands_unchanged() {
     preferred.set_band(TimeBand::Night, TimePreference::Prefer);
     for text in [
         "I don't prefer nights",
+        "I don't ever prefer nights",
+        "I do not usually prefer nights",
+        "I don’t usually ever prefer nights or evenings",
         "I do not prefer nights or evenings",
         "I don’t really prefer nights, mornings and evenings",
         "I never prefer nights",
@@ -703,6 +746,8 @@ fn denied_preferences_leave_time_bands_unchanged() {
     for text in [
         "I prefer nights",
         "I don't prefer mornings but prefer nights",
+        "I don't ever prefer mornings but I prefer nights",
+        "I do not usually prefer mornings and prefer nights",
     ] {
         assert_eq!(interpret(text).unwrap().applied(&base), preferred, "{text}");
     }

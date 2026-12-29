@@ -624,6 +624,19 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     Ok(draft)
 }
 
+// A denial can precede modifiers or the whole request ("don't ever
+// prefer", "don't want a maximum"). Stop at a separate wish.
+fn negated(prefix: &str) -> bool {
+    prefix
+        .rsplit([',', ';', '.', '!', '?', '\n'])
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .rev()
+        .take_while(|w| !matches!(*w, "and" | "or" | "but" | "yet" | "&"))
+        .any(|w| matches!(w, "no" | "not" | "never") || w.ends_with("n't") || w.ends_with("n’t"))
+}
+
 fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
     static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         // Take the entire token so a fraction or range cannot donate its last digit.
@@ -647,7 +660,7 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
     // a day, minimum 4 hours daily" the minimum introduces a new quantity.
     static LOWER_BOUND: LazyLock<Regex> = LazyLock::new(|| {
         let qualifier = concat!(
-            r"(?:\+|(?:min(?:imum)?|(?:at|as) a minimum|is (?:the|my) minimum|",
+            r"(?:\+|(?:min(?:imum)?|at (?:a )?minimum|as a minimum|is (?:the|my) minimum|",
             r"at least|or (?:more|higher|greater|above)|and (?:up|above)|plus)\b)",
         );
         let parenthetical = format!(r"(?:[,:-][ \t]*)?\([ \t]*{qualifier}[ \t]*\)");
@@ -661,7 +674,11 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
         let limit = m.get(0).unwrap();
         let prefix = &text[..limit.start()];
         let suffix = &text[limit.end()..];
-        if !CAP_PREFIX.is_match(prefix) || LOWER_BOUND.is_match(suffix) {
+        // In "don't want more than", the denial itself expresses the cap.
+        if !CAP_PREFIX.is_match(prefix)
+            || (negated(prefix) && !prefix.trim_end().ends_with("more than"))
+            || LOWER_BOUND.is_match(suffix)
+        {
             continue;
         }
         let quantity = &m[1];
@@ -681,9 +698,6 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
 
 fn time_bands(text: &str, draft: &mut PreferencesDraft) {
     use DraftTime::*;
-    static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:not|never|\w+n['’]t)(?:\s+(?:really|particularly|especially))?$").unwrap()
-    });
     static BAND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"\b(?:(?:(avoid|no|not a|dislike|(?:don['’]t|do not) (?:want|like))",
@@ -712,7 +726,7 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
         let before = text[..phrase.start()].trim_end_matches([' ', '\t']);
         // "Don't prefer" denies a preference without asking to avoid the
         // band. Discard the entire list, including any uncued later items.
-        if m.get(2).is_some() && NEGATED.is_match(before) {
+        if m.get(2).is_some() && negated(before) {
             continue;
         }
         let after = text[end..].trim_start_matches([' ', '\t']);
