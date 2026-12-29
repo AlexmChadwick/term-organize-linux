@@ -629,10 +629,8 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
 // ("don't like mornings so I prefer nights", "not a morning person I prefer").
 fn negated(prefix: &str) -> bool {
     static BREAK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"[,;.!?\n&]|\b(?:and|or|but|yet|so|because|since|while|though|although)\b",
-        ))
-        .unwrap()
+        Regex::new(r"[,;.!?\n&]|\b(?:and|or|but|yet|so|because|since|while|though|although)\b")
+            .unwrap()
     });
     // "No Fridays" excludes a day, so a bare "no" does not deny what follows.
     static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
