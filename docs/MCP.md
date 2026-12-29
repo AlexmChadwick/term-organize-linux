@@ -21,6 +21,8 @@ The server does not use the network, does not log in, and does not return studen
 
 Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
 
+The server removes personal addresses from instructor names before formatting them. If an `@` remains outside a verified address, the server returns an empty `name` and still checks the separate `email` field. For example, in `"Ada,\u00a0@neu.edu"` the nonbreaking space leaves the address without a local part, so the server returns an empty name.
+
 ## Run
 
 ```bash
@@ -147,6 +149,14 @@ Each course includes `cps_only`: `true` when every section has loaded restrictio
   "times": "9:00 AM to 10:05 AM",
   "location": "SN 108",
   "instructors": [{ "name": "Ada Lovelace", "email": "lovelace@northeastern.edu" }],
+  "seats": {
+    "remaining": 3,
+    "capacity": 30,
+    "open": true,
+    "waitlist_count": 0,
+    "waitlist_capacity": 0
+  },
+  "open": true,
   "seats_remaining": 3,
   "seat_capacity": 30,
   "waitlist_count": 0,
@@ -155,7 +165,9 @@ Each course includes `cps_only`: `true` when every section has loaded restrictio
 }
 ```
 
-`seats_remaining` is open seats: 0 while anyone is on the waitlist, even if Banner reports seats. `waitlist_count` and `waitlist_capacity` are the raw queue size and limit (0 when the section has no waitlist), so a client can tell Full (no queue) from Waitlist (a queue). `email` is omitted unless the domain is exactly `northeastern.edu` or `neu.edu`. Day letters are `U M T W R F S` (Tuesday is `T`, Thursday is `R`).
+For Swift compatibility, sections with positive seat capacity or positive reported seats also include `seats`. Its `remaining` and `capacity` are raw catalog counts. Its `open`, `waitlist_count`, and `waitlist_capacity` match the flat fields, which are always present.
+
+`open` is true exactly when `seats_remaining` is positive. Both reflect seats available now. A nonempty waitlist forces `open` to false and `seats_remaining` to 0, even if Banner reports seats or the waitlist capacity is unknown. `waitlist_count` and `waitlist_capacity` are the raw queue size and limit (0 when the section has no waitlist), so a client can tell Full (no queue) from Waitlist (a queue). `email` is omitted unless the domain is exactly `northeastern.edu` or `neu.edu`. Day letters are `U M T W R F S` (Tuesday is `T`, Thursday is `R`).
 
 ### check_schedule
 
