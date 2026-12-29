@@ -572,24 +572,63 @@ pub fn import_folder_json(text: &str, local: &UserData) -> Result<UserData, Stri
     Ok(data)
 }
 
-/// A newer folder copy replaces the in-memory data only after validation.
-pub fn pull_folder(dir: &Path, data: &mut UserData) -> Result<(), String> {
-    if !data.preferences.folder_sync_enabled {
-        return Ok(());
+fn sync_folder(data: &UserData) -> Option<&Path> {
+    let prefs = &data.preferences;
+    if !prefs.folder_sync_enabled {
+        return None;
     }
-    let Some(folder) = &data.preferences.folder_sync_path else {
-        return Ok(());
-    };
-    let remote = Path::new(folder).join("user.json");
-    let remote_time = match std::fs::metadata(&remote).and_then(|m| m.modified()) {
+    prefs.folder_sync_path.as_deref().map(Path::new)
+}
+
+/// A rejected copy must survive later local edits, including preference changes.
+#[derive(Default)]
+pub struct FolderSync {
+    paused: std::collections::HashSet<PathBuf>,
+}
+
+impl FolderSync {
+    pub fn pull(&mut self, dir: &Path, data: &mut UserData) -> Result<(), String> {
+        let Some(folder) = sync_folder(data).map(Path::to_owned) else {
+            return Ok(());
+        };
+        let result = pull_folder(dir, &folder.join("user.json"), data);
+        if result.is_err() {
+            self.paused.insert(folder);
+        } else {
+            self.paused.remove(&folder);
+        }
+        result
+    }
+
+    /// Commit locally first. A paused or unavailable folder cannot prevent a local save.
+    pub fn save(
+        &self,
+        dir: &Path,
+        local: &UserData,
+        stamp: &FileStamp,
+    ) -> Result<(UserData, FileStamp), String> {
+        let (data, stamp) = save_merging(dir, local, stamp)?;
+        if let Some(folder) = sync_folder(&data).filter(|path| !self.paused.contains(*path)) {
+            let _ = std::fs::create_dir_all(folder);
+            let _ = std::fs::write(folder.join("user.json"), export_json(&data, false));
+        }
+        Ok((data, stamp))
+    }
+}
+
+fn pull_folder(dir: &Path, remote: &Path, data: &mut UserData) -> Result<(), String> {
+    let remote_time = match std::fs::metadata(remote).and_then(|m| m.modified()) {
         Ok(time) => time,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("Could not check the folder copy ({error})")),
     };
+    // Local edits can make a rejected copy look older on the next launch.
+    // Validate it before allowing writes, but only adopt a newer copy.
+    let text = std::fs::read_to_string(remote)
+        .map_err(|error| format!("Could not read the folder copy ({error})"))?;
+    let imported = import_folder_json(&text, data)?;
     if should_pull_folder(Some(remote_time), user_file_mtime(dir)) {
-        let text = std::fs::read_to_string(remote)
-            .map_err(|error| format!("Could not read the folder copy ({error})"))?;
-        *data = import_folder_json(&text, data)?;
+        *data = imported;
     }
     Ok(())
 }
@@ -966,7 +1005,7 @@ mod tests {
             let error = restore_backup(&dir, &remote, &stamp).unwrap_err();
             assert!(error.contains(reason), "{error}");
             check_disk();
-            let error = pull_folder(&dir, &mut local).unwrap_err();
+            let error = FolderSync::default().pull(&dir, &mut local).unwrap_err();
             assert!(error.contains(reason), "{error}");
             assert_eq!(local, stamp.baseline);
             check_disk();
@@ -1032,6 +1071,64 @@ mod tests {
             broken[key] = serde_json::Value::Null;
             check_rejection(&broken.to_string(), &format!("{key} must be {container}"));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_pull_pauses_only_that_folder_until_a_successful_retry() {
+        let dir = temp_dir("paused-folder");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        let mut local = UserData::default();
+        local.add_degree_plan(degree("Local"));
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        let rejected: &[u8] = br#"{"version":2,"degreePlans":[{"name":"Newer"}]}"#;
+        fs::write(&remote, rejected).unwrap();
+        set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
+
+        let mut sync = FolderSync::default();
+        assert!(sync
+            .pull(&dir, &mut local)
+            .unwrap_err()
+            .contains("newer version"));
+        local.preferences.include_student_in_export = true;
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(load_user_checked(&dir).unwrap(), local);
+        assert!(local.preferences.include_student_in_export);
+        assert_eq!(names(&local), ["Local"]);
+        assert_eq!(fs::read(&remote).unwrap(), rejected);
+
+        // A restart after a local save must not authorize the now older file.
+        set_mtime(&remote, stamp.mtime.unwrap() - Duration::from_secs(60));
+        let mut sync = FolderSync::default();
+        assert!(sync.pull(&dir, &mut local).is_err());
+        let other = dir.join("other");
+        local.preferences.folder_sync_path = Some(other.display().to_string());
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(
+            fs::read_to_string(other.join("user.json")).unwrap(),
+            export_json(&local, false)
+        );
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(fs::read(&remote).unwrap(), rejected);
+
+        let repaired = r#"{"degreePlans":[{"name":"Recovered"}]}"#;
+        fs::write(&remote, repaired).unwrap();
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(fs::read_to_string(&remote).unwrap(), repaired);
+        set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
+        sync.pull(&dir, &mut local).unwrap();
+        assert_eq!(names(&local), ["Recovered"]);
+        local.preferences.show_weekends = true;
+        let (saved, _) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(
+            fs::read_to_string(&remote).unwrap(),
+            export_json(&saved, false)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1104,7 +1201,7 @@ mod tests {
         let mut local = UserData::default();
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some(folder.display().to_string());
-        pull_folder(&dir, &mut local).unwrap();
+        FolderSync::default().pull(&dir, &mut local).unwrap();
         assert_eq!(names(&local), ["Recovered"]);
         assert!(local.preferences.folder_sync_enabled);
         let (restored, stamp) = restore_backup(&dir, &remote, &FileStamp::empty()).unwrap();

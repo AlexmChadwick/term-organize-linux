@@ -75,6 +75,7 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    folder_sync: store::FolderSync,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -236,7 +237,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             stamp = next;
         }
     }
-    let folder_error = store::pull_folder(&store::data_dir(), &mut data).err();
+    let mut folder_sync = store::FolderSync::default();
+    let folder_error = folder_sync.pull(&store::data_dir(), &mut data).err();
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -274,6 +276,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         dismissed_pairs: gap::load_dismissed(),
         missing_watch: HashSet::new(),
         stamp,
+        folder_sync,
     }));
     load_saved_requirements(&state);
 
@@ -448,7 +451,10 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     window.present();
     if let Some(error) = folder_error {
-        self::toast(&shell, &format!("Could not load the sync folder. {error}"));
+        self::toast(
+            &shell,
+            &format!("Folder sync paused. {error}. Reopen the app to retry."),
+        );
     }
     if smoke {
         let app = app.clone();
@@ -4873,17 +4879,12 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
 }
 
 fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
+    if let Ok((data, stamp)) = state
+        .folder_sync
+        .save(&store::data_dir(), &state.data, &state.stamp)
+    {
         state.data = data;
         state.stamp = stamp;
-    }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
-        }
     }
 }
 
