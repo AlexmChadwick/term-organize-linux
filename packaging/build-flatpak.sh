@@ -3,8 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 id=org.termorganize.TermOrganize
-version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
-tag=${RELEASE_TAG:-v$version}
+tag=$(python3 packaging/check-version.py)
 manifest="$id.yml"
 out=dist/flathub
 mkdir -p "$out"
@@ -14,7 +13,6 @@ cp packaging/cargo-sources.json "$out/"
 commit=$(git rev-parse HEAD)
 sed "s/^        commit: .*/        commit: $commit/" "packaging/$manifest" > "$out/$manifest"
 if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
-  [[ "$tag" == "v$version" || "$tag" == "v$version"-rc.* ]]
   printf -v ref '        tag: %s' "$tag"
   sed -i "/^        commit: /a $ref" "$out/$manifest"
 fi

@@ -1,77 +1,54 @@
 #!/usr/bin/env bash
-# Build the release bundles: a single-file Flatpak and an x86_64 AppImage.
-# Run the manifest build separately from host packaging.
+# Stage the native tarball before linuxdeploy adds shared libraries to AppDir.
 set -euo pipefail
-
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+tag=$(python3 packaging/check-version.py)
+case ${1:-all} in
+  all) packaging/build-flatpak.sh ;;
+  --native) ;;
+  *) echo "Usage: $0 [--native]" >&2; exit 2 ;;
+esac
 
-version=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
-if [[ -z "$version" ]]; then
-  echo "could not read the workspace version from Cargo.toml" >&2
-  exit 1
-fi
-tag=${RELEASE_TAG:-v$version}
-
-if ! grep -q "TERMORGANIZE_VERSION: \"${version}\"" packaging/org.termorganize.TermOrganize.yml; then
-  echo "manifest TERMORGANIZE_VERSION is not ${version}" >&2
-  exit 1
-fi
-if ! grep -q "<release version=\"${version}\"" packaging/org.termorganize.TermOrganize.metainfo.xml; then
-  echo "metainfo has no release ${version}" >&2
-  exit 1
-fi
-python3 - "$version" << 'PY'
-import sys
-version = sys.argv[1]
-text = open("Cargo.lock", encoding="utf-8").read().splitlines()
-wanted = {"termorganize", "termorganize-core"}
-seen = set()
-i = 0
-while i < len(text):
-    line = text[i]
-    if line.startswith("name = "):
-        name = line.split('"')[1]
-        if name in wanted:
-            nxt = text[i + 1] if i + 1 < len(text) else ""
-            if nxt != f'version = "{version}"':
-                sys.exit(f"Cargo.lock {name} is not {version}")
-            seen.add(name)
-    i += 1
-missing = wanted - seen
-if missing:
-    sys.exit(f"Cargo.lock is missing {sorted(missing)}")
-PY
-
-echo "Fetching crates for ${tag}"
-cargo fetch --locked
-
-packaging/build-flatpak.sh
-flatpak_out="dist/TermOrganize-${tag}-x86_64.flatpak"
 build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 
-app_out="dist/TermOrganize-${tag}-x86_64.AppImage"
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$build/target}
+export CARGO_TARGET_DIR
+cargo fetch --locked
+base="TermOrganize-${tag}-x86_64"
+app_out="dist/$base.AppImage"
+tar_out="dist/$base.tar.gz"
 echo "Building ${app_out}"
-tools="$root/dist/.tools"
+tools="$build/tools"
 mkdir -p "$tools"
 linuxdeploy="$tools/linuxdeploy-x86_64.AppImage"
 gtk_plugin="$tools/linuxdeploy-plugin-gtk.sh"
-if [[ ! -x "$linuxdeploy" ]]; then
-  wget -q -O "$linuxdeploy" \
-    https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-  chmod +x "$linuxdeploy"
-fi
-if [[ ! -x "$gtk_plugin" ]]; then
-  wget -q -O "$gtk_plugin" \
-    https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
-  chmod +x "$gtk_plugin"
-fi
+curl -fsSL --retry 3 -o "$linuxdeploy" \
+  https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+curl -fsSL --retry 3 -o "$gtk_plugin" \
+  https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/87d45fbe85bfcb31d885c4c66baba34b26443997/linuxdeploy-plugin-gtk.sh
+sha256sum --check <<SUMS
+c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  $linuxdeploy
+2e5ca25dd35816e963f37f4e98479c928eea841dc75aed1314cb6cccee136207  $gtk_plugin
+SUMS
+chmod +x "$linuxdeploy" "$gtk_plugin"
 
 appdir="$root/dist/AppDir"
 id=org.termorganize.TermOrganize
 rm -rf "$appdir"
 CARGO_NET_OFFLINE=true packaging/install-app.sh "$appdir/usr"
+packaging/verify-install.sh "$appdir/usr"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+  --transform="s,^usr,$base," -czf "$tar_out" -C "$appdir" usr
+tar -xzf "$tar_out" -C "$build"
+packaging/verify-install.sh "$build/$base"
+(
+  cd "$build"
+  TERMORGANIZE_DATA="$build/profile" "$base/bin/termorganize" --search biology > search.txt
+  test -s search.txt
+)
+
 ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$appdir/$id.png"
 ln -s "$id.png" "$appdir/.DirIcon"
 
@@ -117,4 +94,11 @@ grep -Fxq "X-AppImage-Version=$tag" "$appdir/$id.desktop"
 grep -v '^X-AppImage-Version=' "$appdir/$id.desktop" | cmp - "$appdir/usr/share/applications/$id.desktop"
 
 echo "Built:"
-ls -lh "$flatpak_out" "$app_out"
+ls -lh "$tar_out" "$app_out"
+(
+  cd "$build"
+  "$root/$app_out" --appimage-extract >/dev/null
+)
+packaging/verify-install.sh "$build/squashfs-root/usr"
+TERMORGANIZE_DATA="$build/profile" "$build/squashfs-root/AppRun" --search biology > "$build/app-search.txt"
+cmp "$build/search.txt" "$build/app-search.txt"

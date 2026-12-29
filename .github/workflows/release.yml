@@ -1,53 +1,111 @@
-# Signed draft releases. Runs only when a v* tag is pushed.
-# Pull requests and branch pushes do not build or publish anything.
-name: Release
+name: Linux packages
 
 on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
+      - "Cargo.lock"
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  CARGO_TARGET_DIR: /tmp/termorganize-target
 
 jobs:
-  draft:
-    runs-on: ubuntu-latest
+  flatpak:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: System packages
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install Flatpak build tools
         run: |
+          sudo mkdir -p /workspace
+          sudo touch /workspace/.native-build.lock
+          sudo chown "$USER" /workspace/.native-build.lock
           sudo apt-get update
-          sudo apt-get install -y \
-            flatpak flatpak-builder elfutils rsync gnupg appstream \
-            libgtk-4-dev libadwaita-1-dev \
-            dpkg-dev librsvg2-bin librsvg2-dev gobject-introspection \
-            patchelf file wget ca-certificates desktop-file-utils pkg-config
-
-      - name: Flatpak runtimes
-        run: |
+          sudo apt-get install -y flatpak flatpak-builder appstream desktop-file-utils file
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive flathub \
-            org.gnome.Platform//51 \
-            org.gnome.Sdk//51 \
-            org.freedesktop.Sdk.Extension.rust-stable//26.08
+            org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
+      - name: Prefetch locked sources, build offline and verify the Flatpak
+        run: flock /workspace/.native-build.lock packaging/build-flatpak.sh
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: flatpak-x86_64
+          path: dist/*.flatpak
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: flathub-submission
+          path: dist/flathub/
+          if-no-files-found: error
 
-      - name: Build Flatpak and AppImage
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: packaging/build-release.sh
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: System packages
+        run: |
+          sudo mkdir -p /workspace
+          sudo touch /workspace/.native-build.lock
+          sudo chown "$USER" /workspace/.native-build.lock
+          sudo apt-get update
+          sudo apt-get install -y \
+            elfutils appstream libgtk-4-dev libadwaita-1-dev \
+            dpkg-dev librsvg2-bin librsvg2-dev gobject-introspection \
+            patchelf file curl ca-certificates desktop-file-utils pkg-config
+      - name: Build and test the AppImage and native archive
+        run: flock /workspace/.native-build.lock packaging/build-release.sh --native
+      - name: Clean the isolated target directory
+        if: always()
+        run: flock /workspace/.native-build.lock cargo clean
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: native-x86_64
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+          if-no-files-found: error
 
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [native, flatpak]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-x86_64'
+          merge-multiple: true
+          path: dist
       - name: Checksums and signature
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           umask 077
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'rm -rf "$GNUPGHOME"' EXIT
           cd dist
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
           fingerprint=52763E589A37573E2C755AE2A12052B3ED284C89
@@ -60,6 +118,7 @@ jobs:
           test -s term-organize-release-key.asc
           sha256sum TermOrganize-"${RELEASE_TAG}"-x86_64.flatpak \
             TermOrganize-"${RELEASE_TAG}"-x86_64.AppImage \
+            TermOrganize-"${RELEASE_TAG}"-x86_64.tar.gz \
             term-organize-release-key.asc > SHA256SUMS
           gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
             --local-user "$fingerprint" \
@@ -71,7 +130,6 @@ jobs:
       - name: Draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd dist
@@ -81,12 +139,13 @@ jobs:
           fi
           ../packaging/write-release-notes.sh "$RELEASE_TAG" > notes.md
           gh release create "$RELEASE_TAG" \
-            --draft \
+            --draft --verify-tag \
             --title "Term Organize ${RELEASE_TAG}" \
             --notes-file notes.md \
             "${prerelease[@]}" \
             "TermOrganize-${RELEASE_TAG}-x86_64.flatpak" \
             "TermOrganize-${RELEASE_TAG}-x86_64.AppImage" \
+            "TermOrganize-${RELEASE_TAG}-x86_64.tar.gz" \
             SHA256SUMS \
             SHA256SUMS.asc \
             term-organize-release-key.asc
