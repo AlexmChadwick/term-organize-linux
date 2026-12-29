@@ -1924,6 +1924,7 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     root.append(&entry);
     let list = gtk::ListBox::new();
+    list.set_widget_name("to-list-professors");
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
@@ -1940,6 +1941,7 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&label);
         row.append(&dim_label(&format!("{count} courses")));
         let item = gtk::ListBoxRow::new();
+        focus::mark(&item, &format!("professor-{name}"));
         item.set_child(Some(&row));
         attach_context_menu(
             &item,
@@ -4418,6 +4420,7 @@ fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 saved_at: now_secs(),
             });
             if !shell.persist(&mut state) {
+                state.data.saved.pop();
                 return;
             }
         }
@@ -4471,6 +4474,7 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
             ..WatchItem::seed(section)
         });
         if !shell.persist(&mut state) {
+            state.data.watchlist.pop();
             return;
         }
     }
@@ -4580,32 +4584,40 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
 
 fn sync_folder_row(
     initial: Option<&str>,
-    save: impl Fn(Option<String>) + 'static,
+    save: impl Fn(Option<String>) -> bool + 'static,
 ) -> adw::EntryRow {
     let row = adw::EntryRow::new();
     row.set_title("Sync folder path");
     accessibility::entry_label(&row, "Sync folder path");
     row.set_text(initial.unwrap_or_default());
 
-    // Enter can be followed immediately by a focus change. Apply each edit once.
     let last = RefCell::new(initial.map(str::to_owned));
-    let apply = Rc::new(move |row: &adw::EntryRow| {
+    let failed_enter = Cell::new(None);
+    let apply = Rc::new(move |row: &adw::EntryRow, enter: bool| {
         let text = row.text();
         let path = text.trim();
+        // Skip the blur paired with a failed Enter, but allow another Enter.
+        let failed = failed_enter.take();
+        if !enter && failed.as_deref() == Some(path) {
+            return;
+        }
         let next = (!path.is_empty()).then(|| path.to_owned());
         if *last.borrow() != next {
-            last.replace(next.clone());
-            save(next);
+            if save(next.clone()) {
+                last.replace(next);
+            } else if enter {
+                failed_enter.set(Some(path.to_owned()));
+            }
         }
     });
     row.connect_entry_activated({
         let apply = apply.clone();
-        move |row| apply(row)
+        move |row| apply(row, true)
     });
     let focus = gtk::EventControllerFocus::new();
     focus.connect_leave(move |focus| {
         if let Some(row) = focus.widget().and_downcast::<adw::EntryRow>() {
-            apply(&row);
+            apply(&row, false);
         }
     });
     row.add_controller(focus);
@@ -4791,8 +4803,12 @@ fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow
         move |path| {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_path = path;
-            shell.persist(&mut state);
+            let previous = std::mem::replace(&mut state.data.preferences.folder_sync_path, path);
+            if !shell.persist(&mut state) {
+                state.data.preferences.folder_sync_path = previous;
+                return false;
+            }
+            true
         }
     });
     data_group.add(&path_row);

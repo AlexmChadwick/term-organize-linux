@@ -8,7 +8,10 @@ fn sync_path_only_saves_on_enter_or_leaving_the_row() {
     let saved = Rc::new(RefCell::new(Vec::new()));
     let row = sync_folder_row(None, {
         let saved = saved.clone();
-        move |path| saved.borrow_mut().push(path)
+        move |path| {
+            saved.borrow_mut().push(path);
+            true
+        }
     });
     let next = gtk::Button::with_label("Next");
     let group = adw::PreferencesGroup::new();
@@ -40,7 +43,8 @@ fn sync_path_only_saves_on_enter_or_leaving_the_row() {
     window.destroy();
 }
 
-fn activate(window: &adw::Window) {
+fn activate(window: &impl IsA<gtk::Window>) {
+    let window = window.as_ref();
     window.present();
     // Xvfb runs without a window manager. Ask X11 for focus explicitly.
     window
@@ -164,7 +168,11 @@ fn test_shell(initial: UserData) -> Rc<RefCell<Shell>> {
     let (data, stamp) = store::load_stamped(&dir);
     let catalog = serde_json::from_value(serde_json::json!({
         "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
-        "courses": [], "sections": [], "subjects": [], "attributes": [], "campuses": []
+        "courses": [], "subjects": [], "attributes": [], "campuses": [],
+        "sections": [{
+            "crn": "12345", "subject": "TEST", "number": "1000",
+            "instructors": [{"name": "Alpha"}, {"name": "Beta"}, {"name": "Gamma"}]
+        }]
     }))
     .unwrap();
     let shell = build_shell(&app, CatalogIndex::build(catalog), data, stamp, dir);
@@ -289,5 +297,125 @@ fn import_refreshes_open_settings_without_granting_export_or_sync_consent() {
     assert!(!synced.contains("TEST-ID"));
     assert!(!remote.exists());
     window.destroy();
+    close_shell(&shell);
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn failed_save_and_watch_can_be_retried_and_reloaded() {
+    let shell = test_shell(UserData::default());
+    let dir = shell.borrow().user_dir.clone();
+    let section = shell.borrow().state.borrow().index.catalog.sections[0].clone();
+    let key = section.course_key();
+    // A directory at the atomic write path fails even for privileged test users.
+    let obstacle = dir.join("user.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    save_course(&shell, &key);
+    watch_section(&shell, &section, "Example");
+    assert_eq!(shell.borrow().state.borrow().data, UserData::default());
+    assert_eq!(store::load_user_checked(&dir).unwrap(), UserData::default());
+
+    std::fs::remove_dir(&obstacle).unwrap();
+    save_course(&shell, &key);
+    let saved = store::load_user_checked(&dir).unwrap();
+    assert_eq!(saved.saved.len(), 1);
+    assert_eq!(saved.saved[0].key, key);
+    watch_section(&shell, &section, "Example");
+    let saved = store::load_user_checked(&dir).unwrap();
+    assert_eq!(saved.watchlist.len(), 1);
+    assert_eq!(saved.watchlist[0].id(), "202710|12345");
+    close_shell(&shell);
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn failed_sync_path_skips_paired_blur_and_accepts_an_unchanged_retry() {
+    adw::init().unwrap();
+    let attempts = Rc::new(Cell::new(0));
+    let row = sync_folder_row(Some("old"), {
+        let attempts = attempts.clone();
+        move |path| {
+            assert_eq!(path.as_deref(), Some("new"));
+            attempts.set(attempts.get() + 1);
+            attempts.get() == 2
+        }
+    });
+    let next = gtk::Button::with_label("Next");
+    let group = adw::PreferencesGroup::new();
+    group.add(&row);
+    group.add(&next);
+    let window = adw::Window::builder().content(&group).build();
+    activate(&window);
+    assert!(row.grab_focus());
+    row.set_text(" new ");
+    row.emit_by_name::<()>("entry-activated", &[]);
+    assert_eq!(attempts.get(), 1);
+    assert!(next.grab_focus());
+    assert_eq!(attempts.get(), 1);
+    assert!(row.grab_focus());
+    row.emit_by_name::<()>("entry-activated", &[]);
+    assert_eq!(attempts.get(), 2);
+    assert!(next.grab_focus());
+    assert_eq!(attempts.get(), 2);
+    window.destroy();
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn sync_folder_preference_rolls_back_until_local_save_succeeds() {
+    let mut initial = UserData::default();
+    initial.preferences.folder_sync_path = Some("old".into());
+    let shell = test_shell(initial.clone());
+    let dir = shell.borrow().user_dir.clone();
+    open_settings(&shell);
+    let window = shell.borrow().preferences.upgrade().unwrap();
+    let page = window.visible_page().unwrap();
+    let row = preference(page.upcast_ref(), "Sync folder path")
+        .unwrap()
+        .downcast::<adw::EntryRow>()
+        .unwrap();
+    let obstacle = dir.join("user.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    row.set_text("new");
+    row.emit_by_name::<()>("entry-activated", &[]);
+    assert_eq!(shell.borrow().state.borrow().data, initial);
+    assert_eq!(store::load_user_checked(&dir).unwrap(), initial);
+    std::fs::remove_dir(&obstacle).unwrap();
+    row.emit_by_name::<()>("entry-activated", &[]);
+    initial.preferences.folder_sync_path = Some("new".into());
+    assert_eq!(shell.borrow().state.borrow().data, initial);
+    assert_eq!(store::load_user_checked(&dir).unwrap(), initial);
+    window.destroy();
+    close_shell(&shell);
+}
+
+#[gtk::test]
+#[ignore = "requires X11"]
+fn reload_keeps_focus_on_the_same_professor_after_reordering() {
+    let shell = test_shell(UserData::default());
+    select_area(&shell, 3);
+    let window = shell.borrow().window.clone();
+    activate(&window);
+    let list = || {
+        find_named(window.upcast_ref(), "to-list-professors")
+            .unwrap()
+            .downcast::<gtk::ListBox>()
+            .unwrap()
+    };
+    let second = list().row_at_index(1).unwrap();
+    assert!(has_label(second.upcast_ref(), "Beta"));
+    assert!(second.grab_focus());
+    assert!(second.has_focus());
+    shell
+        .borrow()
+        .state
+        .borrow_mut()
+        .index
+        .instructors
+        .swap(1, 2);
+    gtk::prelude::WidgetExt::activate_action(&window, "win.reload", None).unwrap();
+    let restored = list().row_at_index(2).unwrap();
+    assert!(has_label(restored.upcast_ref(), "Beta"));
+    assert!(restored.has_focus());
     close_shell(&shell);
 }
