@@ -1724,6 +1724,57 @@ fn requiredWalkingTimeOnlyMattersBetweenBuildings() {
 }
 
 #[test]
+fn required_travel_time_only_applies_to_in_person_meetings() {
+    let mut hybrid = section(
+        "hybrid",
+        "B",
+        "1",
+        &[1],
+        10.0,
+        11.0,
+        Extra {
+            building: "SL",
+            ..Extra::default()
+        },
+    );
+    let mut online = hybrid.clone();
+    online.crn = "online".into();
+    online.instruction_method = Some("Online".into());
+
+    let mut tuesday = hybrid.meetings[0].clone();
+    tuesday.days = DaySet::TUESDAY;
+    hybrid.meetings[0].campus_code = Some("VTL".into());
+    hybrid.meetings.push(tuesday);
+
+    let courses = [
+        req(
+            "A",
+            "1",
+            vec![
+                sec("monday", "A", "1", &[1], 9.0, 10.0),
+                sec("tuesday", "A", "1", &[2], 9.0, 10.0),
+                sec("overlap", "A", "1", &[1], 10.0, 11.0),
+            ],
+        ),
+        req("B", "1", vec![online, hybrid]),
+    ];
+    let mut preferences = SchedulePreferences::default();
+    assert_eq!(generate(&courses, &preferences).total_found, 4);
+    preferences.breaks = BreakPreference::AtLeast;
+    preferences.minimum_break_minutes = 15;
+    preferences.minimum_break_strength = PreferenceStrength::Required;
+    // Both Monday meetings still block overlaps. Only Tuesday requires a walk.
+    expect_sets(
+        &generate(&courses, &preferences),
+        &[
+            &["monday", "online"],
+            &["monday", "hybrid"],
+            &["tuesday", "online"],
+        ],
+    );
+}
+
+#[test]
 fn aTightWalkIsReportedWhenItIsTheOnlyProblem() {
     let courses = vec![
         req(
@@ -3786,6 +3837,76 @@ fn optionalCoursesFillInWhenTheyFit() {
         &Limits::default(),
     );
     expect_order(&single, &[&["R"]]);
+}
+
+#[test]
+fn a_pruned_branch_restores_all_required_section_masks() {
+    let courses = [
+        req(
+            "CS",
+            "1000",
+            vec![
+                sec("blocked", "CS", "1000", &[1, 2], 9.0, 10.0),
+                sec("free", "CS", "1000", &[3], 9.0, 10.0),
+            ],
+        ),
+        req(
+            "CS",
+            "2000",
+            vec![
+                sec("B1", "CS", "2000", &[1], 9.0, 10.0),
+                sec("B2", "CS", "2000", &[4], 9.0, 10.0),
+            ],
+        ),
+        req(
+            "CS",
+            "3000",
+            vec![
+                sec("C1", "CS", "3000", &[2], 9.0, 10.0),
+                sec("C2", "CS", "3000", &[2], 9.0, 10.0),
+            ],
+        ),
+    ];
+    // The first section removes B1 before it eliminates both C sections.
+    let result = generate(&courses, &Default::default());
+    assert_eq!(result.total_found, 4);
+    expect_order(
+        &result,
+        &[
+            &["free", "B1", "C1"],
+            &["free", "B1", "C2"],
+            &["free", "B2", "C1"],
+            &["free", "B2", "C2"],
+        ],
+    );
+}
+
+#[test]
+fn skipped_optional_courses_and_top_results_span_multiple_mask_words() {
+    let sections = (0..65)
+        .map(|i| {
+            let day = if i == 64 { 2 } else { 1 };
+            sec(&format!("B{i}"), "CS", "3000", &[day], 9.0, 10.0)
+        })
+        .collect();
+    // A is visited first. Skipping it is maximal only when B conflicts with it.
+    let courses = [
+        opt("CS", "3000", sections),
+        opt("DS", "3000", vec![sec("A", "DS", "3000", &[1], 9.0, 10.0)]),
+    ];
+    let result = generate_with(
+        &courses,
+        &Default::default(),
+        &Default::default(),
+        ScheduleSort::MostSeats,
+        &Limits {
+            max_results: 3,
+            ..Default::default()
+        },
+    );
+    assert!(result.is_exhaustive);
+    assert_eq!(result.total_found, 65);
+    expect_order(&result, &[&["B64", "A"], &["B0"], &["B1"]]);
 }
 
 #[test]

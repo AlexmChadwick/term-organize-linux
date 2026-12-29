@@ -2398,6 +2398,85 @@ fn requirements_of(rules: Vec<RequirementRule>) -> ProgramRequirements {
 }
 
 #[test]
+fn required_alternatives_prefer_complete_then_largest_partial_in_program_order() {
+    let requirements = requirements_of(vec![simple_rule(
+        "required",
+        RuleKind::Required(CourseOption {
+            alternatives: vec![
+                vec![key("CS 1000"), key("CS 1001")],
+                vec![key("CS 2000"), key("CS 2001"), key("CS 2002")],
+                vec![key("CS 3000"), key("CS 3001"), key("CS 3002")],
+                vec![key("CS 4000")],
+            ],
+        }),
+    )]);
+    let mut plan = DegreePlan {
+        completed: ["CS 1000", "CS 3000", "CS 3002", "CS 2001", "CS 2002"]
+            .map(|code| course(code, 4.0, ""))
+            .into(),
+        ..Default::default()
+    };
+    let audit = run(&plan, &requirements);
+    let result = audit.result_for("required").unwrap();
+    assert_eq!(result.status, AuditStatus::Partial);
+    assert_eq!(result.used.len(), 2);
+    assert_eq!(result.used[0].key, key("CS 2001"));
+    assert_eq!(result.used[1].key, key("CS 2002"));
+
+    plan.completed.push(course("CS 4000", 4.0, ""));
+    let audit = run(&plan, &requirements);
+    let result = audit.result_for("required").unwrap();
+    assert_eq!(result.status, AuditStatus::Complete);
+    assert_eq!(result.used.len(), 1);
+    assert_eq!(result.used[0].key, key("CS 4000"));
+}
+
+#[test]
+fn matching_keeps_the_first_tie_and_rechecks_each_choice_against_free_rows() {
+    let repeated = CourseOption {
+        alternatives: vec![vec![key("CS 2000"), key("CS 2000")]],
+    };
+    let requirements = requirements_of(vec![
+        simple_rule(
+            "required",
+            RuleKind::Required(CourseOption {
+                alternatives: vec![vec![key("CS 1200")], vec![key("CS 1100")]],
+            }),
+        ),
+        simple_rule(
+            "choose",
+            RuleKind::Choose {
+                count: Some(2),
+                hours: None,
+                options: vec![repeated.clone(), repeated],
+                ranges: vec![],
+            },
+        ),
+    ]);
+    let plan = DegreePlan {
+        completed: vec![
+            course("CS 1100", 4.0, ""),
+            course("CS 1200", 4.0, ""),
+            course("DS 2000", 4.0, ""),
+            course("CS 2000", 4.0, ""),
+        ],
+        ..Default::default()
+    };
+    let equivalents = CourseEquivalences::from_groups(&[vec![key("DS 2000"), key("CS 2000")]]);
+    let audit = DegreeAudit::run(&plan, &requirements, &equivalents, &Default::default());
+    assert_eq!(
+        audit.result_for("required").unwrap().used[0].key,
+        key("CS 1200")
+    );
+    let choice = audit.result_for("choose").unwrap();
+    assert_eq!(choice.status, AuditStatus::Complete);
+    assert_eq!(choice.used.len(), 2);
+    assert_eq!(choice.used[0].row_id, plan.completed[3].id);
+    assert_eq!(choice.used[1].row_id, plan.completed[2].id);
+    assert_eq!(choice.used[1].satisfies, Some(key("CS 2000")));
+}
+
+#[test]
 fn range_counts_a_one_credit_lab_toward_hours_only() {
     let range = |count, hours| {
         requirements_of(vec![simple_rule(

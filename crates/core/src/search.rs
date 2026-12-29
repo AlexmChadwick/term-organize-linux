@@ -173,11 +173,10 @@ impl SearchFilters {
         true
     }
     pub fn matches_level(&self, course: &Course) -> bool {
-        let number = course.key().numeric_value();
         match self.course_level {
             CourseLevel::All => true,
-            CourseLevel::Undergrad => number < 5000,
-            CourseLevel::Grad => number >= 5000,
+            CourseLevel::Undergrad => numeric_course_number(&course.number) < 5000,
+            CourseLevel::Grad => numeric_course_number(&course.number) >= 5000,
         }
     }
     pub fn matches_section(&self, s: &CourseSection) -> bool {
@@ -199,23 +198,19 @@ impl SearchFilters {
             InstructionFilter::InPerson if s.is_online() => return false,
             _ => {}
         }
-        let weekly = s.weekly_meetings();
-        if let Some(allowed) = self.allowed_days {
-            if weekly.iter().any(|m| !m.days.is_subset(allowed)) {
-                return false;
-            }
+        if self.allowed_days.is_none() && self.starts_after.is_none() && self.ends_before.is_none()
+        {
+            return true;
         }
-        if let Some(after) = self.starts_after {
-            if weekly.iter().any(|m| m.start.unwrap_or(0) < after) {
-                return false;
-            }
-        }
-        if let Some(before) = self.ends_before {
-            if weekly.iter().any(|m| m.end.unwrap_or(0) > before) {
-                return false;
-            }
-        }
-        true
+        s.iter_weekly_meetings().all(|m| {
+            self.allowed_days.is_none_or(|days| m.days.is_subset(days))
+                && self
+                    .starts_after
+                    .is_none_or(|after| m.start.unwrap_or(0) >= after)
+                && self
+                    .ends_before
+                    .is_none_or(|before| m.end.unwrap_or(0) <= before)
+        })
     }
 }
 
@@ -274,20 +269,41 @@ impl SearchDocument {
         instructor_names: &[String],
         section_titles: &[String],
     ) -> Self {
+        Self::from_titles(
+            course.key(),
+            course,
+            subject_name,
+            instructor_names,
+            section_titles.iter().map(String::as_str),
+        )
+    }
+
+    pub(crate) fn from_titles<'a>(
+        key: CourseKey,
+        course: &Course,
+        subject_name: &str,
+        instructor_names: &[String],
+        section_titles: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let title_normalized = normalize(&course.title);
         Self {
-            key: course.key(),
+            key,
             subject_lower: course.subject.to_lowercase(),
             number_lower: course.number.to_lowercase(),
-            title_normalized: normalize(&course.title),
-            title_words: words(&course.title),
+            title_words: title_normalized
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            title_normalized,
             subject_words: words(subject_name),
             instructor_names: instructor_names.to_vec(),
             instructor_words: instructor_names.iter().flat_map(|n| words(n)).collect(),
-            description_words: words(&course.description)
-                .into_iter()
-                .filter(|w| grapheme_count(w) >= 3)
+            description_words: normalize(&course.description)
+                .split_whitespace()
+                .filter(|w| w.graphemes(true).nth(2).is_some())
+                .map(str::to_owned)
                 .collect(),
-            topic_words: section_titles.iter().flat_map(|t| words(t)).collect(),
+            topic_words: section_titles.flat_map(words).collect(),
             nupath_shorts: course
                 .nupaths()
                 .into_iter()
@@ -315,7 +331,7 @@ pub fn normalize(s: &str) -> String {
         });
         nfc.normalize_iter(letters).collect()
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(folded.len());
     let mut last_space = true;
     for ch in folded.graphemes(true) {
         if ch.starts_with(char::is_alphanumeric) {
@@ -332,7 +348,8 @@ pub fn normalize(s: &str) -> String {
             last_space = true;
         }
     }
-    out.trim().to_string()
+    out.truncate(out.trim_end().len());
+    out
 }
 
 const STOP: &[&str] = &[
@@ -387,17 +404,19 @@ fn alias(word: &str) -> Option<&'static str> {
 }
 
 pub fn expand_aliases(normalized: &str, subjects: &HashSet<String>) -> String {
-    normalized
-        .split_whitespace()
-        .map(|w| {
-            if subjects.contains(&w.to_uppercase()) {
-                w.to_string()
-            } else {
-                alias(w).unwrap_or(w).to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    expand_aliases_with(normalized, |code| subjects.contains(code))
+}
+
+fn expand_aliases_with(normalized: &str, is_subject: impl Fn(&str) -> bool) -> String {
+    let mut expanded = String::with_capacity(normalized.len());
+    for word in normalized.split_whitespace() {
+        if !expanded.is_empty() {
+            expanded.push(' ');
+        }
+        let replacement = alias(word).filter(|_| !is_subject(&word.to_uppercase()));
+        expanded.push_str(replacement.unwrap_or(word));
+    }
+    expanded
 }
 
 // Swift String counts extended grapheme clusters, including a letter's vowel signs.
@@ -435,18 +454,21 @@ pub fn words(s: &str) -> Vec<String> {
 pub fn edit_distance(a: &str, b: &str, limit: usize) -> usize {
     let a: Vec<_> = a.graphemes(true).collect();
     let b: Vec<_> = b.graphemes(true).collect();
-    grapheme_distance(&a, &b, limit)
+    grapheme_distance(&a, &b, limit, &mut Vec::new())
 }
 
-fn grapheme_distance(a: &[&str], b: &[&str], limit: usize) -> usize {
+fn grapheme_distance(a: &[&str], b: &[&str], limit: usize, rows: &mut Vec<usize>) -> usize {
     if a.is_empty() || b.is_empty() {
         return a.len().max(b.len());
     }
     if a.len().abs_diff(b.len()) > limit {
         return limit + 1;
     }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0; b.len() + 1];
+    rows.resize(2 * (b.len() + 1), 0);
+    let (mut prev, mut curr) = rows.split_at_mut(b.len() + 1);
+    for (i, value) in prev.iter_mut().enumerate() {
+        *value = i;
+    }
     for i in 1..=a.len() {
         curr[0] = i;
         let mut row_min = curr[0];
@@ -467,30 +489,17 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
     let mut response = SearchResponse::default();
     let text = query.text.trim();
     let filters = &query.filters;
-    let passes = |course: &Course| {
+    let filter_sections = filters.has_section_filters();
+    let matching_stats = |course: &Course, key: &CourseKey| {
         if !filters.matches_course(course) {
-            return false;
+            return None;
         }
-        if !filters.has_section_filters() {
-            return true;
+        if !filter_sections {
+            return Some(index.stats_for(key));
         }
-        index
-            .sections_for(&course.key())
-            .iter()
-            .any(|s| filters.matches_section(s))
-    };
-    let stats_for = |course: &Course| {
-        if !filters.has_section_filters() {
-            return index.stats_for(&course.key());
-        }
-        make_stats(
-            &index
-                .sections_for(&course.key())
-                .iter()
-                .filter(|s| filters.matches_section(s))
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+        let sections = index.sections_by_course.get(key)?;
+        let stats = stats_from(sections.iter().filter(|s| filters.matches_section(s)));
+        (stats.section_count > 0).then_some(stats)
     };
     if grapheme_count(text) == 5 && all_numbers(text) {
         response.crn_match = index.section_crn(text).cloned();
@@ -498,10 +507,10 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
     if text.is_empty() {
         let mut scored = vec![];
         for course in &index.courses {
-            if passes(course) {
+            if let Some(stats) = matching_stats(course, &course.key()) {
                 scored.push(SearchResult {
                     course: course.clone(),
-                    stats: stats_for(course),
+                    stats,
                     score: 0.0,
                     match_note: None,
                 });
@@ -516,13 +525,8 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
         return response;
     }
     let raw = normalize(text);
-    let subjects: HashSet<String> = index.subjects_by_code.keys().cloned().collect();
-    let normalized = expand_aliases(&raw, &subjects);
-    let tokens: Vec<String> = normalized
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-    if tokens.is_empty() {
+    let normalized = expand_aliases_with(&raw, |code| index.subjects_by_code.contains_key(code));
+    if normalized.is_empty() {
         return response;
     }
     let allow_subject_prefix = grapheme_count(&raw) >= 4;
@@ -538,7 +542,7 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
         })
         .cloned()
         .collect();
-    let raw_tokens: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
+    let raw_tokens: Vec<_> = raw.split_whitespace().collect();
     if raw_tokens.iter().all(|t| grapheme_count(t) >= 2)
         && !raw_tokens.iter().all(|t| all_numbers(t))
     {
@@ -546,16 +550,18 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
             .instructors
             .iter()
             .filter(|ins| {
-                let words = words(&ins.display_name);
+                let name = normalize(&ins.display_name);
                 raw_tokens
                     .iter()
-                    .all(|t| words.iter().any(|w| has_prefix(w, t)))
+                    .all(|t| name.split_whitespace().any(|w| has_prefix(w, t)))
             })
             .take(8)
             .cloned()
             .collect();
     }
     let code = parse_course_code(&raw, &index.subjects_by_code);
+    let tokens = QueryTokens::new(&normalized);
+    let mut fuzzy = FuzzyScratch::default();
     let mut scored = vec![];
     for doc in &index.documents {
         let Some(course) = index.course(&doc.key) else {
@@ -577,17 +583,17 @@ pub fn search(query: &SearchQuery, index: &CatalogIndex) -> SearchResponse {
             } else {
                 continue;
             }
-        } else if let Some(m) = score_tokens(&tokens, &normalized, doc) {
+        } else if let Some(m) = score_tokens(&tokens, doc, &mut fuzzy) {
             m
         } else {
             continue;
         };
-        if !passes(course) {
+        let Some(stats) = matching_stats(course, &doc.key) else {
             continue;
-        }
+        };
         scored.push(SearchResult {
             course: course.clone(),
-            stats: stats_for(course),
+            stats,
             score,
             match_note: note,
         });
@@ -631,36 +637,86 @@ fn parse_course_code(
     Some((letters, rest.to_string()))
 }
 
-fn score_tokens(
-    tokens: &[String],
-    phrase: &str,
-    doc: &SearchDocument,
+struct QueryToken<'a> {
+    text: &'a str,
+    graphemes: Vec<&'a str>,
+    numeric: bool,
+}
+
+struct QueryTokens<'a> {
+    phrase: &'a str,
+    allow_substring: bool,
+    used: Vec<QueryToken<'a>>,
+    title_threshold: usize,
+    wants_intro: bool,
+}
+
+impl<'a> QueryTokens<'a> {
+    fn new(phrase: &'a str) -> Self {
+        let mut words: Vec<_> = phrase.split_whitespace().collect();
+        let wants_intro = words
+            .iter()
+            .any(|w| matches!(*w, "intro" | "introduction" | "introductory"));
+        let meaningful = words.iter().filter(|w| !STOP.contains(w)).count();
+        if meaningful > 0 {
+            words.retain(|w| !STOP.contains(w));
+        }
+        let used = words
+            .into_iter()
+            .map(|text| QueryToken {
+                text,
+                graphemes: text.graphemes(true).collect(),
+                numeric: all_numbers(text),
+            })
+            .collect();
+        Self {
+            phrase,
+            allow_substring: grapheme_count(phrase) >= 4,
+            used,
+            title_threshold: meaningful.max(1),
+            wants_intro,
+        }
+    }
+}
+
+// Reuse both buffers across title words and documents in one search.
+#[derive(Default)]
+struct FuzzyScratch<'a> {
+    word: Vec<&'a str>,
+    rows: Vec<usize>,
+}
+
+impl<'a> FuzzyScratch<'a> {
+    fn matches(&mut self, text: &'a str, query: &[&str]) -> bool {
+        self.word.clear();
+        self.word.extend(text.graphemes(true));
+        let limit = if query.len() >= 7 { 2 } else { 1 };
+        grapheme_distance(&self.word, query, limit, &mut self.rows) <= limit
+            || (self.word.len() > query.len()
+                && grapheme_distance(&self.word[..query.len()], query, 1, &mut self.rows) <= 1)
+    }
+}
+
+fn score_tokens<'a>(
+    tokens: &QueryTokens<'_>,
+    doc: &'a SearchDocument,
+    fuzzy: &mut FuzzyScratch<'a>,
 ) -> Option<(f64, Option<String>)> {
-    let meaningful: Vec<&String> = tokens
-        .iter()
-        .filter(|t| !STOP.contains(&t.as_str()))
-        .collect();
-    let used: Vec<&String> = if meaningful.is_empty() {
-        tokens.iter().collect()
-    } else {
-        meaningful
-    };
-    let wants_intro = tokens
-        .iter()
-        .any(|t| t == "intro" || t == "introduction" || t == "introductory");
+    let phrase = tokens.phrase;
     let mut total = 0.0;
     let mut title_hits = 0;
     let mut note = None;
-    for token in used.iter().copied() {
-        let token_len = grapheme_count(token);
+    for query in &tokens.used {
+        let token = query.text;
+        let token_len = query.graphemes.len();
         let mut best = 0.0f64;
         let mut best_note = None;
-        if token == &doc.subject_lower {
+        if token == doc.subject_lower {
             best = best.max(50.0);
         }
-        if token == &doc.number_lower {
+        if token == doc.number_lower {
             best = best.max(60.0);
-        } else if all_numbers(token) && has_prefix(&doc.number_lower, token) {
+        } else if query.numeric && has_prefix(&doc.number_lower, token) {
             best = best.max(30.0);
         }
         if doc.title_words.iter().any(|w| w == token) {
@@ -701,18 +757,15 @@ fn score_tokens(
             best = 6.0;
             best_note = Some(format!("Description mentions “{token}”"));
         }
-        if best == 0.0 && token_len >= 4 {
-            let limit = if token_len >= 7 { 2 } else { 1 };
-            let query: Vec<_> = token.graphemes(true).collect();
-            if doc.title_words.iter().any(|w| {
-                let word: Vec<_> = w.graphemes(true).collect();
-                grapheme_distance(&word, &query, limit) <= limit
-                    || (word.len() > token_len
-                        && grapheme_distance(&word[..token_len], &query, 1) <= 1)
-            }) {
-                best = 12.0;
-                title_hits += 1;
-            }
+        if best == 0.0
+            && token_len >= 4
+            && doc
+                .title_words
+                .iter()
+                .any(|w| fuzzy.matches(w, &query.graphemes))
+        {
+            best = 12.0;
+            title_hits += 1;
         }
         if best == 0.0 {
             return None;
@@ -726,18 +779,14 @@ fn score_tokens(
         total += 150.0;
     } else if has_prefix(&doc.title_normalized, phrase) {
         total += 80.0;
-    } else if grapheme_count(phrase) >= 4 && contains_phrase(&doc.title_normalized, phrase) {
+    } else if tokens.allow_substring && contains_phrase(&doc.title_normalized, phrase) {
         total += 50.0;
     }
-    let meaningful_count = tokens
-        .iter()
-        .filter(|t| !STOP.contains(&t.as_str()))
-        .count();
-    if title_hits >= meaningful_count.max(1) {
+    if title_hits >= tokens.title_threshold {
         total += 25.0;
         note = None;
     }
-    if wants_intro {
+    if tokens.wants_intro {
         if let Some(level) = doc.key.level() {
             total += if level == 1 {
                 15.0
@@ -753,14 +802,20 @@ fn score_tokens(
 }
 
 pub fn sort_results(mut results: Vec<SearchResult>, sort: SearchSort) -> Vec<SearchResult> {
+    let by_code = |a: &SearchResult, b: &SearchResult| {
+        compare_course_codes(
+            (&a.course.subject, &a.course.number),
+            (&b.course.subject, &b.course.number),
+        )
+    };
     match sort {
         SearchSort::Relevance => results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.course.key().cmp(&b.course.key()))
+                .then_with(|| by_code(a, b))
         }),
-        SearchSort::CourseNumber => results.sort_by_key(|result| result.course.key()),
+        SearchSort::CourseNumber => results.sort_by(by_code),
         SearchSort::Title => {
             results.sort_by(|a, b| crate::model::natural_cmp(&a.course.title, &b.course.title))
         }
@@ -768,13 +823,17 @@ pub fn sort_results(mut results: Vec<SearchResult>, sort: SearchSort) -> Vec<Sea
             b.stats
                 .seats_remaining
                 .cmp(&a.stats.seats_remaining)
-                .then(a.course.key().cmp(&b.course.key()))
+                .then_with(|| by_code(a, b))
         }),
     }
     results
 }
 
 pub fn make_stats(sections: &[CourseSection]) -> CourseStats {
+    stats_from(sections.iter())
+}
+
+fn stats_from<'a>(sections: impl Iterator<Item = &'a CourseSection>) -> CourseStats {
     let mut stats = CourseStats::default();
     let mut names = Vec::new();
     for s in sections {
@@ -803,9 +862,12 @@ pub fn make_stats(sections: &[CourseSection]) -> CourseStats {
         }
         stats.meeting_days = stats.meeting_days.union(s.meeting_days());
         if let Some(instructors) = &s.instructors {
-            let mut list = instructors.clone();
-            list.sort_by_key(|instructor| std::cmp::Reverse(instructor.primary));
-            for i in list {
+            // Preserve catalog order within each group, with primary instructors first.
+            for i in instructors
+                .iter()
+                .filter(|i| i.primary)
+                .chain(instructors.iter().filter(|i| !i.primary))
+            {
                 let name = i.display_name();
                 if !names.contains(&name) {
                     names.push(name);

@@ -20,15 +20,12 @@ impl ScheduleSlotMask {
         Self::default()
     }
     pub fn from_section(section: &CourseSection) -> Self {
-        Self::from_meetings(
-            &section
-                .weekly_meetings()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
+        Self::from_weekly(section.iter_weekly_meetings())
     }
     pub fn from_meetings(meetings: &[Meeting]) -> Self {
+        Self::from_weekly(meetings.iter())
+    }
+    fn from_weekly<'a>(meetings: impl Iterator<Item = &'a Meeting>) -> Self {
         let mut mask = Self::new();
         for meeting in meetings {
             mask.insert(meeting);
@@ -632,7 +629,7 @@ fn section_intervals(
 ) -> Vec<Interval> {
     let mut result = vec![];
     let mut seen = HashSet::new();
-    for meeting in section.weekly_meetings() {
+    for meeting in section.iter_weekly_meetings() {
         let (Some(start), Some(end)) = (meeting.start, meeting.end) else {
             continue;
         };
@@ -704,7 +701,10 @@ pub fn measure_sections(sections: &[CourseSection]) -> Measure {
 }
 
 pub(crate) fn measure(intervals: &[Interval], options: &MeasureOptions) -> Measure {
-    let mut items = intervals.to_vec();
+    measure_in_place(&mut intervals.to_vec(), options)
+}
+
+fn measure_in_place(items: &mut [Interval], options: &MeasureOptions) -> Measure {
     // Keep catalog order for equal starts. The last meeting supplies the building for the next walk.
     items.sort_by_key(|i| (i.day, i.start));
     let mut result = Measure::default();
@@ -949,26 +949,27 @@ pub fn rejection_reasons(
     if excluded.contains(&section.crn) {
         reasons |= FilterReason::ExcludedByUser.bit();
     }
-    let weekly = section.weekly_meetings();
-    if let Some(earliest) = filters.earliest_start {
-        if weekly
-            .iter()
-            .any(|m| m.start.unwrap_or(i32::MAX) < earliest)
-        {
-            reasons |= FilterReason::StartsTooEarly.bit();
-        }
-    }
-    if let Some(latest) = filters.latest_end {
-        if weekly.iter().any(|m| m.end.unwrap_or(0) > latest) {
-            reasons |= FilterReason::EndsTooLate.bit();
-        }
-    }
-    if !filters.free_days.is_empty()
-        && weekly
-            .iter()
-            .any(|m| !m.days.is_disjoint(filters.free_days))
+    if filters.earliest_start.is_some()
+        || filters.latest_end.is_some()
+        || !filters.free_days.is_empty()
     {
-        reasons |= FilterReason::FreeDay.bit();
+        for meeting in section.iter_weekly_meetings() {
+            if filters
+                .earliest_start
+                .is_some_and(|start| meeting.start.unwrap_or(i32::MAX) < start)
+            {
+                reasons |= FilterReason::StartsTooEarly.bit();
+            }
+            if filters
+                .latest_end
+                .is_some_and(|end| meeting.end.unwrap_or(0) > end)
+            {
+                reasons |= FilterReason::EndsTooLate.bit();
+            }
+            if !meeting.days.is_disjoint(filters.free_days) {
+                reasons |= FilterReason::FreeDay.bit();
+            }
+        }
     }
     if !filters.include_honors && section.honors {
         reasons |= FilterReason::Honors.bit();
@@ -1071,54 +1072,34 @@ fn preference_rejections(section: &CourseSection, p: &SchedulePreferences) -> u3
     reasons
 }
 
-pub fn too_close(
-    a: &CourseSection,
-    a_meetings: &[Meeting],
-    b: &CourseSection,
-    b_meetings: &[Meeting],
-    minutes: i32,
-) -> bool {
-    if minutes <= 0 || a.is_online() || b.is_online() {
+fn travel_conflict(x: &Meeting, y: &Meeting, minutes: i32) -> bool {
+    let (Some(xs), Some(xe), Some(ys), Some(ye)) = (x.start, x.end, y.start, y.end) else {
+        return false;
+    };
+    if x.days.is_disjoint(y.days) {
         return false;
     }
-    for x in a_meetings.iter().filter(|m| !m.is_online()) {
-        let (Some(xs), Some(xe)) = (x.start, x.end) else {
-            continue;
-        };
-        for y in b_meetings.iter().filter(|m| !m.is_online()) {
-            let (Some(ys), Some(ye)) = (y.start, y.end) else {
-                continue;
-            };
-            if x.days.is_disjoint(y.days) {
-                continue;
-            }
-            let gap = if ys >= xe {
-                ys - xe
-            } else if xs >= ye {
-                xs - ye
-            } else {
-                -1
-            };
-            if gap < 0 || gap >= minutes {
-                continue;
-            }
-            if !date_windows_overlap(
-                x.start_date.as_deref(),
-                x.end_date.as_deref(),
-                y.start_date.as_deref(),
-                y.end_date.as_deref(),
-            ) {
-                continue;
-            }
-            let bx = x.building_code.as_ref().or(x.building.as_ref());
-            let by = y.building_code.as_ref().or(y.building.as_ref());
-            if bx.is_some() && bx == by {
-                continue;
-            }
-            return true;
-        }
+    let gap = if ys >= xe {
+        ys - xe
+    } else if xs >= ye {
+        xs - ye
+    } else {
+        -1
+    };
+    if gap < 0
+        || gap >= minutes
+        || !date_windows_overlap(
+            x.start_date.as_deref(),
+            x.end_date.as_deref(),
+            y.start_date.as_deref(),
+            y.end_date.as_deref(),
+        )
+    {
+        return false;
     }
-    false
+    let bx = x.building_code.as_ref().or(x.building.as_ref());
+    let by = y.building_code.as_ref().or(y.building.as_ref());
+    bx.is_none() || bx != by
 }
 
 fn section_score(section: &CourseSection, intervals: &[Interval], p: &SchedulePreferences) -> f64 {
@@ -1581,7 +1562,7 @@ fn run(
         for section in &course.sections {
             let reasons = rejection_reasons(section, filters, preferences, &course.excluded_crns);
             if reasons == 0 {
-                remaining.push(section.clone());
+                remaining.push(section);
             } else {
                 for reason in FilterReason::ALL {
                     if reasons & reason.bit() != 0 {
@@ -1607,32 +1588,31 @@ fn run(
         conflicting_pairs: vec![],
         count_problem: None,
     };
-    let mut empty = GenerationResult {
+    let empty = |diagnostics, is_exhaustive| GenerationResult {
         schedules: vec![],
         total_found: 0,
-        is_exhaustive: true,
+        is_exhaustive,
         was_cancelled: false,
-        diagnostics: diagnostics.clone(),
+        diagnostics,
         elapsed: 0.0,
     };
     if courses.is_empty() {
-        return empty;
+        return empty(diagnostics, true);
     }
-    let required: Vec<usize> = courses
+    let mut required: Vec<usize> = courses
         .iter()
         .enumerate()
         .filter(|(_, c)| c.is_required)
         .map(|(i, _)| i)
         .collect();
-    let optional: Vec<usize> = courses
+    let mut optional: Vec<usize> = courses
         .iter()
         .enumerate()
         .filter(|(i, c)| !c.is_required && !kept[*i].is_empty())
         .map(|(i, _)| i)
         .collect();
     if required.iter().any(|i| kept[*i].is_empty()) {
-        empty.diagnostics = diagnostics;
-        return empty;
+        return empty(diagnostics, true);
     }
     let target = filters.course_count.filter(|n| *n > 0);
     if let Some(target) = target {
@@ -1641,16 +1621,14 @@ fn run(
                 required: required.len() as i32,
                 wanted: target,
             });
-            empty.diagnostics = diagnostics;
-            return empty;
+            return empty(diagnostics, true);
         }
         if ((required.len() + optional.len()) as i32) < target {
             diagnostics.count_problem = Some(CountProblem::TooFewCourses {
                 available: (required.len() + optional.len()) as i32,
                 wanted: target,
             });
-            empty.diagnostics = diagnostics;
-            return empty;
+            return empty(diagnostics, true);
         }
     }
     let credit_window = preferences
@@ -1664,8 +1642,7 @@ fn run(
                 required: required_credits,
                 limit: upper,
             });
-            empty.diagnostics = diagnostics;
-            return empty;
+            return empty(diagnostics, true);
         }
         let available: i32 = required
             .iter()
@@ -1677,19 +1654,15 @@ fn run(
                 available,
                 wanted: lower,
             });
-            empty.diagnostics = diagnostics;
-            return empty;
+            return empty(diagnostics, true);
         }
     }
-    let order_indexes = |indexes: &[usize]| {
-        let mut v = indexes.to_vec();
-        v.sort_by(|a, b| kept[*a].len().cmp(&kept[*b].len()).then(a.cmp(b)));
-        v
-    };
-    let search_order = [order_indexes(&required), order_indexes(&optional)].concat();
+    required.sort_by_key(|&i| kept[i].len());
+    optional.sort_by_key(|&i| kept[i].len());
+    let mut search_order = required;
+    search_order.extend(optional);
     if search_order.is_empty() {
-        empty.diagnostics = diagnostics;
-        return empty;
+        return empty(diagnostics, true);
     }
     let mut sections = vec![];
     let mut masks = vec![];
@@ -1706,7 +1679,7 @@ fn run(
     for course_index in &search_order {
         let first = sections.len();
         let mut candidates = vec![];
-        for (offset, section) in kept[*course_index].iter().enumerate() {
+        for (offset, &section) in kept[*course_index].iter().enumerate() {
             let own = intervals_for(section, &mut buildings);
             let score = if has_preferences {
                 section_score(section, &own, preferences)
@@ -1723,9 +1696,9 @@ fn run(
             });
         }
         for (_, section, own, score) in candidates {
-            sections.push(section.clone());
-            let meetings: Vec<Meeting> = section.weekly_meetings().into_iter().cloned().collect();
-            masks.push(ScheduleSlotMask::from_meetings(&meetings));
+            sections.push(section);
+            let meetings = section.weekly_meetings();
+            masks.push(ScheduleSlotMask::from_weekly(meetings.iter().copied()));
             weekly.push(meetings);
             interval_start.push(intervals.len());
             let mut classes = [0i32; 7];
@@ -1798,9 +1771,7 @@ fn run(
         if exhaustive {
             diagnostics.conflicting_pairs = search.conflicting_pairs(courses);
         }
-        empty.diagnostics = diagnostics;
-        empty.is_exhaustive = exhaustive;
-        return empty;
+        return empty(diagnostics, exhaustive);
     }
     let schedules = search.materialize(has_preferences, preferences);
     GenerationResult {
@@ -1831,7 +1802,6 @@ struct SearchRules {
     slot_max: Vec<i32>,
 }
 
-#[derive(Clone)]
 struct Leaf {
     picks: Vec<i32>,
     class_days: i32,
@@ -1846,11 +1816,11 @@ struct Leaf {
     seq: i32,
 }
 
-struct Search {
+struct Search<'a> {
     slots: Vec<Slot>,
     masks: Vec<ScheduleSlotMask>,
-    weekly: Vec<Vec<Meeting>>,
-    sections: Vec<CourseSection>,
+    weekly: Vec<Vec<&'a Meeting>>,
+    sections: Vec<&'a CourseSection>,
     compat: Vec<Vec<Vec<u64>>>,
     rules: SearchRules,
     target: Option<i32>,
@@ -1860,15 +1830,16 @@ struct Search {
     leaf_count: usize,
     hit_limit: bool,
     collector: Vec<Leaf>,
+    scoring_intervals: Vec<Interval>,
     seq: i32,
 }
 
-impl Search {
+impl<'a> Search<'a> {
     fn new(
         slots: Vec<Slot>,
         masks: Vec<ScheduleSlotMask>,
-        weekly: Vec<Vec<Meeting>>,
-        sections: Vec<CourseSection>,
+        weekly: Vec<Vec<&'a Meeting>>,
+        sections: Vec<&'a CourseSection>,
         rules: SearchRules,
         target: Option<i32>,
         limits: &Limits,
@@ -1876,38 +1847,60 @@ impl Search {
     ) -> Self {
         let slot_count = slots.len();
         let mut compat = vec![vec![Vec::new(); slot_count]; masks.len()];
-        let mut slot_of = vec![0usize; masks.len()];
-        for (s, slot) in slots.iter().enumerate() {
-            for g in slot.start..slot.start + slot.size {
-                slot_of[g] = s;
-            }
-        }
-        for g in 0..masks.len() {
-            for s in 0..slot_count {
-                if s == slot_of[g] {
-                    continue;
-                }
-                let words = (slots[s].size + 63) / 64;
-                let mut bits = vec![0u64; words.max(1)];
-                for j in 0..slots[s].size {
-                    let h = slots[s].start + j;
-                    if masks[g].conflicts(masks[h]) && meetings_conflict(&weekly[g], &weekly[h]) {
-                        continue;
+        // Compute online status once per meeting, outside the section-pair loop.
+        let in_person: Vec<Vec<_>> = if rules.travel > 0 {
+            sections
+                .iter()
+                .zip(&weekly)
+                .map(|(section, meetings)| {
+                    if section.is_online() {
+                        vec![]
+                    } else {
+                        meetings
+                            .iter()
+                            .copied()
+                            .filter(|m| !m.is_online())
+                            .collect()
                     }
-                    if rules.travel > 0
-                        && too_close(
-                            &sections[g],
-                            &weekly[g],
-                            &sections[h],
-                            &weekly[h],
-                            rules.travel,
-                        )
-                    {
-                        continue;
-                    }
-                    bits[j / 64] |= 1u64 << (j % 64);
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let too_close = |g: usize, h: usize| {
+            rules.travel > 0
+                && in_person[g].iter().any(|x| {
+                    in_person[h]
+                        .iter()
+                        .any(|y| travel_conflict(x, y, rules.travel))
+                })
+        };
+        // Test overlaps once per pair. Both directions matter when an earlier
+        // optional slot was skipped and we later check whether it could fit.
+        for (a, left) in slots.iter().enumerate() {
+            for (b, right) in slots.iter().enumerate().skip(a + 1) {
+                for g in left.start..left.start + left.size {
+                    compat[g][b] = vec![0; right.size.div_ceil(64)];
                 }
-                compat[g][s] = bits;
+                for h in right.start..right.start + right.size {
+                    compat[h][a] = vec![0; left.size.div_ceil(64)];
+                }
+                for i in 0..left.size {
+                    let g = left.start + i;
+                    for j in 0..right.size {
+                        let h = right.start + j;
+                        if masks[g].conflicts(masks[h]) && meetings_conflict(&weekly[g], &weekly[h])
+                        {
+                            continue;
+                        }
+                        if !too_close(g, h) {
+                            compat[g][b][j / 64] |= 1u64 << (j % 64);
+                        }
+                        if !too_close(h, g) {
+                            compat[h][a][i / 64] |= 1u64 << (i % 64);
+                        }
+                    }
+                }
             }
         }
         Self {
@@ -1924,6 +1917,7 @@ impl Search {
             leaf_count: 0,
             hit_limit: false,
             collector: vec![],
+            scoring_intervals: vec![],
             seq: 0,
         }
     }
@@ -1993,10 +1987,11 @@ impl Search {
         self.leaf_count = 0;
         self.hit_limit = false;
         self.collector.clear();
-        let domain = self.full_domain();
+        let mut domain = self.full_domain();
         let deadline =
             Instant::now() + std::time::Duration::from_secs_f64(self.limits.time_budget.max(0.05));
         let mut ctx = Walk {
+            changes: vec![],
             picks: vec![-1; self.slots.len()],
             chosen: 0,
             nodes: 0,
@@ -2008,7 +2003,7 @@ impl Search {
         };
         self.descend(
             0,
-            &domain,
+            &mut domain,
             &mut ctx,
             false,
             self.limits.max_exhaustive_leaves,
@@ -2033,10 +2028,11 @@ impl Search {
         sort: ScheduleSort,
     ) {
         self.leaf_count = 0;
-        let domain = self.full_domain();
+        let mut domain = self.full_domain();
         let deadline = Instant::now()
             + std::time::Duration::from_secs_f64(self.limits.sample_time_budget.max(0.05));
         let mut ctx = Walk {
+            changes: vec![],
             picks: vec![-1; self.slots.len()],
             chosen: 0,
             nodes: 0,
@@ -2049,7 +2045,7 @@ impl Search {
         let mut rng = SplitMix::new(self.seed);
         self.descend(
             0,
-            &domain,
+            &mut domain,
             &mut ctx,
             true,
             self.limits.sample_leaves,
@@ -2082,7 +2078,7 @@ impl Search {
     fn descend(
         &mut self,
         depth: usize,
-        domain: &[Vec<u64>],
+        domain: &mut [Vec<u64>],
         ctx: &mut Walk,
         sampled: bool,
         max_leaves: usize,
@@ -2154,8 +2150,7 @@ impl Search {
         if !self.slots[depth].is_required && self.feasible(depth, domain, ctx, depth + 1) {
             options_local.push(-1);
         }
-        let words = domain[depth].clone();
-        for (word_index, mut bits) in words.into_iter().enumerate() {
+        for (word_index, mut bits) in domain[depth].iter().copied().enumerate() {
             while bits != 0 {
                 let local = word_index * 64 + bits.trailing_zeros() as usize;
                 bits &= bits.wrapping_sub(1);
@@ -2169,7 +2164,6 @@ impl Search {
         if sampled {
             options_local = shuffle(options_local, rng);
             let mut remaining = max_leaves.saturating_sub(self.leaf_count).max(1);
-            let mut left = options_local.len();
             for option in options_local {
                 if ctx.aborted || remaining == 0 {
                     break;
@@ -2193,8 +2187,6 @@ impl Search {
                 );
                 let got = self.leaf_count.saturating_sub(before);
                 remaining = remaining.saturating_sub(got.max(1).min(remaining));
-                left = left.saturating_sub(1);
-                let _ = left;
             }
             return;
         }
@@ -2226,7 +2218,7 @@ impl Search {
         &mut self,
         depth: usize,
         option: i32,
-        domain: &[Vec<u64>],
+        domain: &mut [Vec<u64>],
         ctx: &mut Walk,
         sampled: bool,
         max_leaves: usize,
@@ -2260,53 +2252,61 @@ impl Search {
         }
         let local = option as usize;
         let g = self.slots[depth].start + local;
-        let Some(next) = self.forward(domain, depth, g) else {
-            return;
-        };
-        if !self.can_add(g, depth, ctx) {
-            return;
+        let checkpoint = ctx.changes.len();
+        if self.forward(domain, depth, g, &mut ctx.changes) {
+            self.take(g, depth, ctx);
+            ctx.picks[depth] = option;
+            ctx.chosen += 1;
+            self.descend(
+                depth + 1,
+                domain,
+                ctx,
+                sampled,
+                max_leaves,
+                deadline,
+                intervals,
+                interval_start,
+                points,
+                weights,
+                options,
+                sort,
+                rng,
+            );
+            ctx.chosen -= 1;
+            ctx.picks[depth] = -1;
+            self.release(g, depth, ctx);
         }
-        self.take(g, depth, ctx);
-        ctx.picks[depth] = option;
-        ctx.chosen += 1;
-        self.descend(
-            depth + 1,
-            &next,
-            ctx,
-            sampled,
-            max_leaves,
-            deadline,
-            intervals,
-            interval_start,
-            points,
-            weights,
-            options,
-            sort,
-            rng,
-        );
-        ctx.chosen -= 1;
-        ctx.picks[depth] = -1;
-        self.release(g, depth, ctx);
+        // A pruned branch can already have narrowed several slots.
+        for (s, k, old) in ctx.changes.drain(checkpoint..) {
+            domain[s][k] = old;
+        }
     }
 
-    fn forward(&self, domain: &[Vec<u64>], depth: usize, g: usize) -> Option<Vec<Vec<u64>>> {
-        let mut next = domain.to_vec();
-        for s in 0..self.slots.len() {
+    fn forward(
+        &self,
+        domain: &mut [Vec<u64>],
+        depth: usize,
+        g: usize,
+        changes: &mut Vec<(usize, usize, u64)>,
+    ) -> bool {
+        for (s, words) in domain.iter_mut().enumerate() {
             if s == depth {
                 continue;
             }
-            let compat = &self.compat[g][s];
             let mut any = false;
-            for (k, word) in next[s].iter_mut().enumerate() {
-                let mask = compat.get(k).copied().unwrap_or(0);
-                *word &= mask;
-                any |= *word != 0;
+            for (k, word) in words.iter_mut().enumerate() {
+                let next = *word & self.compat[g][s][k];
+                if next != *word {
+                    changes.push((s, k, *word));
+                    *word = next;
+                }
+                any |= next != 0;
             }
             if !any && s > depth && self.slots[s].is_required {
-                return None;
+                return false;
             }
         }
-        Some(next)
+        true
     }
 
     fn can_add(&self, g: usize, slot: usize, ctx: &Walk) -> bool {
@@ -2456,7 +2456,8 @@ impl Search {
         options: &MeasureOptions,
         sort: ScheduleSort,
     ) {
-        let mut own = vec![];
+        let own = &mut self.scoring_intervals;
+        own.clear();
         let mut min_seats = i32::MAX;
         let mut total_seats = 0;
         let mut full = 0;
@@ -2475,15 +2476,16 @@ impl Search {
             }
             extra += points[g];
         }
-        let raw = measure(&own, options);
+        let raw = measure_in_place(own, options);
         let seats_floor = if min_seats == i32::MAX { 0 } else { min_seats };
         let latest = if raw.latest == i32::MIN {
             0
         } else {
             raw.latest
         };
-        let leaf = Leaf {
-            picks: ctx.picks.clone(),
+        // Ranking uses metrics and sequence only. Copy picks for retained leaves.
+        let mut leaf = Leaf {
+            picks: vec![],
             class_days: raw.class_days,
             campus_days: raw.campus_days,
             earliest: raw.earliest,
@@ -2498,9 +2500,12 @@ impl Search {
         self.seq += 1;
         let capacity = self.limits.max_results.max(1);
         if self.collector.len() < capacity {
+            leaf.picks = ctx.picks.clone();
             self.collector.push(leaf);
             self.sift_up(self.collector.len() - 1, sort);
         } else if precedes(sort, &leaf, &self.collector[0]) {
+            leaf.picks = std::mem::take(&mut self.collector[0].picks);
+            leaf.picks.copy_from_slice(&ctx.picks);
             self.collector[0] = leaf;
             self.sift_down(0, sort);
         }
@@ -2541,11 +2546,11 @@ impl Search {
     }
 
     fn materialize(
-        &self,
+        self,
         has_preferences: bool,
         preferences: &SchedulePreferences,
     ) -> Vec<GeneratedSchedule> {
-        let mut kept = self.collector.clone();
+        let mut kept = self.collector;
         let sort = self.sort;
         kept.sort_by(|a, b| {
             let ab = precedes(sort, a, b);
@@ -2558,7 +2563,7 @@ impl Search {
                 a.seq.cmp(&b.seq)
             }
         });
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(kept.len());
         for leaf in kept {
             let mut picked = vec![];
             for (s, pick) in leaf.picks.iter().enumerate() {
@@ -2575,8 +2580,13 @@ impl Search {
                 .iter()
                 .map(|(_, id)| self.sections[*id].clone())
                 .collect();
+            let reasons = if has_preferences {
+                reasons_for(&chosen, preferences)
+            } else {
+                vec![]
+            };
             out.push(GeneratedSchedule::assemble(
-                chosen.clone(),
+                chosen,
                 leaf.campus_days,
                 leaf.class_days,
                 if leaf.earliest == i32::MAX {
@@ -2594,11 +2604,7 @@ impl Search {
                 leaf.total_seats,
                 leaf.full,
                 leaf.score,
-                if has_preferences {
-                    reasons_for(&chosen, preferences)
-                } else {
-                    vec![]
-                },
+                reasons,
             ));
         }
         out
@@ -2606,6 +2612,7 @@ impl Search {
 }
 
 struct Walk {
+    changes: Vec<(usize, usize, u64)>,
     picks: Vec<i32>,
     chosen: i32,
     nodes: usize,
@@ -2669,12 +2676,12 @@ fn precedes(sort: ScheduleSort, a: &Leaf, b: &Leaf) -> bool {
     a.seq < b.seq
 }
 
-fn meetings_conflict(a: &[Meeting], b: &[Meeting]) -> bool {
+fn meetings_conflict(a: &[&Meeting], b: &[&Meeting]) -> bool {
     a.iter()
         .any(|first| b.iter().any(|second| first.overlaps(second)))
 }
 
-fn fnv_seed(sections: &[CourseSection]) -> u64 {
+fn fnv_seed(sections: &[&CourseSection]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for section in sections {
         for byte in section.crn.as_bytes() {
