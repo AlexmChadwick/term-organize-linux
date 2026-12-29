@@ -14,7 +14,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check tracked files for Unicode dashes
         shell: bash
         run: |
@@ -43,6 +43,7 @@ jobs:
           sudo mkdir -p /workspace
           sudo touch /workspace/.native-build.lock
           sudo chown "$USER" /workspace/.native-build.lock
+          echo "CARGO_HOME=/tmp/termorganize-cargo" >> "$GITHUB_ENV"
       - name: Format, typecheck, test and lint
         run: |
           flock /workspace/.native-build.lock bash -euo pipefail <<'SH'

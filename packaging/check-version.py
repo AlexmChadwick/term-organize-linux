@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import struct
 import tomllib
 import xml.etree.ElementTree as ET
 
@@ -22,5 +23,23 @@ if f'TERMORGANIZE_VERSION: "{version}"' not in manifest:
 metadata = ET.parse("packaging/org.termorganize.TermOrganize.metainfo.xml")
 if metadata.find("releases/release").get("version") != version:
     raise SystemExit(f"Expected newest AppStream release {version}")
+
+screenshots = metadata.findall("screenshots/screenshot")
+if len(screenshots) < 2 or screenshots[0].get("type") != "default":
+    raise SystemExit("Expected a default screenshot and at least one more view")
+for shot in screenshots:
+    image = shot.find("image[@type='source']")
+    url = image.text if image is not None else ""
+    match = re.fullmatch(
+        r"https://raw\.githubusercontent\.com/AlexmChadwick/term-organize-linux/"
+        r"[a-f0-9]{40}/(docs/screenshots/[a-z0-9-]+\.png)", url
+    )
+    if not match or not shot.findtext("caption"):
+        raise SystemExit(f"Expected a caption and a commit-pinned screenshot: {url}")
+    png = Path(match[1]).read_bytes()
+    if not png.startswith(b"\x89PNG\r\n\x1a\n") or struct.unpack(">II", png[16:24]) != (
+        int(image.get("width")), int(image.get("height"))
+    ):
+        raise SystemExit(f"Invalid screenshot or incorrect dimensions: {url}")
 
 print(tag)

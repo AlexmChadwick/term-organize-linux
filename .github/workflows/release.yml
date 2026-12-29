@@ -21,7 +21,7 @@ jobs:
   flatpak:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -30,6 +30,7 @@ jobs:
           sudo mkdir -p /workspace
           sudo touch /workspace/.native-build.lock
           sudo chown "$USER" /workspace/.native-build.lock
+          echo "CARGO_HOME=/tmp/termorganize-cargo" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder appstream desktop-file-utils file
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -37,23 +38,52 @@ jobs:
             org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
       - name: Prefetch locked sources, build offline and verify the Flatpak
         run: flock /workspace/.native-build.lock packaging/build-flatpak.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
           name: flatpak-x86_64
           path: dist/*.flatpak
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
           name: flathub-submission
           path: dist/flathub/
           if-no-files-found: error
 
+  flathub:
+    # Use Flathub's own composition and screenshot mirroring rules locally.
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install the Flathub builder
+        run: |
+          sudo mkdir -p /workspace
+          sudo touch /workspace/.native-build.lock
+          sudo chown "$USER" /workspace/.native-build.lock
+          sudo apt-get update
+          sudo apt-get install -y flatpak dbus
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.flatpak.Builder
+      - name: Validate the manifest and the local Flathub repository
+        run: |
+          packaging/build-flatpak.sh --prepare
+          cd dist/flathub
+          flock /workspace/.native-build.lock dbus-run-session -- bash -euo pipefail <<'SH'
+          id=org.termorganize.TermOrganize
+          flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest "$id.yml"
+          flatpak run --command=flathub-build org.flatpak.Builder "$id.yml"
+          flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo
+          SH
+
   native:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -62,6 +92,7 @@ jobs:
           sudo mkdir -p /workspace
           sudo touch /workspace/.native-build.lock
           sudo chown "$USER" /workspace/.native-build.lock
+          echo "CARGO_HOME=/tmp/termorganize-cargo" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y \
             elfutils appstream libgtk-4-dev libadwaita-1-dev \
@@ -72,7 +103,7 @@ jobs:
       - name: Clean the isolated target directory
         if: always()
         run: flock /workspace/.native-build.lock cargo clean
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
           name: native-x86_64
@@ -88,10 +119,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: '*-x86_64'
           merge-multiple: true

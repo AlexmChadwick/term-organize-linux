@@ -17,6 +17,9 @@ if [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
   sed -i "/^        commit: /a $ref" "$out/$manifest"
 fi
 grep -Fxq "        commit: $commit" "$out/$manifest"
+if [[ ${1:-} == --prepare ]]; then
+  exit 0
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 builder=(flatpak-builder --user --disable-rofiles-fuse --arch=x86_64
@@ -29,4 +32,7 @@ fi
 packaging/verify-install.sh "$work/build/files"
 test -x "$work/build/files/bin/pdftotext"
 test -s "$work/build/files/share/licenses/poppler/COPYING"
+flatpak build --runtime "$work/build" /app/bin/pdftotext -v
+flatpak build --runtime "$work/build" /app/bin/termorganize --search biology > "$work/results"
+test -s "$work/results"
 flatpak build-bundle --arch=x86_64 "$work/repo" "dist/TermOrganize-$tag-x86_64.flatpak" "$id"
