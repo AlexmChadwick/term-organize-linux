@@ -39,7 +39,7 @@ pub fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
         ".req-chip { padding: 2px 4px; }
-         .req-grey { opacity: 0.5; }
+         .req-unoffered { font-weight: normal; }
          .req-branch { margin-left: 12px; padding: 4px; }
          .semester-card { padding: 12px; }
          .day-toggle { min-width: 2.75em; padding: 6px 8px; }",
@@ -964,8 +964,15 @@ fn draw_dependents(
                 is_offered: dependent.is_offered,
             };
             let button = chip_button(&item, open.clone());
-            if let Some((_, description)) = role {
-                button.update_property(&[gtk::accessible::Property::Description(description)]);
+            let description: Vec<&str> = role
+                .map(|(_, description)| description)
+                .into_iter()
+                .chain((!dependent.is_offered).then_some("Not offered this term"))
+                .collect();
+            if !description.is_empty() {
+                button.update_property(&[gtk::accessible::Property::Description(
+                    &description.join(". "),
+                )]);
             }
             // Only the button should be a tab stop, not its flow box wrapper.
             let child = gtk::FlowBoxChild::new();
@@ -1107,6 +1114,8 @@ fn chip_button(item: &RequisiteItem, open: impl Fn(&CourseKey) + 'static) -> gtk
                 format!("{key} via {via}")
             } else if item.is_complete {
                 format!("{key} · done")
+            } else if item.is_greyed_out() {
+                format!("{key} · not offered")
             } else {
                 key.to_string()
             }
@@ -1123,7 +1132,7 @@ fn chip_button(item: &RequisiteItem, open: impl Fn(&CourseKey) + 'static) -> gtk
         button.add_css_class("suggested-action");
     }
     if item.is_greyed_out() {
-        button.add_css_class("req-grey");
+        button.add_css_class("req-unoffered");
     }
     if let Some(key) = item.course_key().cloned() {
         button.connect_clicked(move |_| open(&key));
@@ -2868,9 +2877,17 @@ mod tests {
     fn check_dependent(window: &gtk::Window, number: u32) -> gtk::Button {
         use glib::translate::{from_glib_full, ToGlibPtr};
 
-        let button = focused_button(window, &format!("CS {number}"));
+        let button = focused_button(
+            window,
+            &match number {
+                3005 | 3013 => format!("CS {number} · not offered"),
+                _ => format!("CS {number}"),
+            },
+        );
         let expected = match number {
-            3000..=3005 => c"required prerequisite",
+            3005 => c"required prerequisite. Not offered this term",
+            3013 => c"Not offered this term",
+            3000..=3004 => c"required prerequisite",
             3006..=3012 => c"one option among its prerequisites",
             _ => {
                 assert!(!gtk::test_accessible_has_property(
@@ -2902,7 +2919,7 @@ mod tests {
         let before = gtk::Button::with_label("Before");
         let after = gtk::Button::with_label("After");
         root.append(&before);
-        let dependents = (3000..3014)
+        let dependents = (3000..3015)
             .map(|number| CourseDependent {
                 key: CourseKey::parse(&format!("CS {number}")).unwrap(),
                 role: match number {
@@ -2910,7 +2927,7 @@ mod tests {
                     3006..=3012 => PrerequisiteRole::Option,
                     _ => PrerequisiteRole::Unknown,
                 },
-                is_offered: number != 3013,
+                is_offered: !matches!(number, 3005 | 3013),
             })
             .collect();
         let opened = Rc::new(RefCell::new(None));
@@ -2928,15 +2945,17 @@ mod tests {
             check_dependent(&window, number);
         }
         assert!(root.child_focus(gtk::DirectionType::TabForward));
-        focused_button(&window, "Show All 14").emit_clicked();
+        focused_button(&window, "Show All 15").emit_clicked();
         gtk::test_widget_wait_for_draw(&window);
         check_dependent(&window, 3012).emit_clicked();
         assert_eq!(*opened.borrow(), CourseKey::parse("CS 3012"));
         assert!(root.child_focus(gtk::DirectionType::TabForward));
         check_dependent(&window, 3013);
         assert!(root.child_focus(gtk::DirectionType::TabForward));
+        check_dependent(&window, 3014);
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
         assert!(after.is_focus());
-        for number in (3000..3014).rev() {
+        for number in (3000..3015).rev() {
             assert!(root.child_focus(gtk::DirectionType::TabBackward));
             check_dependent(&window, number);
         }
