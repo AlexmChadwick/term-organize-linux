@@ -53,3 +53,7 @@ jobs:
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
             cargo test -p termorganize ui::requirements::tests::catalog_dialog_saves_only_the_previewed_program -- --ignored --exact
+      - name: Degree requirements legacy year and long titles
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            cargo test -p termorganize ui::requirements::tests::catalog_dialog_suggests_credit_year_and_caps_long_titles -- --ignored --exact

@@ -90,7 +90,7 @@ termorganize --smoke              open at 1440x900, require the page to fill the
 termorganize --version
 ```
 
-Passing an `.html` file loads it as catalog requirements for the degree plan that is already open. A PDF imports a new plan.
+Passing an `.html` file loads it as catalog requirements for the degree plan that is already open. Those rules stay loaded for the session while the plan has no catalog selection, and saving or turning off checks in Load requirements replaces them. A PDF imports a new plan.
 
 ## Desktop files in this repository
 
