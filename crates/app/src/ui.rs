@@ -117,6 +117,9 @@ struct SettingsRows {
     minutes: glib::WeakRef<adw::SpinRow>,
     include: glib::WeakRef<adw::SwitchRow>,
     sync_on: glib::WeakRef<adw::SwitchRow>,
+    path: glib::WeakRef<adw::EntryRow>,
+    /// The saved folder path last shown, so a refresh keeps unapplied typing.
+    shown_path: RefCell<String>,
     updating: Cell<bool>,
 }
 
@@ -2254,9 +2257,9 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     if !snapshot.link_choices.is_empty() {
         let schedule_id = snapshot.plan.as_ref().unwrap().id;
         main.append(&heading_label("Linked degree plan"));
-        main.append(&dim_label(
-            "This schedule matches more than one copy of a degree plan. Choose the copy that should share its credits, or keep the schedule separate.",
-        ));
+        main.append(&dim_label(persistence::link_prompt(
+            snapshot.link_choices.len(),
+        )));
         let choices = wrapping_box();
         let plans = snapshot.link_choices.iter();
         for (plan, label) in plans
@@ -2633,7 +2636,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         };
     let link_choices = plan
         .as_ref()
-        .map(|plan| planlogic::degree_link_choices(&state.data, plan.id))
+        .map(|plan| planlogic::degree_link_labels(&state.data, plan.id))
         .unwrap_or_default();
     ScheduleSnap {
         plans,
@@ -4524,6 +4527,13 @@ fn refresh_settings(shell: &Rc<RefCell<Shell>>) {
     if let Some(row) = rows.minutes.upgrade() {
         row.set_value(prefs.seat_check_minutes as f64);
     }
+    let path = prefs.folder_sync_path.unwrap_or_default();
+    if *rows.shown_path.borrow() != path {
+        if let Some(row) = rows.path.upgrade() {
+            row.set_text(&path);
+        }
+        rows.shown_path.replace(path);
+    }
     rows.updating.set(false);
 }
 
@@ -4688,6 +4698,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     about.add(&privacy);
     page.add(&about);
     window.add(&page);
+    let shown_path = path_row.text().to_string();
     *shell.borrow().settings.borrow_mut() = SettingsRows {
         scheme: scheme.downgrade(),
         weekends: weekends.downgrade(),
@@ -4695,6 +4706,8 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
         minutes: minutes.downgrade(),
         include: include.downgrade(),
         sync_on: sync_on.downgrade(),
+        path: path_row.downgrade(),
+        shown_path: RefCell::new(shown_path),
         updating: Cell::new(false),
     };
     window.present();

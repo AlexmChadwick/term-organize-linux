@@ -828,7 +828,28 @@ pub fn degree_link_choices(data: &UserData, schedule: Uuid) -> Vec<(Uuid, String
         .collect()
 }
 
-/// Link the undecided rows to `plan`, or leave them separate from every plan.
+/// The same choices with names that can be told apart. Plans that share a name
+/// also show their position in the degree plan list.
+pub fn degree_link_labels(data: &UserData, schedule: Uuid) -> Vec<(Uuid, String)> {
+    let choices = degree_link_choices(data, schedule);
+    let label = |id: Uuid, name: &str| {
+        let shared = choices
+            .iter()
+            .any(|(other, taken)| *other != id && taken.trim() == name.trim());
+        let position = data.degree_plans.iter().position(|plan| plan.id == id);
+        match position.filter(|_| shared) {
+            Some(index) => format!("{} (number {} in Degree Plans)", name.trim(), index + 1),
+            None => name.to_string(),
+        }
+    };
+    choices
+        .iter()
+        .map(|(id, name)| (*id, label(*id, name)))
+        .collect()
+}
+
+/// Link the undecided rows that match `plan` and leave the others undecided.
+/// Without a plan, keep every undecided row separate.
 /// As when a semester is opened as a schedule, linked rows take the plan's credits.
 pub fn choose_degree_link(data: &mut UserData, schedule: Uuid, plan: Option<Uuid>) {
     let degree = plan.and_then(|id| data.degree_plans.iter().find(|plan| plan.id == id));
@@ -836,11 +857,16 @@ pub fn choose_degree_link(data: &mut UserData, schedule: Uuid, plan: Option<Uuid
         return;
     };
     for row in &mut schedule.courses {
-        let choices = std::mem::take(&mut row.degree_row_choices);
-        let chosen = degree
-            .and_then(|plan| plan_rows(plan).find(|degree_row| choices.contains(&degree_row.id)));
+        if plan.is_none() {
+            row.degree_row_choices.clear();
+            continue;
+        }
+        let chosen = degree.and_then(|plan| {
+            plan_rows(plan).find(|degree_row| row.degree_row_choices.contains(&degree_row.id))
+        });
         if let Some(degree_row) = chosen {
             row.degree_row_id = Some(degree_row.id);
+            row.degree_row_choices.clear();
             row.credits = Some(degree_row.credits);
         }
     }

@@ -17,7 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
@@ -927,12 +927,52 @@ struct LockedFolder {
     text: Option<String>,
 }
 
+const SEPARATE_FOLDER_REQUIRED: &str =
+    "Choose a sync folder separate from the local data directory";
+
+/// The nearest existing directory, by device and inode, and the path that
+/// `create_dir_all` would add below it. Works before `dir` exists.
+fn location(dir: &Path) -> Option<((u64, u64), PathBuf)> {
+    let mut existing = std::env::current_dir().unwrap_or_default();
+    let mut missing = PathBuf::new();
+    for part in dir.components() {
+        match part {
+            Component::ParentDir => {
+                if !missing.pop() {
+                    existing.pop();
+                }
+            }
+            Component::Normal(name) if missing.as_os_str().is_empty() => {
+                match existing.join(name).canonicalize() {
+                    Ok(path) => existing = path,
+                    Err(_) => missing.push(name),
+                }
+            }
+            Component::Normal(name) => missing.push(name),
+            Component::RootDir => existing = PathBuf::from("/"),
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    let meta = fs::metadata(existing).ok()?;
+    Some(((meta.dev(), meta.ino()), missing))
+}
+
 impl LockedFolder {
     fn open(local_dir: &Path, dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let local = fs::metadata(local_dir).map_err(|e| e.to_string())?;
         let others = local_storage_dirs();
+        // Reject a reserved directory before creating it.
+        if let Some(wanted) = location(dir) {
+            if std::iter::once(local_dir)
+                .chain(others.iter().map(PathBuf::as_path))
+                .any(|reserved| location(reserved).as_ref() == Some(&wanted))
+            {
+                return Err(SEPARATE_FOLDER_REQUIRED.into());
+            }
+        }
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        // Check the opened directory too, in case the path changed meanwhile.
+        let local = fs::metadata(local_dir).map_err(|e| e.to_string())?;
         let lock = fs::File::open(dir).map_err(|e| e.to_string())?;
         let folder = lock.metadata().map_err(|e| e.to_string())?;
         let directory = (folder.dev(), folder.ino());
@@ -941,7 +981,7 @@ impl LockedFolder {
             .chain(reserved)
             .any(|meta| directory == (meta.dev(), meta.ino()))
         {
-            return Err("Choose a sync folder separate from the local data directory".into());
+            return Err(SEPARATE_FOLDER_REQUIRED.into());
         }
         // Lock the directory, since replacing user.json changes its inode.
         // Keep all reads and renames relative to the checked directory even
@@ -1874,6 +1914,83 @@ mod tests {
     }
 
     #[test]
+    fn linking_one_plan_keeps_the_choices_of_an_unrelated_group() {
+        use crate::planlogic::{choose_degree_link, degree_link_choices, degree_link_labels};
+
+        // Two unrelated pairs of copied plans, both undecided on one schedule.
+        let dir = temp_dir("legacy-groups");
+        let mut old = legacy_fork([4.0, 4.0], [4.0, 4.0]);
+        let mut second = legacy_fork([3.0, 3.0], [3.0, 3.0]);
+        for plan in &mut second.degree_plans {
+            plan.is_primary = false;
+        }
+        old.degree_plans.append(&mut second.degree_plans);
+        let row = second.plans[0].courses[0].clone();
+        old.plans[0].courses.push(row);
+        fs::write(
+            dir.join("user.json"),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        let data = load_user_checked(&dir).unwrap();
+        let schedule = data.plans[0].id;
+        let ids: Vec<_> = data.degree_plans.iter().map(|plan| plan.id).collect();
+        let planned = |index: usize| data.degree_plans[index].terms[0].courses[0].id;
+        let offered = |data: &UserData| -> Vec<_> {
+            let choices = degree_link_choices(data, schedule);
+            choices.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(offered(&data), ids);
+
+        let mut chosen = data.clone();
+        choose_degree_link(&mut chosen, schedule, Some(ids[1]));
+        let rows = &chosen.plans[0].courses;
+        assert_eq!(rows[0].degree_row_id, Some(planned(1)));
+        assert!(rows[0].degree_row_choices.is_empty());
+        assert_eq!(rows[1], data.plans[0].courses[1]);
+        assert_eq!(rows[1].degree_row_choices, [planned(2), planned(3)]);
+        assert_eq!(offered(&chosen), ids[2..]);
+        choose_degree_link(&mut chosen, schedule, Some(ids[2]));
+        let linked: Vec<_> = (chosen.plans[0].courses.iter())
+            .map(|row| row.degree_row_id)
+            .collect();
+        assert_eq!(linked, [Some(planned(1)), Some(planned(2))]);
+        assert!(offered(&chosen).is_empty());
+
+        let mut separate = data.clone();
+        choose_degree_link(&mut separate, schedule, None);
+        assert!(offered(&separate).is_empty());
+        for row in &separate.plans[0].courses {
+            assert_eq!(row.degree_row_id, None);
+            assert!(row.degree_row_choices.is_empty());
+        }
+
+        // Only plans that share a name need their position.
+        let mut named = data.clone();
+        for (plan, name) in named
+            .degree_plans
+            .iter_mut()
+            .zip(["A", "B", "Same", "Same "])
+        {
+            plan.name = name.into();
+        }
+        let labels: Vec<_> = (degree_link_labels(&named, schedule).into_iter())
+            .map(|(_, label)| label)
+            .collect();
+        assert_eq!(labels[..2], ["A", "B"]);
+        assert_eq!(labels[2], "Same (number 3 in Degree Plans)");
+        assert_eq!(labels[3], "Same (number 4 in Degree Plans)");
+        // A choice whose other copy was deleted is still offered, by name alone.
+        named.degree_plans.truncate(3);
+        choose_degree_link(&mut named, schedule, Some(ids[0]));
+        assert_eq!(
+            degree_link_labels(&named, schedule),
+            [(ids[2], "Same".to_string())]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn local_files_with_repeated_or_empty_ids_stay_editable() {
         let dir = temp_dir("legacy-ids");
         let mut old = legacy_fork([4.0, 4.0], [4.0, 4.0]);
@@ -1948,6 +2065,61 @@ mod tests {
         }
         TEST_HOME.set(None);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rejecting_missing_local_storage_does_not_create_it() {
+        let root = temp_dir("storage-missing");
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        TEST_HOME.set(Some(home.clone()));
+        let native = native_data_dir(Some(&home), None);
+        let flatpak = flatpak_data_dir(&home);
+        for (local_dir, other, top) in [(&native, &flatpak, ".var"), (&flatpak, &native, ".local")]
+        {
+            let below_home = other.strip_prefix(&home).unwrap();
+            for path in [
+                other.clone(),
+                alias.join(below_home),
+                home.join("missing/..").join(below_home),
+            ] {
+                let mut data = UserData::default();
+                data.preferences.folder_sync_enabled = true;
+                data.preferences.folder_sync_path = Some(path.display().to_string());
+                for enabled in [false, true] {
+                    let error = FolderSync::configure(
+                        local_dir,
+                        &UserData::default(),
+                        enabled,
+                        data.preferences.folder_sync_path.clone(),
+                    )
+                    .unwrap_err();
+                    assert_eq!(error, SEPARATE_FOLDER_REQUIRED);
+                }
+                let mut sync = FolderSync::default();
+                let stamp = FileStamp::empty();
+                assert!(sync.pull(local_dir, &data, &stamp).is_err());
+                assert!(sync.push(local_dir, &data).is_err());
+                assert!(!home.join(top).exists(), "{}", path.display());
+                assert!(!home.join("missing").exists());
+            }
+            // A separate folder that does not exist yet is still created.
+            let shared = home.join("sync/shared");
+            FolderSync::configure(
+                local_dir,
+                &UserData::default(),
+                true,
+                Some(shared.display().to_string()),
+            )
+            .unwrap();
+            assert!(shared.is_dir());
+            fs::remove_dir_all(&home).unwrap();
+            fs::create_dir(&home).unwrap();
+        }
+        TEST_HOME.set(None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

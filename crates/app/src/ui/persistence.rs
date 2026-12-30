@@ -76,7 +76,15 @@ pub(super) fn load_startup(
 }
 
 const LINK_CHOICE: &str =
-    "A schedule matches two copies of a degree plan. Open Schedules to choose one.";
+    "A schedule has an unresolved degree plan link. Open Schedules to resolve it.";
+
+pub(super) fn link_prompt(plans: usize) -> &'static str {
+    if plans == 1 {
+        "Courses in this schedule match a degree plan but are not linked to it. Link them to share its credits, or keep them separate."
+    } else {
+        "Courses in this schedule match these degree plans but are not linked. Choose a plan to share its credits, or keep them separate."
+    }
+}
 
 pub(super) enum FolderChange<'a> {
     Toggle(bool),
@@ -428,6 +436,25 @@ mod tests {
         // The switch still saves the user's own change.
         weekends.set_active(true);
         assert!(saved().show_weekends);
+
+        // Unapplied typing survives a refresh that leaves the saved path alone.
+        let path_row = shell.borrow().settings.borrow().path.upgrade().unwrap();
+        assert_eq!(path_row.text(), remote_dir.to_str().unwrap());
+        path_row.set_text("typing");
+        refresh(&shell);
+        assert_eq!(path_row.text(), "typing");
+
+        // An outside edit replaces the path, so Apply cannot restore the old one.
+        let moved = dir.join("moved").to_string_lossy().into_owned();
+        let mut outside = store::load_user_checked(&dir).unwrap();
+        outside.preferences.folder_sync_enabled = false;
+        outside.preferences.folder_sync_path = Some(moved.clone());
+        store::save_user(&dir, &outside).unwrap();
+        apply_external_file(&shell);
+        assert_eq!(path_row.text(), moved);
+        assert!(!sync_on.is_active());
+        path_row.emit_by_name::<()>("apply", &[]);
+        assert_eq!(saved().folder_sync_path, Some(moved));
         settings.close();
         shell.borrow().window.close();
     }
