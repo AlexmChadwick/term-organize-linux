@@ -547,10 +547,9 @@ fn invalid_ranges_and_unrelated_days_do_not_create_blocks() {
     for text in [
         "work Tuesdays 25-27",
         "Work Mondays 6-6pm",
-        "Work Mondays 8-6pm",
         "Work Mondays 6:30-6pm",
         "Work Mondays 6-6",
-        "Work Mondays 8-6",
+        "Work Mondays 6:30-6",
         "Work Mondays 6am-6am",
         "Work Mondays 06:00-06:00",
         "Work Mondays 8pm-6pm",
@@ -640,6 +639,14 @@ fn punctuated_minima_do_not_set_or_erase_daily_caps() {
         "4 hours daily (minimum)",
         "3 classes a day, at minimum",
         "4 hours daily (at minimum)",
+        "3 classes a day, at the very least",
+        "3 classes a day at the very least",
+        "3 classes a day (at the very least)",
+        "3 classes a day at the least",
+        "3 classes a day, at the least",
+        "3 classes a day (at the least)",
+        "3 classes a day, at the very least please",
+        "3 classes a day as a bare minimum",
         "Three classes per day, at least",
         "Four hours daily (or more)",
     ] {
@@ -656,6 +663,9 @@ fn punctuated_minima_do_not_set_or_erase_daily_caps() {
     for text in [
         "3 classes a day, minimum, at most five hours daily",
         "3 classes a day, at minimum, at most five hours daily",
+        "3 classes a day, at the very least, at most five hours daily",
+        "3 classes a day at the least, at most five hours daily",
+        "At most five hours daily and 3 classes a day (at the very least)",
         "At most five hours daily and 4 hours daily (minimum)",
         "4 hours daily (minimum), at most five hours daily",
         "At most five hours daily, minimum 3 classes a day",
@@ -676,6 +686,7 @@ fn denied_caps_do_not_override_the_survey_or_a_separate_maximum() {
     hours_only.max_minutes_per_day = Some(300);
     for text in [
         "I don't want a maximum of 2 classes a day",
+        "I dont want a maximum of 2 classes a day",
         "Do not limit me to 2 classes a day",
         "I don't want only 2 classes a day",
         "I never want 2 classes a day",
@@ -694,6 +705,7 @@ fn denied_caps_do_not_override_the_survey_or_a_separate_maximum() {
     classes_only.max_classes_per_day = Some(2);
     for text in [
         "I don't want more than 2 classes a day",
+        "I dont want more than 2 classes a day",
         "Not more than 2 classes a day",
         "I want a maximum of 2 classes a day",
         "I don't like long days so max 2 classes a day",
@@ -794,6 +806,9 @@ fn denied_preferences_leave_time_bands_unchanged() {
     preferred.set_band(TimeBand::Night, TimePreference::Prefer);
     for text in [
         "I don't prefer nights",
+        "I dont prefer nights",
+        "I dont ever prefer nights",
+        "I wouldnt prefer nights",
         "I don't ever prefer nights",
         "I do not usually prefer nights",
         "I don’t usually ever prefer nights or evenings",
@@ -823,11 +838,18 @@ fn denied_preferences_leave_time_bands_unchanged() {
     ] {
         assert_eq!(interpret(text).unwrap().applied(&base), preferred, "{text}");
     }
+    for text in [
+        "I don't want nights",
+        "I dont want nights",
+        "I dont like nights",
+    ] {
+        let draft = interpret(text).unwrap();
+        assert_eq!(draft.applied(&preferred), base, "{text}");
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
     assert_eq!(
-        interpret("I don't want nights")
-            .unwrap()
-            .applied(&preferred),
-        base
+        interpret("I want nights").unwrap().applied(&base),
+        preferred
     );
 }
 
@@ -877,6 +899,10 @@ fn waitlists_require_a_clear_choice() {
         "I never allow wait lists",
         "Waitlists are never OK",
         "Don't include wait-lists",
+        "Dont include waitlists",
+        "I cant accept waitlists",
+        "I wont accept waitlists",
+        "Im not okay with waitlists",
         "I'm not okay with waitlists",
         "Waitlists are not fine",
         "Only sections with open seats",
@@ -892,6 +918,7 @@ fn waitlists_require_a_clear_choice() {
         "If no open seats, wait lists are OK",
         "I'm okay with a wait-list",
         "I don't mind waitlists",
+        "I dont mind waitlists",
         "I accept waitlists",
         "Are waitlists allowed? Waitlists are fine.",
     ] {
@@ -920,4 +947,300 @@ fn waitlists_require_a_clear_choice() {
         assert_eq!(draft.applied(&waitlists), waitlists);
         assert_eq!(draft.applied(&open_only), open_only);
     }
+}
+
+fn with_lunch(base: &SchedulePreferences) -> SchedulePreferences {
+    let mut survey = base.clone();
+    survey.lunch = Some(LunchBreak::default());
+    survey
+}
+
+// Assert that the text leaves the survey alone, with and without lunch.
+fn assert_unchanged(text: &str) {
+    let base = existing_survey();
+    assert!(
+        matches!(interpret(text), Err(InterpretError::NothingFound)),
+        "{text}: {:?}",
+        interpret(text)
+    );
+    let draft = interpret(&format!("{text}, lunch")).unwrap();
+    assert_eq!(draft.applied(&base), with_lunch(&base), "{text}");
+}
+
+fn assert_block(text: &str, label: &str, days: DaySet, start: i32, end: i32) {
+    let base = existing_survey();
+    for (text, mut expected) in [
+        (text.to_string(), base.clone()),
+        (format!("{text}, lunch"), with_lunch(&base)),
+    ] {
+        let mut p = interpret(&text)
+            .unwrap_or_else(|_| panic!("nothing found in {text}"))
+            .applied(&base);
+        assert_eq!(p.blocked_times.len(), 2, "{text}");
+        let block = p.blocked_times.pop().unwrap();
+        assert_eq!(block.label, label, "{text}");
+        assert_eq!(block.days, days, "{text}");
+        assert_eq!((block.start, block.end), (start, end), "{text}");
+        expected.blocked_times.truncate(1);
+        assert_eq!(p, expected, "{text}");
+    }
+}
+
+#[test]
+fn any_wording_after_a_weekday_heading_keeps_the_limit_local() {
+    for text in [
+        "On Mondays, I don't want classes before 10",
+        "On Mondays, I dont want classes before 10",
+        "On Mondays, I can't start before 10",
+        "On Mondays, I need my classes done by 5",
+        "On Mondays, my classes should be done by 5",
+        "On Mondays I can't start before 10",
+        "Mondays: I can't start before 10 a.m.",
+        "Every Monday I have practice so I need to be done by 5",
+        "On Mondays, if possible, I can't start before 10",
+        "On Mondays, I can't start before 10 and need to be done by 5",
+        "On Mondays, no classes before 10 or after 5",
+        "I can't start before 10 on Mondays",
+        "My classes should be done by 5 on Mondays",
+        "No classes before 10 or after 5 on Mondays",
+        "I don't want nights on Mondays",
+        "On Mondays, I don't want nights",
+    ] {
+        assert_unchanged(text);
+    }
+}
+
+#[test]
+fn a_separate_request_after_a_weekday_stays_global() {
+    let base = existing_survey();
+    for (text, day) in [
+        ("Mondays off and I need to be done by 5", DaySet::MONDAY),
+        ("Mondays off so I need to be done by 5", DaySet::MONDAY),
+        ("No Mondays, I need to be done by 5", DaySet::MONDAY),
+        ("No classes on Mondays, done by 5", DaySet::MONDAY),
+        ("I need to be done by 5, Mondays off", DaySet::MONDAY),
+    ] {
+        let p = interpret(text).unwrap().applied(&base);
+        assert_eq!(p.days_off, day, "{text}");
+        assert_eq!(p.latest_end.unwrap().minutes, 1020, "{text}");
+    }
+    let p = interpret("I can't start before 10 on Mondays, ideally done by 5")
+        .unwrap()
+        .applied(&base);
+    assert_eq!(p.earliest_start, base.earliest_start);
+    assert_eq!(
+        p.latest_end,
+        Some(TimeLimit {
+            minutes: 1020,
+            strength: PreferenceStrength::Preferred,
+        })
+    );
+    let p = interpret("Work Tuesdays 6pm-8pm, I can't start before 10")
+        .unwrap()
+        .applied(&base);
+    assert_eq!(p.earliest_start.unwrap().minutes, 600);
+    assert_eq!(p.blocked_times.len(), 2);
+}
+
+#[test]
+fn evening_windows_accept_a_dash_after_between() {
+    assert_block(
+        "No classes on Monday between 6-8pm",
+        "Blocked time",
+        DaySet::MONDAY,
+        1080,
+        1200,
+    );
+    assert_block(
+        "Work Tuesdays between 6pm-8pm",
+        "Work",
+        DaySet::TUESDAY,
+        1080,
+        1200,
+    );
+}
+
+#[test]
+fn part_of_a_day_is_not_a_whole_day_off() {
+    for text in [
+        "No classes on Monday mornings",
+        "No classes on Monday and Wednesday evenings",
+        "No classes on Monday or Wednesday evenings",
+        "No classes on Mondays in the morning",
+        "No Monday mornings",
+        "Monday mornings off",
+        "No classes on Monday until 10",
+        "No morning classes on Monday",
+    ] {
+        assert_unchanged(text);
+    }
+    let base = existing_survey();
+    let draft = interpret("I need Monday mornings off, Fridays off").unwrap();
+    assert_eq!(draft.applied(&base), base);
+    let draft = interpret("No classes on Monday mornings, Wednesdays off").unwrap();
+    let mut expected = base.clone();
+    expected.days_off = DaySet::WEDNESDAY;
+    assert_eq!(draft.applied(&base), expected);
+    let draft = interpret("No classes on Monday mornings and Wednesdays").unwrap();
+    expected.days_off_strength = PreferenceStrength::Required;
+    assert_eq!(draft.applied(&base), expected);
+}
+
+#[test]
+fn common_work_shifts_are_kept_with_lunch() {
+    for (range, start, end) in [
+        ("8-5", 480, 1020),
+        ("8-4", 480, 960),
+        ("9-6", 540, 1080),
+        ("12-5", 720, 1020),
+        ("8-5pm", 480, 1020),
+        ("noon-5", 720, 1020),
+        ("noon-5pm", 720, 1020),
+        ("7-3", 420, 900),
+        ("6-2", 360, 840),
+        ("8-6", 480, 1080),
+        ("8-6pm", 480, 1080),
+        ("830-530", 510, 1050),
+        ("7-11", 420, 660),
+        ("8-midnight", 1200, 1440),
+    ] {
+        assert_block(
+            &format!("Work Tuesdays {range}"),
+            "Work",
+            DaySet::TUESDAY,
+            start,
+            end,
+        );
+    }
+}
+
+#[test]
+fn bare_early_ranges_resolve_to_the_afternoon() {
+    for (text, start, end) in [
+        ("work Tuesdays 1-5", 780, 1020),
+        ("work Tuesdays 1\u{2013}5", 780, 1020),
+        ("work Tuesdays 6-8", 1080, 1200),
+        ("work Tuesday evenings 7-9", 1140, 1260),
+        ("work Tuesday mornings 6-8", 360, 480),
+        ("work Tuesdays 1am-5am", 60, 300),
+        ("work Tuesdays 1am-5", 60, 300),
+        ("work Tuesdays 01:00-05:00", 60, 300),
+        ("work Tuesdays 6-12", 360, 720),
+    ] {
+        assert_block(text, "work", DaySet::TUESDAY, start, end);
+    }
+    assert!(InterpretError::NothingFound
+        .message()
+        .contains("work Tuesdays 1-5"));
+}
+
+#[test]
+fn commitments_can_name_the_activity_after_the_weekday() {
+    let both = DaySet::TUESDAY.union(DaySet::THURSDAY);
+    for (text, label, days, start, end) in [
+        (
+            "On Tuesdays I work 9am-5pm",
+            "work",
+            DaySet::TUESDAY,
+            540,
+            1020,
+        ),
+        (
+            "Tuesdays I work 6pm-8pm",
+            "work",
+            DaySet::TUESDAY,
+            1080,
+            1200,
+        ),
+        (
+            "I work Tuesdays 9am-5pm",
+            "work",
+            DaySet::TUESDAY,
+            540,
+            1020,
+        ),
+        (
+            "On Tuesdays, I work 8-5",
+            "work",
+            DaySet::TUESDAY,
+            480,
+            1020,
+        ),
+        (
+            "Tuesday evenings I work 6-8pm",
+            "work",
+            DaySet::TUESDAY,
+            1080,
+            1200,
+        ),
+        (
+            "On Tuesdays and Thursdays I have robotics club from 6 to 8pm",
+            "robotics club",
+            both,
+            1080,
+            1200,
+        ),
+        (
+            "I work 9am-5pm on Tuesdays",
+            "work",
+            DaySet::TUESDAY,
+            540,
+            1020,
+        ),
+        (
+            "Work Tuesday evenings 6-8pm",
+            "Work",
+            DaySet::TUESDAY,
+            1080,
+            1200,
+        ),
+        (
+            "On Tuesdays I can't take classes 6-8pm",
+            "Blocked time",
+            DaySet::TUESDAY,
+            1080,
+            1200,
+        ),
+        (
+            "No classes 6-8pm on Tuesdays",
+            "Blocked time",
+            DaySet::TUESDAY,
+            1080,
+            1200,
+        ),
+    ] {
+        assert_block(text, label, days, start, end);
+    }
+}
+
+#[test]
+fn hours_in_another_request_do_not_claim_a_weekday() {
+    let base = existing_survey();
+    for text in [
+        "Fridays off, work 6-8pm",
+        "No Fridays, work 6-8pm",
+        "Fridays off and work 6-8pm",
+        "Tuesdays I don't work 6-8pm",
+        "On Tuesdays I want classes 9am-5pm",
+        "On Tuesdays I take 2-3 classes",
+        "I like Fridays and work 6-8pm",
+    ] {
+        let draft = interpret(&format!("{text}, lunch")).unwrap();
+        assert_eq!(draft.blocked_times, None, "{text}");
+        assert_eq!(
+            draft.applied(&base).blocked_times,
+            base.blocked_times,
+            "{text}"
+        );
+    }
+    let p = interpret("No classes on Monday, Tuesday I work 6-8pm")
+        .unwrap()
+        .applied(&base);
+    assert_eq!(p.days_off, DaySet::MONDAY);
+    assert_eq!(p.blocked_times[1].days, DaySet::TUESDAY);
+    let p = interpret("Work 6-8pm on Tuesdays and Fridays off")
+        .unwrap()
+        .applied(&base);
+    assert_eq!(p.days_off, DaySet::FRIDAY);
+    assert_eq!(p.blocked_times[1].days, DaySet::TUESDAY);
 }

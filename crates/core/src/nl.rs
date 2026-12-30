@@ -436,6 +436,14 @@ impl PreferencesDraft {
             "shifts",
             "only available",
         ];
+        // Swift lists only the punctuated spellings. Compare whole words so
+        // "vacant" does not read as firm.
+        let is_firm = |clause: &str| {
+            has(&firm, clause)
+                || clause
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == "cant")
+        };
         let soft = [
             "ideally",
             "prefer",
@@ -459,10 +467,7 @@ impl PreferencesDraft {
             .cloned()
             .collect();
         copy.time_limits_flexible = Some(
-            !limit_clauses.is_empty()
-                && limit_clauses
-                    .iter()
-                    .all(|c| has(&soft, c) && !has(&firm, c)),
+            !limit_clauses.is_empty() && limit_clauses.iter().all(|c| has(&soft, c) && !is_firm(c)),
         );
         let off_clauses: Vec<_> = clauses
             .iter()
@@ -472,7 +477,7 @@ impl PreferencesDraft {
         copy.days_off_required = Some(
             off_clauses
                 .iter()
-                .any(|c| has(&firm, c) || has(&no_classes, c)),
+                .any(|c| is_firm(c) || has(&no_classes, c)),
         );
         copy
     }
@@ -624,6 +629,11 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
     Ok(draft)
 }
 
+// Contractions are often typed without the apostrophe. List the known forms,
+// since any word ending in "nt" would include "want".
+const CONTRACTION: &str =
+    r"(?:\w+n['’]t|(?:do|does|did|ca|wo|would|should|could|is|are|was|have|has|must)nt)";
+
 // A denial can precede modifiers or the whole request ("don't ever
 // prefer", "don't want a maximum"). It does not carry into a separate wish
 // ("don't like mornings so I prefer nights", "not a morning person I prefer").
@@ -634,8 +644,10 @@ fn negated(prefix: &str) -> bool {
     });
     // "No Fridays" excludes a day, so a bare "no" does not deny what follows.
     static DENIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:not|never|no (?:way|need|desire|max(?:imum)?|limit)|\w+n['’]t)\b")
-            .unwrap()
+        Regex::new(&format!(
+            r"\b(?:not|never|no (?:way|need|desire|max(?:imum)?|limit)|{CONTRACTION})\b"
+        ))
+        .unwrap()
     });
     static SUBJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w+)\s+i\b").unwrap());
     let clause = BREAK.split(prefix).last().unwrap_or_default();
@@ -662,7 +674,7 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
         Regex::new(concat!(
             r"(?:^|[,;.!?\n]|\b(?:and|but|want|prefer|like|at most|up to|only|",
             r"max(?:imum)?(?: of)?|limit(?: me)? to|",
-            r"(?:no|not|(?:don['’]t|do not) want) more than))\s*$",
+            r"(?:no|not|(?:don['’]?t|do not) want) more than))\s*$",
         ))
         .unwrap()
     });
@@ -670,11 +682,13 @@ fn daily_limits(text: &str, draft: &mut PreferencesDraft) {
     // a day, minimum 4 hours daily" the minimum introduces a new quantity.
     static LOWER_BOUND: LazyLock<Regex> = LazyLock::new(|| {
         let qualifier = concat!(
-            r"(?:\+|(?:min(?:imum)?|at (?:a )?minimum|as a minimum|is (?:the|my) minimum|",
-            r"at least|or (?:more|higher|greater|above)|and (?:up|above)|plus)\b)",
+            r"(?:\+|(?:min(?:imum)?|at (?:(?:the|a) )?(?:(?:very|bare|absolute) )?(?:least|minimum)|",
+            r"(?:as|is) (?:a|the|my) (?:(?:bare|absolute) )?minimum|or (?:more|higher|greater|above)|and (?:up|above)|plus)\b)",
         );
         let parenthetical = format!(r"(?:[,:-][ \t]*)?\([ \t]*{qualifier}[ \t]*\)");
-        let trailing = format!(r"[,:-][ \t]*{qualifier}[ \t]*(?:$|[,;.!?\n]|(?:and|but)\b)");
+        let trailing = format!(
+            r"[,:-][ \t]*{qualifier}[ \t]*(?:$|[,;.!?\n]|(?:and|but|please|if|because|so|for|to)\b)"
+        );
         Regex::new(&format!(
             r"^[ \t]*(?:{qualifier}|{parenthetical}|{trailing})"
         ))
@@ -710,7 +724,7 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
     use DraftTime::*;
     static BAND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"\b(?:(?:(avoid|no|not a|dislike|(?:don['’]t|do not) (?:want|like))",
+            r"\b(?:(?:(avoid|no|not a|dislike|(?:don['’]?t|do not) (?:want|like))",
             r"|(prefer|like|love|want))\s+)?",
             r"(early mornings?|morning person|mornings?|midday|afternoons?|evenings?|night owl|nights?)\b",
         ))
@@ -776,7 +790,7 @@ fn time_bands(text: &str, draft: &mut PreferencesDraft) {
 fn seat_policy(text: &str) -> Option<DraftSeats> {
     fn assertion(pattern: &str) -> Regex {
         Regex::new(&format!(
-            r"(?x)^(?:please\s+)?(?:i(?:['’]m|\s+am)?\s+)?(?:{pattern})(?:\s+please)?$"
+            r"(?x)^(?:please\s+)?(?:i(?:['’]?m|\s+am)?\s+)?(?:{pattern})(?:\s+please)?$"
         ))
         .unwrap()
     }
@@ -786,7 +800,7 @@ fn seat_policy(text: &str) -> Option<DraftSeats> {
     static REJECT: LazyLock<Regex> = LazyLock::new(|| {
         assertion(&format!(
             r"(?:no|avoid|skip|exclude|without
-                |(?:never|don['’]t|do\s+not|can['’]t|cannot)\s+(?:want|allow|accept|include)
+                |(?:never|don['’]?t|do\s+not|can['’]?t|cannot|won['’]?t)\s+(?:want|allow|accept|include)
                 |(?:not|never)\s+{OK}\s+with)\s+(?:(?:any|a|the)\s+)?{WAIT}
               | {WAIT}\s+(?:(?:are|is)\s+)?(?:not|never)\s+{OK}"
         ))
@@ -795,7 +809,7 @@ fn seat_policy(text: &str) -> Option<DraftSeats> {
         assertion(&format!(
             r"(?:
                 {WAIT}\s+(?:(?:are|is)\s+)?{OK}
-              | (?:{OK}\s+with|allow|accept|include|(?:don['’]t|do\s+not)\s+mind)
+              | (?:{OK}\s+with|allow|accept|include|(?:don['’]?t|do\s+not)\s+mind)
                 \s+(?:(?:a|the)\s+)?{WAIT}
             )(?:\s+if\s+no\s+open\s+seats?)?"
         ))
@@ -875,7 +889,7 @@ fn clock_string(minutes: i32) -> String {
 const CLOCK: &str =
     r"\b(?:noon|midnight|[0-9]{1,2}(?::[0-9]{1,2}|[0-9]{2})?(?:\s*[ap]\.?\s*m\w*)?)\b";
 const DAY: &str = r"\b(?:mon(?:days?)?|tue(?:s|sdays?)?|wed(?:nesdays?)?|thu(?:r|rs|rsdays?)?|fri(?:days?)?|sat(?:urdays?)?|sun(?:days?)?)\b";
-const DAY_JOIN: &str = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*)";
+const DAY_JOIN: &str = r"(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+|\s*&\s*)";
 const DAY_TIME_SEP: &str = r"(?:\s+|\s*[,:]\s*)";
 const OFF_PREFIX: &str = r"(?:no class(?:es)?(?: on)?|nothing on|skip|no|free)";
 const OFF_SUFFIX: &str = r"(?:off|free|without classes|(?:so )?i (?:need|want) (?:them )?off)\b";
@@ -893,11 +907,32 @@ fn interval_intro() -> String {
     format!(r"(?:from\b|between\b|(?:{CLOCK}\.?|[0-9][a-z0-9:./]*)\s*(?:{DASH_CLASS}|to\b))")
 }
 
+// A clock range, as opposed to "from campus".
+fn timed() -> String {
+    format!(
+        r"(?:(?:from|between)\s+(?:[0-9]|noon\b)|(?:{CLOCK}\.?|[0-9][a-z0-9:./]*)\s*(?:{DASH_CLASS}|to\b))"
+    )
+}
+
+const BAND_NAME: &str =
+    r"(?:(?:early|late)\s+)?(?:mornings?|midday|afternoons?|evenings?|nights?)\b";
+
+// Whether a weekday after this text starts its own clause. "On Mondays, done
+// by 5" is about Monday, but "I work Mondays, done by 5" makes two requests.
+fn opens_clause(before: &str) -> bool {
+    static OPENING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)(?:^|[,;:.!?\n]|\b(?:and|but|or|so|also|plus|because|then))",
+            r"[ \t]*(?:(?:on|every|each|for)[ \t]+)?$",
+        ))
+        .unwrap()
+    });
+    OPENING.is_match(before)
+}
+
 fn weekday_clauses(text: &str) -> String {
-    // Include the subject in "I need my classes to be done by 5". Keep
-    // the predicate bounded so "Mondays off and I need ..." stays separate.
     const INTRO: &str = concat!(
-        r"(?:(?:(?:i\s+)?(?:really\s+)?(?:need|have|want|prefer|would like)|i['’]d like)\s+",
+        r"(?:(?:(?:i\s+)?(?:really\s+)?(?:need|have|want|prefer|would like)|i['’]?d like)\s+",
         r"(?:(?:(?:all|my|the|first|last)\s+)*(?:class(?:es)?|courses?|lectures?|day|schedule)\s+)?to",
         r"|(?:i\s+)?(?:really\s+)?must|please|ideally)\s+(?:be\s+)?",
     );
@@ -913,28 +948,259 @@ fn weekday_clauses(text: &str) -> String {
         let days = day_list();
         let limit = LIMIT.as_str();
         let interval = format!(r"{DAY_TIME_SEP}{}", interval_intro());
-        let first = format!(r"(?:{OFF_PREFIX}|{limit}(?:\.?\s+on)?)\s+{days}");
+        let range =
+            format!(r"{CLOCK}\.?\s*(?:{DASH_CLASS}|to|and)\s*{CLOCK}\.?\s+(?:on|every|each)");
+        let first = format!(r"(?:{OFF_PREFIX}|{limit}(?:\.?\s+on)?|{range})\s+{days}");
         // A bare "before" or "after" can qualify the whole list ("no
         // classes on Monday and Tuesday after 5"). A new predicate or a
         // marked weekday heading belongs to the last day alone.
         let heading = format!(r"\s*[,:]\s*{limit}");
         let predicate = format!(r"\s+(?:{INTRO}|(?:no class(?:es)?|nothing)\s+){limit}");
         let command = format!(r"\s+(?:{END_CUE}|no earlier than|start after)\s+{CLOCK}");
-        let second =
-            format!(r"{DAY}(?:\s+{OFF_SUFFIX}|{interval}|{heading}|{predicate}|{command})");
+        let subject = format!(
+            r"\s+(?:i(?:['’]\w+)?|my)\s(?:[^,;.!?\n]*?\s)?(?:{limit}|{})",
+            timed()
+        );
+        let second = format!(
+            r"{DAY}(?:\s+{OFF_SUFFIX}|{interval}|{heading}|{predicate}|{command}|{subject})"
+        );
         Regex::new(&format!(r"(?i)\b({first}){DAY_JOIN}({second})")).unwrap()
     });
-    // Survey time limits apply to every day. Remove each weekday-specific
-    // limit as a unit, including its firmness cues, before grounding.
-    static SCOPED: LazyLock<Regex> = LazyLock::new(|| {
-        let days = day_list();
-        let limit = LIMIT.as_str();
-        let day_first = format!(r"(?:(?:{OFF_PREFIX}|on)\s+)?{days}{DAY_TIME_SEP}{limit}");
-        let time_first = format!(r"{limit}(?:\.?\s+on)?\s+{days}");
-        Regex::new(&format!(r"(?i)\b(?:{day_first}|{time_first})")).unwrap()
-    });
     let clauses = DISTINCT.replace_all(text, "$1; $2");
-    SCOPED.replace_all(&clauses, " ").into_owned()
+    drop_headed_limits(&drop_trailing_day_limits(&clauses))
+}
+
+// Survey limits and time bands apply to every day. Remove the ones tied to a
+// weekday, with their firmness cues, before grounding. This handles requests
+// that name the day last, as in "I can't start before 10 on Mondays".
+fn drop_trailing_day_limits(text: &str) -> String {
+    static LIMITED: LazyLock<Regex> = LazyLock::new(|| {
+        let days = day_list();
+        let limit = format!(
+            r"(?:(?:no class(?:es)?|nothing)\s+)?(?:{START_CUE}|{END_CUE}|after)\s+{CLOCK}(?:\s+(?:and|or)\s+(?:before|after)\s+{CLOCK})?"
+        );
+        let band = format!(
+            r"(?:(?:avoid|no|dislike|want|prefer|like|love)\s+)?(?:any\s+)?{BAND_NAME}(?:\s+class(?:es)?)?"
+        );
+        Regex::new(&format!(
+            r"(?i)\b(?:{limit}(?:\.?\s+(on|every|each))?|{band}\s+(?:on|every|each))\s+{days}"
+        ))
+        .unwrap()
+    });
+    static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)^(?:\s+({OFF_SUFFIX})|{DAY_TIME_SEP}{})",
+            interval_intro()
+        ))
+        .unwrap()
+    });
+    static CLAUSE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)[,;.!?\n]|\b(?:and|but|or|so|because)\b").unwrap());
+    static SUBJECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:i|my|can['’]?t|cannot|must|need|please)\b").unwrap());
+    static OTHER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i){DAY}|{}", timed())).unwrap());
+    let mut kept = String::with_capacity(text.len());
+    let mut at = 0;
+    for m in LIMITED.captures_iter(text) {
+        let limit = m.get(0).unwrap();
+        // The weekday can start the next wish ("done by 5 Fridays off") or
+        // a commitment ("evenings on Tuesdays 6-8pm").
+        if let Some(next) = NEXT.captures(&text[limit.end()..]) {
+            if next.get(1).is_none() || m.get(1).is_none() {
+                continue;
+            }
+        }
+        let mut before = &text[at..limit.start()];
+        let clause = CLAUSE.find_iter(before).last().map_or(0, |c| c.end());
+        let request = before[clause..].trim_start();
+        if SUBJECT.is_match(request) && !OTHER.is_match(request) {
+            before = &before[..clause];
+        }
+        kept.push_str(before);
+        kept.push(' ');
+        at = limit.end();
+    }
+    kept.push_str(&text[at..]);
+    kept
+}
+
+// Scope every limit after a weekday heading, up to the end of its clause.
+fn drop_headed_limits(text: &str) -> String {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b(?:(?:({OFF_PREFIX})|on|every|each|for)\s+)?{}",
+            day_list()
+        ))
+        .unwrap()
+    });
+    // "No classes on Monday mornings and Fridays" still excludes Friday.
+    static WHOLE_DAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)^(\s*,?\s*(?:and|or|&)\s+)(?:on\s+)?{}\s*(?:$|[,;.!?\n])",
+            day_list()
+        ))
+        .unwrap()
+    });
+    let mut kept = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(m) = HEADING.captures_at(text, at) {
+        let heading = m.get(0).unwrap();
+        let excluded = m.get(1).is_some();
+        kept.push_str(&text[at..heading.start()]);
+        at = heading.start();
+        let rest = &text[heading.end()..];
+        let opens = opens_clause(&text[..heading.start()]);
+        let scoped = headed_limits(rest, excluded, opens);
+        for (start, end) in &scoped {
+            // The first request takes the heading with it.
+            let start = if *start == 0 {
+                heading.start()
+            } else {
+                heading.end() + start
+            };
+            kept.push_str(&text[at..start]);
+            kept.push(' ');
+            at = heading.end() + end;
+        }
+        if at < heading.end() {
+            kept.push_str(heading.as_str());
+            at = heading.end();
+        } else if excluded {
+            if let Some(join) = WHOLE_DAY.captures(&text[at..]) {
+                kept.push_str("; no classes on ");
+                at += join[1].len();
+            }
+        }
+    }
+    kept.push_str(&text[at..]);
+    kept
+}
+
+// Byte ranges after a weekday heading that hold limits for that day. A range
+// at zero includes the heading.
+fn headed_limits(rest: &str, excluded: bool, opens: bool) -> Vec<(usize, usize)> {
+    static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:\s*([,:])\s*|\s+)",
+            r"(?:(?:ideally|preferably|hopefully|if possible|if i can|please|however)\b\s*,?\s*)?",
+        ))
+        .unwrap()
+    });
+    static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b(?:{START_CUE}|{END_CUE}|after|until|till|past)\s+{CLOCK}"
+        ))
+        .unwrap()
+    });
+    static LIMIT_OR_BAND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b(?:(?:{START_CUE}|{END_CUE}|after|until|till|past)\s+(?:{CLOCK}|(?:lunch|work|practice|class)\b)|{BAND_NAME}(?:\s+(?:off|free)\b)?)"
+        ))
+        .unwrap()
+    });
+    static BOUNDARY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)[,;!?\n]|\.(?:\s|$)|\b(?:and|but|or)\b").unwrap());
+    // A request without its own subject continues the heading. "Mondays off
+    // and I need to be done by 5" starts again with "I".
+    static CONTINUED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\s*,?\s*(?:and|but|or)\s+").unwrap());
+    static NEW_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)^(?:(?:i|my|we)\b|(?:(?:{OFF_PREFIX}|on|every|each)\s+)?{DAY})"
+        ))
+        .unwrap()
+    });
+    // Another day, a commitment or a whole day off ends the heading's scope.
+    static UNRELATED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)^(?:(?:are|is|should be|to be|totally|completely|entirely)\s+)*(?:off|free|without classes)\b|\boff\b|{DAY}|{}",
+            timed()
+        ))
+        .unwrap()
+    });
+    static HOURS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("(?i){}", timed())).unwrap());
+    static HOURS_NEXT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)^\s*,?\s*{}", timed())).unwrap());
+    static REASON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:so|because|since|while|though|although|yet)\b").unwrap()
+    });
+    // After "no classes on Monday", only a direct qualifier narrows the day.
+    static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:(?:that|which|start(?:ing)?|in|at|during|the|any\s?time|please|ideally)\s+)*$",
+        )
+        .unwrap()
+    });
+    static BARE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:before|after)\b").unwrap());
+    let mut found = Vec::new();
+    let Some(separator) = SEPARATOR.captures(rest) else {
+        return found;
+    };
+    if separator.get(1).is_some_and(|mark| mark.as_str() == ",") && !opens && !excluded {
+        return found;
+    }
+    let mut start = separator.get(0).unwrap().end();
+    // "No classes on Mondays, done by 5" makes two requests. A bare "before"
+    // or "after" still narrows the day off.
+    if excluded
+        && separator.get(1).is_some_and(|mark| mark.as_str() == ",")
+        && !BARE.is_match(&rest[start..])
+    {
+        return found;
+    }
+    let mut first = true;
+    loop {
+        let cue = if first { &*LIMIT_OR_BAND } else { &*LIMIT };
+        let mut scan = start;
+        let mut limit_end = None;
+        let boundary = loop {
+            let boundary = BOUNDARY
+                .find_at(rest, scan)
+                .map_or(rest.len(), |b| b.start());
+            let Some(limit) = cue.find_at(rest, scan).filter(|c| c.start() < boundary) else {
+                break boundary;
+            };
+            let lead = &rest[scan..limit.start()];
+            if UNRELATED.is_match(lead)
+                || (excluded && !QUALIFIER.is_match(lead))
+                || (!opens && REASON.is_match(lead))
+            {
+                break boundary;
+            }
+            scan = limit.end();
+            // Keep the period of "10 a.m." inside the clock.
+            if limit.as_str().ends_with(['m', 'M']) && rest[scan..].starts_with('.') {
+                scan += 1;
+            }
+            limit_end = Some(scan);
+        };
+        // "Tuesday evenings 6-8pm" is a commitment, not an evening preference.
+        let commitment = match limit_end {
+            Some(end) => {
+                HOURS.is_match(&rest[end..boundary.max(end)]) || HOURS_NEXT.is_match(&rest[end..])
+            }
+            None => UNRELATED.is_match(&rest[start..boundary]),
+        };
+        match limit_end {
+            Some(end) if !commitment => found.push((if first { 0 } else { start }, end)),
+            _ if commitment => return found,
+            _ => {}
+        }
+        if excluded || !opens {
+            return found;
+        }
+        let Some(join) = CONTINUED.find(&rest[boundary..]) else {
+            return found;
+        };
+        start = boundary + join.end();
+        first = false;
+        if NEW_SUBJECT.is_match(&rest[start..]) {
+            return found;
+        }
+    }
 }
 
 fn weekdays(text: &str) -> Vec<DraftWeekday> {
@@ -1005,83 +1271,247 @@ fn time_limits(text: &str, draft: &mut PreferencesDraft) {
 
 fn bare_hour(clock: &str) -> bool {
     let hour = clock.split([':', '.']).next().unwrap_or_default();
-    !hour.starts_with('0') && hour.len() <= 2 && !clock.contains(['a', 'p'])
+    let compact = clock.len() <= 4 && clock.bytes().all(|b| b.is_ascii_digit());
+    !hour.starts_with('0') && (hour.len() <= 2 || compact) && !clock.contains(['a', 'p'])
 }
 
-fn block_range(from: &str, to: &str) -> Option<(i32, i32)> {
+// Resolve a typed range. `band` is a part of the day named before it, as in
+// "Tuesday evenings 7-9".
+fn block_range(from: &str, to: &str, band: Option<&str>) -> Option<(i32, i32)> {
+    const NOON: i32 = 12 * 60;
+    // A shift that starts from 5:00 can finish after noon. Longer spans,
+    // such as 6:30-6, are too ambiguous to guess.
+    let daytime = |start: i32, end: i32| start >= 5 * 60 && end - start <= 11 * 60;
     let mut start = minutes_from_clock(from)?;
     let mut end = minutes_from_clock(to)?;
-    if bare_hour(to) && end < start && end < 12 * 60 {
-        // Share a leading PM or finish a morning shift in the afternoon.
-        // Without either meridiem, use the same daytime window as "9-5pm".
-        let daytime = bare_hour(from) && (9 * 60..12 * 60).contains(&start) && end < 6 * 60;
-        if from.contains(['a', 'p']) || daytime {
-            end += 12 * 60;
+    if bare_hour(from) && bare_hour(to) && start < 13 * 60 && end < 13 * 60 {
+        let named = |name| band.is_some_and(|b| b.contains(name));
+        let evening = named("evening") || named("night");
+        if end < start && end < NOON {
+            end += NOON;
+            if evening || !daytime(start, end) {
+                return None;
+            }
+        } else if start < end && start < NOON {
+            // "1-5" and "6-8" are far likelier in the afternoon or evening
+            // than before dawn. From 7:00, or for "6-12", keep the morning.
+            let early = start < 5 * 60 || (start < 7 * 60 && end < NOON);
+            if evening || (early && !named("morning")) {
+                start += NOON;
+                end += NOON;
+            }
         }
-    } else if bare_hour(from) && start < 12 * 60 && to.contains('p') {
+    } else if bare_hour(to) && end < start && end < NOON {
+        // Share a leading PM or finish a morning shift in the afternoon.
+        if from.contains(['a', 'p']) || from == "noon" {
+            end += NOON;
+        }
+    } else if bare_hour(from) && start < NOON && (to.contains('p') || to == "midnight") {
         // Share PM when it gives an increasing interval (6-8pm). Otherwise
-        // allow a morning start for 9-5:30pm or 11-1pm, but reject 8-6pm.
-        let afternoon = start + 12 * 60;
-        if afternoon < end {
-            start = afternoon;
-        } else if start < 9 * 60 || end >= 18 * 60 {
+        // allow a morning start for 8-5pm or 11-1pm, but reject 6:30-6pm.
+        if start + NOON < end {
+            start += NOON;
+        } else if !daytime(start, end) {
             return None;
         }
     }
-    (start < end).then_some((start, end))
+    (start < end && end <= 24 * 60).then_some((start, end))
+}
+
+enum Activity {
+    Commitment,
+    Exclusion,
+}
+
+// Read the words between a weekday and its hours. "Tuesdays I work 9-5" is a
+// commitment and "Tuesdays I can't do 9-5" excludes the time. A wish for
+// classes, a denied activity or a separate request reserves nothing.
+fn activity(words: &str, opens: bool) -> Option<Activity> {
+    static SEPARATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"\b(?:off|free|available|open|before|after|by|until|except)\b|{DAY}"
+        ))
+        .unwrap()
+    });
+    static JOIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:and|but|or|so|because)\b").unwrap());
+    static NO_CLASS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"\b(?:no|nothing|avoid|can['’]?t|cannot|can not)\b|\b(?:not|never|{CONTRACTION})\b.*\bclass(?:es)?\b"
+        ))
+        .unwrap()
+    });
+    static DENIED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"\b(?:not|never|{CONTRACTION})\b")).unwrap());
+    static WISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\b(?:want|prefer|like|love|need)\b",
+            r"(?:.*\b(?:class(?:es)?|courses?|lectures?|sections?)\b|(?:\s+(?:to|be|only))*\s*$)",
+        ))
+        .unwrap()
+    });
+    if SEPARATE.is_match(words) || (!opens && JOIN.is_match(words)) {
+        None
+    } else if NO_CLASS.is_match(words) {
+        Some(Activity::Exclusion)
+    } else if DENIED.is_match(words) || WISH.is_match(words) {
+        None
+    } else {
+        Some(Activity::Commitment)
+    }
 }
 
 // Reserve timed days before reading whole days off or their strength. Even
 // an invalid interval must not turn "no classes on Monday from ..." into a
 // full day off or make a separate request for Friday off mandatory.
 fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?:\b({OFF_PREFIX})\s+)?({})", day_list())).unwrap()
+    });
+    static DIRECT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"(?:\b{OFF_PREFIX}\s+)?({}){DAY_TIME_SEP}({})",
-            day_list(),
+            r"^{DAY_TIME_SEP}(?:(?:in the\s+|at\s+)?({BAND_NAME})\s*,?\s*)?(?:(?:about|around|roughly)\s+)?({})",
             interval_intro()
+        ))
+        .unwrap()
+    });
+    static DESCRIBED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"^(?:\s*([,:])\s*|\s+)(?:(?:in the\s+|at\s+)?({BAND_NAME})\s*,?\s*)?((?:[^\s,;:.!?()]+\s+){{1,10}}?)({})",
+            timed()
         ))
         .unwrap()
     });
     static RANGE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"^(?:(?:from|between)\s+)?({CLOCK})\.?\s*({DASH_CLASS}|to|and)\s*({CLOCK})"
+            r"^(?:(from|between)\s+)?({CLOCK})\.?\s*({DASH_CLASS}|to|and)\s*({CLOCK})"
         ))
         .unwrap()
     });
+    static TIME_FIRST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?:^|[\s(])((?:(?:from|between)\s+)?{CLOCK}\.?\s*(?:{DASH_CLASS}|to|and)\s*{CLOCK})\.?\s+(?:on|every|each)\s+$"
+        ))
+        .unwrap()
+    });
+    // "Tuesdays I take 2-3 classes" counts classes, not hours of the day.
+    static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:class(?:es)?|courses?|sections?|hours?|hrs?|days?|times|credits?)\b")
+            .unwrap()
+    });
+    static CLAUSE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[,;.!?\n]|\b(?:and|but)\b").unwrap());
     let lower = text.to_ascii_lowercase();
     let mut remaining = String::with_capacity(text.len());
     let mut blocks = Vec::new();
     let mut previous_end = 0;
+    let mut at = 0;
     // ASCII lowercasing preserves byte offsets so labels can use the original spelling.
-    while let Some(m) = BLOCK.captures_at(&lower, previous_end) {
+    while let Some(m) = HEADER.captures_at(&lower, at) {
         let header = m.get(0).unwrap();
-        let prefix = &text[previous_end..header.start()];
+        let excluded = m.get(1).is_some();
+        let tail = &lower[header.end()..];
+        at = header.end();
+        let mut prefix_end = header.start();
+        let mut words = 0..0;
+        let mut band = None;
+        let mut exclusion = excluded;
+        let range_start;
+        let mut resume = None;
+        let time_first = (!excluded)
+            .then(|| TIME_FIRST.captures(&lower[previous_end..header.start()]))
+            .flatten()
+            .and_then(|c| c.get(1));
+        if let Some(range) = time_first {
+            range_start = previous_end + range.start();
+            let before = &lower[previous_end..range_start];
+            let clause = CLAUSE.find_iter(before).last().map_or(0, |c| c.end());
+            let Some(kind) = activity(&before[clause..], true) else {
+                continue;
+            };
+            exclusion = matches!(kind, Activity::Exclusion);
+            prefix_end = range_start;
+            if exclusion {
+                prefix_end = previous_end + clause;
+            }
+            resume = Some(header.end());
+        } else if let Some(direct) = DIRECT.captures(tail) {
+            band = direct.get(1).map(|b| b.as_str());
+            range_start = header.end() + direct.get(2).unwrap().start();
+        } else if let Some(described) = DESCRIBED.captures(tail) {
+            let opens = opens_clause(&lower[..header.start()]);
+            let filler = described.get(3).unwrap();
+            band = described.get(2).map(|b| b.as_str());
+            // "No Fridays, work 6-8pm" does not say when the work happens.
+            if excluded || (described.get(1).is_some_and(|c| c.as_str() == ",") && !opens) {
+                continue;
+            }
+            let Some(kind) = activity(filler.as_str(), opens) else {
+                continue;
+            };
+            exclusion = matches!(kind, Activity::Exclusion);
+            words = header.end() + filler.start()..header.end() + filler.end();
+            range_start = header.end() + described.get(4).unwrap().start();
+        } else {
+            continue;
+        }
+        let range = RANGE.captures(&lower[range_start..]);
+        let range_end = range
+            .as_ref()
+            .map(|r| range_start + r.get(0).unwrap().end());
+        if let (Some(range), Some(end)) = (&range, range_end) {
+            if bare_hour(&range[2]) && bare_hour(&range[4]) && COUNT.is_match(&lower[end..]) {
+                continue;
+            }
+        }
+        let prefix = &text[previous_end..prefix_end];
         remaining.push_str(prefix);
         remaining.push(';');
-        previous_end = header.end();
-        let intro = m.get(2).unwrap();
-        let Some(range) = RANGE.captures(&lower[intro.start()..]) else {
+        if !exclusion {
+            remaining.push_str(&text[words.clone()]);
+            remaining.push(';');
+        }
+        // Skip a malformed interval's first word so it cannot be read again.
+        previous_end = resume.or(range_end).unwrap_or_else(|| {
+            range_start
+                + lower[range_start..]
+                    .find(char::is_whitespace)
+                    .unwrap_or(lower.len() - range_start)
+        });
+        at = previous_end;
+        let (Some(range), Some(range_end)) = (range, range_end) else {
             continue;
         };
-        previous_end = intro.start() + range.get(0).unwrap().end();
-        if (intro.as_str() == "between") != (&range[2] == "and")
+        let between = range.get(1).is_some_and(|word| word.as_str() == "between");
+        let mismatched = match &range[3] {
+            "and" => !between,
+            "to" => between,
+            _ => false,
+        };
+        if mismatched
             || blocks.len() == PreferencesDraft::MAX_BLOCKS
-            || !ends_clock(&lower[previous_end..])
+            || !ends_clock(&lower[range_end..])
         {
             continue;
         }
-        let Some((start, end)) = block_range(&range[1], &range[3]) else {
+        let Some((start, end)) = block_range(&range[2], &range[4], band) else {
             continue;
         };
+        let label = if exclusion {
+            None
+        } else {
+            label_before(&text[words]).or_else(|| {
+                label_before(
+                    prefix
+                        .rsplit([',', ';', '.', '\n'])
+                        .next()
+                        .unwrap_or_default(),
+                )
+            })
+        };
         blocks.push(DraftBlock {
-            label: label_before(
-                prefix
-                    .rsplit([',', ';', '.', '\n'])
-                    .next()
-                    .unwrap_or_default(),
-            ),
-            days: weekdays(&m[1]),
+            label: label.unwrap_or_else(|| "Blocked time".into()),
+            days: weekdays(&m[2]),
             start: clock_string(start),
             end: clock_string(end),
         });
@@ -1090,23 +1520,25 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
     (remaining, blocks)
 }
 
-fn label_before(window: &str) -> String {
-    let skip = ["on", "the", "a", "i", "have", "my"];
+fn label_before(window: &str) -> Option<String> {
+    let skip = [
+        "on", "every", "each", "the", "a", "i", "i'm", "i’m", "im", "am", "is", "are", "have",
+        "my", "usually", "always",
+    ];
     let kept: Vec<&str> = window
         .split_whitespace()
         .rev()
         .take_while(|w| !w.eq_ignore_ascii_case("and"))
-        .take(4)
         .filter(|w| {
             !skip.contains(&w.to_ascii_lowercase().as_str()) && DraftWeekday::parse(w).is_none()
         })
+        .skip_while(|w| {
+            ["at", "about", "around", "roughly"].contains(&w.to_ascii_lowercase().as_str())
+        })
+        .take(4)
         .collect();
     let label = kept.into_iter().rev().collect::<Vec<_>>().join(" ");
-    if label.is_empty() {
-        "Blocked time".into()
-    } else {
-        label
-    }
+    (!label.is_empty()).then_some(label)
 }
 
 /// Whether a description can be read by the on-device model. The survey still works either way.
