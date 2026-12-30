@@ -247,6 +247,13 @@ fn picker(title: &str) -> (gtk::Box, gtk::DropDown) {
     let label = heading_label(title);
     let choices = gtk::DropDown::from_strings(&[]);
     choices.set_hexpand(true);
+    // Search needs this expression. Setting it resets both factories, so it
+    // must come before them.
+    choices.set_expression(Some(gtk::PropertyExpression::new(
+        gtk::StringObject::static_type(),
+        None::<gtk::Expression>,
+        "string",
+    )));
     // GTK's default item never wraps or ellipsizes, so a long program title
     // would set the minimum width of the whole dialog.
     choices.set_factory(Some(&title_factory(|label| {
@@ -330,11 +337,6 @@ impl Setup {
         content.append(&years);
         let (programs, program) = picker("Program");
         program.set_sensitive(false);
-        program.set_expression(Some(gtk::PropertyExpression::new(
-            gtk::StringObject::static_type(),
-            None::<gtk::Expression>,
-            "string",
-        )));
         program.set_enable_search(true);
         program.set_search_match_mode(gtk::StringFilterMatchMode::Substring);
         content.append(&programs);
