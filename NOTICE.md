@@ -60,15 +60,17 @@ affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University
 Course, section, seat and instructor information is retrieved from Northeastern
 University's public class search (<https://nubanner.neu.edu/StudentRegistrationSsb>),
 the same source SearchNEU uses. Course titles, descriptions and other catalog content are
-© Northeastern University. Linux ships the Fall 2026 and Spring 2027 snapshots from
-`data/catalog`. The original Fall 2026 snapshot was generated on 2026-10-03 with
-`Tools/build-catalog-snapshot.sh`. It includes the instructor names and the
-`northeastern.edu` and `neu.edu` addresses (including their subdomains) that
-Northeastern publishes in its class search. Any other address Banner had stored
-in those fields was removed from the bundled snapshot. This data belongs to Northeastern
-University and is **not** covered by this project's AGPL license grant. "Northeastern
-University" and "NUpath" are used only descriptively; no Northeastern logos or other marks
-are included.
+© Northeastern University. This data is **not** covered by this project's AGPL license
+grant. The app uses "Northeastern University" and "NUpath" only descriptively and
+includes no Northeastern logos or other marks.
+
+The original Swift project generated its Fall 2026 snapshot on 2026-10-03 with
+`Tools/build-catalog-snapshot.sh`.
+
+Linux ships the Fall 2026 and Spring 2027 snapshots from `data/catalog`. They include
+public instructor names and retain instructor email addresses only when the ASCII domain
+matches `northeastern.edu` or `neu.edu` exactly, ignoring ASCII case. Subdomains,
+trailing dots and whitespace are rejected.
 
 SearchNEU's separate cache repository (`sandboxnu/searchneu-cache`) was **not** used or
 redistributed, because it does not carry a license.
@@ -80,12 +82,13 @@ of it is bundled with the app, and it is shown only to the user who looked it up
 
 ### Degree audit plans
 
-The degree plan importer reads, and the exporter reproduces, the text layout of the PDF that
-Northeastern's degree audit planner creates with *View Plan* (header fields, “Completed
-Courses”, semester headings and course lines, on A4 pages in Helvetica). The layout was
-reimplemented from a sample export; no code, templates or other material from the degree
-audit system are included, and the PDF library that system uses is not used here (exports
-are drawn with Apple's UIKit). Imported plans stay on the device.
+Term Organize reads and writes the layout of Northeastern's *View Plan* PDF. The layout
+was reimplemented from a sample export without including any code or templates from
+the degree audit system.
+
+Linux processes PDFs locally. It uses `pdftotext` for import and writes PDFs in Rust.
+If you enable folder sync, the app also writes degree plans to the folder you choose.
+It omits the student name and ID fields from the synced copy.
 
 ## Software in the original Apple app
 
@@ -103,7 +106,7 @@ The GNOME build in this tree (`crates/core`, `crates/app`) is a further modifica
 Swift sources above, released under the same AGPL-3.0-only terms. Search, schedule generation,
 degree audit, NUpath matching, requisite parsing, and seat comparison follow those Swift
 files, which themselves follow SearchNEU where the table says so. The window uses GTK 4 and
-libadwaita. iCloud is a folder of JSON. Spotlight is a GNOME Shell search provider. Schedule
+libadwaita. Folder sync uses a JSON file. The app provides GNOME Shell search. Schedule
 descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sent to a model.
 
 The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library in
