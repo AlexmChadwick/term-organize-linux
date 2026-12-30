@@ -3733,7 +3733,7 @@ fn remove_degree_course(shell: &Rc<RefCell<Shell>>, id: Uuid) {
         for term in &mut plan.terms {
             term.courses.retain(|course| course.id != id);
         }
-        plan.updated_at = Some(now_secs().to_string());
+        plan.mark_updated(now_secs());
         persist(&mut state);
     }
     refresh(shell);

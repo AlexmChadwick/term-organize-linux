@@ -310,12 +310,7 @@ pub fn schedule_suggestions(
     index: Option<&CatalogIndex>,
 ) -> Vec<ScheduleSuggestion> {
     let target = month_index_of(term);
-    let mut plans: Vec<&DegreePlan> = degree_plans.iter().collect();
-    plans.sort_by(|a, b| {
-        let ap = if a.is_primary { 0 } else { 1 };
-        let bp = if b.is_primary { 0 } else { 1 };
-        ap.cmp(&bp).then(b.updated_at.cmp(&a.updated_at))
-    });
+    let plans = degree_plan_sources(degree_plans);
     let mut exact = vec![];
     let mut closest = vec![];
     for plan in plans {
@@ -451,13 +446,24 @@ fn split_offered(
     (offered, unavailable)
 }
 
+/// Plans store ISO 8601 dates. Older app edits stored Unix seconds as text.
+fn updated_instant(plan: &DegreePlan) -> f64 {
+    plan.updated_at
+        .as_deref()
+        .and_then(|text| {
+            let unix = text.trim().parse().ok().filter(|v: &f64| v.is_finite());
+            unix.or_else(|| crate::sync::iso8601_to_unix(text))
+        })
+        .unwrap_or(f64::NEG_INFINITY)
+}
+
 /// Put the primary plan first, then the most recently updated alternatives.
 pub fn degree_plan_sources(plans: &[DegreePlan]) -> Vec<&DegreePlan> {
     let mut sources: Vec<_> = plans.iter().collect();
     sources.sort_by(|a, b| {
         b.is_primary
             .cmp(&a.is_primary)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| updated_instant(b).total_cmp(&updated_instant(a)))
     });
     sources
 }
@@ -568,6 +574,9 @@ fn draft_credits(
         return stored.unwrap_or(4.0);
     };
     let (low, high) = (low.min(high), low.max(high));
+    if let Some(valid) = stored.filter(|v| (low..=high).contains(v)) {
+        return valid;
+    }
     let value = stored
         .or_else(|| default.filter(|v| (low..=high).contains(v)))
         .unwrap_or(low);
@@ -628,7 +637,7 @@ pub fn new_degree_plan_draft_at<'a>(
             if let Some(id) = match_degree_row(&draft, position, &row.key, pin, &claimed) {
                 claimed.insert(id);
                 if let Some(pin) = pin {
-                    fill_open_crn(&mut draft, position, id, pin.to_string());
+                    fill_open_crn(&mut draft, position, id, pin, course, section);
                 }
                 if row.credits.is_some() {
                     set_degree_row_credits(&mut draft, id, credits);
@@ -1041,10 +1050,21 @@ pub fn clamp_saved_credits(data: &mut UserData, courses: &[Course]) {
     }
 }
 
-fn fill_open_crn(draft: &mut DegreePlan, position: usize, id: Uuid, pin: String) {
+/// Pin an open planned row and bring its credits into the section's range.
+fn fill_open_crn(
+    draft: &mut DegreePlan,
+    position: usize,
+    id: Uuid,
+    pin: &str,
+    course: Option<&Course>,
+    section: Option<&CourseSection>,
+) {
     for row in &mut draft.terms[position].courses {
         if row.id == id && chosen_crn(row.crn.as_deref()).is_none() {
-            row.crn = Some(pin);
+            row.crn = Some(pin.to_string());
+            if section.is_some() {
+                row.credits = draft_credits(Some(row.credits), course, section);
+            }
             return;
         }
     }

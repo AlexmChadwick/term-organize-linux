@@ -229,3 +229,107 @@ fn importing_multiple_terms_keeps_one_primary_in_each() {
     assert_eq!(draft.terms[0].courses.len(), 1);
     assert_eq!(draft.terms[1].courses.len(), 1);
 }
+
+#[test]
+fn older_saves_regain_a_primary_in_each_term() {
+    let mut plans = vec![
+        primary("202710"),
+        primary("202730"),
+        primary("202740"),
+        primary("202740"),
+        primary("202740"),
+    ];
+    // The previous store cleared every flag after the first. The user then chose a later summer one.
+    plans[1].is_primary = false;
+    plans[2].is_primary = false;
+    let ids: Vec<_> = plans.iter().map(|p| p.id).collect();
+    let dir = std::env::temp_dir().join(format!("old-primary-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = UserData {
+        plans,
+        ..Default::default()
+    };
+    std::fs::write(dir.join("user.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+    let loaded = store::load_user_checked(&dir).unwrap();
+    store::save_user(&dir, &loaded).unwrap();
+    let reloaded = store::load_user_checked(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for data in [&loaded, &reloaded] {
+        let kept: Vec<_> = data.plans.iter().filter(|p| p.is_primary).collect();
+        assert_eq!(
+            kept.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [ids[0], ids[1], ids[3]]
+        );
+    }
+    let (_, fall_end) = approximate_window("202710").unwrap();
+    let draft = new_degree_plan_draft_at("Plan", None, &reloaded.plans, fall_end + 1.0, |_| None);
+    let names: Vec<_> = draft.terms.iter().map(|t| t.name()).collect();
+    assert_eq!(names, ["Spring 2027", "Summer Session A 2027"]);
+    assert!(draft.terms.iter().all(|t| t.courses.len() == 1));
+}
+
+#[test]
+fn filling_an_open_row_keeps_credits_in_the_section_range() {
+    let index = catalog();
+    let mut plan = primary("202730");
+    plan.selected_crns = vec!["11111".into()];
+    let fill = |plan: &SchedulePlan, credits: f64| {
+        let row = DegreePlanCourse::catalog(plan.courses[0].key.clone(), "Seminar", credits);
+        let mut done = row.clone();
+        done.id = Uuid::new_v4();
+        let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+        term.courses.push(row);
+        let source = DegreePlan {
+            completed: vec![done],
+            terms: vec![term],
+            ..Default::default()
+        };
+        let before = source.clone();
+        let draft = new_degree_plan_draft_at(
+            "Plan",
+            Some(&source),
+            std::slice::from_ref(plan),
+            0.0,
+            |_| Some(&index),
+        );
+        assert_eq!(source, before);
+        assert_eq!(draft.completed_credits(), credits);
+        assert_eq!(draft.completed[0].crn, None);
+        assert_eq!(draft.terms[0].courses.len(), 1);
+        assert_eq!(draft.terms[0].courses[0].crn.as_deref(), Some("11111"));
+        draft.terms[0].credits()
+    };
+    assert_eq!(fill(&plan, 4.0), 2.0);
+    assert_eq!(fill(&plan, 1.0), 1.0);
+    assert_eq!(fill(&plan, 1.5), 1.5);
+    plan.courses[0].credits = Some(1.0);
+    assert_eq!(fill(&plan, 4.0), 1.0);
+}
+
+#[test]
+fn latest_plan_compares_iso_and_unix_dates() {
+    let plan = |date: Option<&str>| DegreePlan {
+        updated_at: date.map(str::to_string),
+        ..Default::default()
+    };
+    let mut plans = [
+        plan(None),
+        plan(Some("2026-02-30T00:00:00Z")),
+        plan(Some("2026-03-00")),
+        plan(Some("2025-06-01T00:00:00Z")),
+        // 2026-01-01 as older app versions wrote it.
+        plan(Some("1767225600.25")),
+        plan(Some("2026-02-01T00:00:00Z")),
+    ];
+    let order = |plans: &[DegreePlan]| -> Vec<Uuid> {
+        degree_plan_sources(plans).iter().map(|p| p.id).collect()
+    };
+    let ids: Vec<_> = plans.iter().map(|p| p.id).collect();
+    assert_eq!(
+        order(&plans),
+        [ids[5], ids[4], ids[3], ids[0], ids[1], ids[2]]
+    );
+    plans[3].mark_updated(1_772_323_200.0);
+    assert_eq!(plans[3].updated_at.as_deref(), Some("2026-03-01T00:00:00Z"));
+    assert_eq!(order(&plans)[0], ids[3]);
+}
