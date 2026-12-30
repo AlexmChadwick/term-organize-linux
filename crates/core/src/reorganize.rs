@@ -10,7 +10,7 @@
 
 use crate::index::CatalogIndex;
 use crate::model::{
-    CourseKey, DegreePlan, DegreePlanCourse, PlanSeason, Requisite, ScheduleFilters,
+    CourseKey, CourseSection, DegreePlan, DegreePlanCourse, PlanSeason, Requisite, ScheduleFilters,
     SchedulePreferences, Term,
 };
 use crate::offering;
@@ -18,7 +18,7 @@ use crate::schedule::{self, Limits, ScheduleCourseInput, ScheduleSort};
 use std::collections::BTreeMap;
 
 const MAX_MOVES: usize = 32;
-pub const NOTE: &str = "Courses move only among terms already on the plan. A destination needs a confirmed section in its own catalog. Terms without a matching catalog stay unchanged. This whole-plan pass is separate from the one-semester reorder. A pinned course moves only when the destination catalog has the same CRN. Otherwise it stays and is unresolved.";
+pub const NOTE: &str = "Courses move only among terms already on the plan. A destination needs a confirmed section in its own catalog. Terms without a matching catalog stay unchanged. This whole-plan pass is separate from the one-semester reorder. A pinned course needs its own CRN listed for that course in its term. If the CRN is missing there, or the course has to move, it goes only to a term whose catalog lists the same CRN. Otherwise it stays and is unresolved.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTerm {
@@ -306,14 +306,16 @@ fn move_unoffered(
         let mut course_index = 0;
         while course_index < terms[index].courses.len() && moves.len() < MAX_MOVES {
             let key = course_key(&terms[index].courses[course_index]);
-            if !source.sections_for(&key).is_empty() {
+            let crn =
+                crate::planlogic::chosen_crn(terms[index].courses[course_index].crn.as_deref());
+            if offers(source, &key, crn) {
                 course_index += 1;
                 continue;
             }
-            let reason = format!(
-                "{} {} has no sections in {}.",
-                key.subject, key.number, terms[index].label
-            );
+            let reason = match crn {
+                Some(crn) => format!("{} does not list CRN {crn} for {key}.", terms[index].label),
+                None => format!("{key} has no sections in {}.", terms[index].label),
+            };
             if let Err(blocked) = relocate(terms, catalogs, index, course_index, &reason, moves) {
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
@@ -404,17 +406,35 @@ fn first_crn_clash(
     None
 }
 
+/// The section with this CRN, only if it belongs to this course.
+fn pinned_section<'a>(
+    catalog: &'a CatalogIndex,
+    key: &CourseKey,
+    crn: &str,
+) -> Option<&'a CourseSection> {
+    catalog
+        .section_crn(crn)
+        .filter(|section| section.course_key() == *key)
+}
+
+/// A chosen CRN must be one of the course's own sections. Without one, any
+/// section of the course will do.
+fn offers(catalog: &CatalogIndex, key: &CourseKey, crn: Option<&str>) -> bool {
+    match crn {
+        Some(crn) => pinned_section(catalog, key, crn).is_some(),
+        None => !catalog.sections_for(key).is_empty(),
+    }
+}
+
 fn sections_conflict(catalog: &CatalogIndex, left: &SlotCourse, right: &SlotCourse) -> bool {
-    let (Some(left_crn), Some(right_crn)) = (left.crn.as_deref(), right.crn.as_deref()) else {
-        return false;
+    let section = |course: &SlotCourse| {
+        let crn = crate::planlogic::chosen_crn(course.crn.as_deref())?;
+        pinned_section(catalog, &course_key(course), crn)
     };
-    let (Some(left_section), Some(right_section)) = (
-        catalog.section_crn(left_crn),
-        catalog.section_crn(right_crn),
-    ) else {
-        return false;
-    };
-    left_section.conflicts_with(right_section)
+    match (section(left), section(right)) {
+        (Some(left), Some(right)) => left.conflicts_with(right),
+        _ => false,
+    }
 }
 
 fn first_generated_clash(
@@ -496,17 +516,6 @@ fn relocate(
     let key = course_key(&course);
     let incoming = course.crn.as_deref();
     let dest = destination(terms, catalogs, from, &key, incoming)?;
-    if crate::planlogic::chosen_crn(incoming).is_some()
-        && crn_for_destination(&course, &key, &terms[dest], catalogs).is_none()
-    {
-        return Err(format!(
-            "{} {} stays pinned to CRN {} because {} does not offer that section.",
-            key.subject,
-            key.number,
-            incoming.unwrap_or("").trim(),
-            terms[dest].label
-        ));
-    }
     terms[from].courses.remove(course_index);
     terms[dest].courses.push(course);
     moves.push(CourseMove {
@@ -527,12 +536,13 @@ fn destination(
     incoming: Option<&str>,
 ) -> Result<usize, String> {
     let origin = terms[from].sort;
+    let pinned = crate::planlogic::chosen_crn(incoming);
     let mut candidates: Vec<usize> = (0..terms.len())
         .filter(|&index| {
             index != from
                 && terms[index]
                     .exact
-                    .is_some_and(|i| !catalogs[i].sections_for(key).is_empty())
+                    .is_some_and(|i| offers(&catalogs[i], key, pinned))
         })
         .collect();
     candidates.sort_by_key(|index| {
@@ -559,10 +569,23 @@ fn destination(
         return Ok(index);
     }
     Err(blocked.unwrap_or_else(|| {
-        format!(
-            "{} {} stays in {} because no other eligible term on the plan has a confirmed section.",
-            key.subject, key.number, terms[from].label
-        )
+        let label = &terms[from].label;
+        let Some(crn) = pinned else {
+            return format!(
+                "{key} stays in {label} because no other eligible term on the plan has a confirmed section."
+            );
+        };
+        let stays = format!(
+            "{key} stays pinned to CRN {crn} in {label} because no other eligible term on the plan lists that section."
+        );
+        let listed = terms[from]
+            .exact
+            .is_some_and(|i| offers(&catalogs[i], key, pinned));
+        if listed {
+            stays
+        } else {
+            format!("{label} does not list CRN {crn} for {key}. {stays}")
+        }
     }))
 }
 
@@ -689,22 +712,6 @@ fn known_prereq<'a>(
         }
     }
     None
-}
-
-fn crn_for_destination(
-    course: &SlotCourse,
-    key: &CourseKey,
-    dest: &WorkTerm,
-    catalogs: &[CatalogIndex],
-) -> Option<String> {
-    let crn = course.crn.clone()?;
-    let index = dest.exact.map(|index| &catalogs[index])?;
-    let section = index.section_crn(&crn)?;
-    if section.course_key() == *key {
-        Some(crn)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -1148,6 +1155,84 @@ mod tests {
                     crn: Some((*crn).into()),
                 })
                 .collect(),
+        }
+    }
+
+    /// Fall offers CS 2510 as 10002. Spring offers it as 20002.
+    fn pinned_catalogs() -> [CatalogIndex; 2] {
+        [
+            catalog(
+                "202710",
+                "Fall 2026",
+                &[
+                    ("CS", "2500", "10001", 540, 600),
+                    ("CS", "2510", "10002", 570, 630),
+                ],
+            ),
+            catalog(
+                "202730",
+                "Spring 2027",
+                &[
+                    ("CS", "2500", "20001", 540, 600),
+                    ("CS", "2510", "20002", 540, 600),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_pin_from_another_term_moves_even_when_the_source_has_other_sections() {
+        let result = reorganize(
+            &[
+                pinned("Fall 2026", &[("2510", " 20002 ")]),
+                pinned("Spring 2027", &[]),
+            ],
+            &pinned_catalogs(),
+        );
+        assert!(result.unresolved.is_empty());
+        assert!(result.terms[0].courses.is_empty());
+        assert_eq!(result.terms[1].courses[0].crn.as_deref(), Some(" 20002 "));
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.moves[0].to, "Spring 2027");
+        assert_eq!(
+            result.moves[0].reason,
+            "Fall 2026 does not list CRN 20002 for CS 2510."
+        );
+    }
+
+    #[test]
+    fn a_pin_missing_from_every_snapshot_is_unresolved() {
+        // 10001 exists, but it belongs to CS 2500. It must not count for
+        // CS 2510 or be reported as a clash with the CS 2500 row.
+        for crn in ["99999", "10001"] {
+            let plan = [
+                pinned("Fall 2026", &[("2500", "10001"), ("2510", crn)]),
+                pinned("Spring 2027", &[]),
+            ];
+            let result = reorganize(&plan, &pinned_catalogs());
+            assert_eq!(result.terms, plan);
+            assert!(result.moves.is_empty());
+            assert_eq!(result.unresolved.len(), 1, "{crn}");
+            assert_eq!(result.unresolved[0].number, "2510");
+            assert_eq!(
+                result.unresolved[0].reason,
+                format!("Fall 2026 does not list CRN {crn} for CS 2510. CS 2510 stays pinned to CRN {crn} in Fall 2026 because no other eligible term on the plan lists that section.")
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_stays_in_a_listed_term_or_one_without_a_snapshot() {
+        for (term, crn) in [
+            ("Fall 2026", "10002"),
+            ("TBD", "20002"),
+            ("Fall 2027", "20002"),
+        ] {
+            let plan = [pinned(term, &[("2510", crn)]), pinned("Spring 2027", &[])];
+            let result = reorganize(&plan, &pinned_catalogs());
+            assert_eq!(result.terms, plan);
+            assert!(result.moves.is_empty());
+            assert!(result.unresolved.is_empty());
         }
     }
 

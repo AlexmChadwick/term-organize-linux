@@ -194,7 +194,7 @@ Each section includes the get_course fields plus `subject` and `number`.
 
 Pass `{ "plan_id": "uuid" }` or an inline plan such as `{ "plan": { "terms": [{ "term": "202710", "courses": [{ "subject": "CS", "number": "4805" }] }, { "term": "202730", "courses": [] }] } }`.
 
-This tool runs the whole-plan pass in `crates/core/src/reorganize.rs`. A course can move only to another term already on the plan with at least one section in that term's bundled snapshot. The snapshots cover Fall 2026 (`202710`) and Spring 2027 (`202730`). A Banner code must match exactly. Unrecognized terms such as `TBD` and dates without a snapshot stay unchanged. The pass never uses seasonal estimates. If a move is needed but no eligible destination has a confirmed section, the course stays put and appears in `unresolved`. The separate one-semester reorder can add a semester.
+This tool runs the whole-plan pass in `crates/core/src/reorganize.rs`. A course can move only to another term already on the plan with at least one section in that term's bundled snapshot, or with the chosen CRN when the course has one. The snapshots cover Fall 2026 (`202710`) and Spring 2027 (`202730`). A Banner code must match exactly. Unrecognized terms such as `TBD` and dates without a snapshot stay unchanged. The pass never uses seasonal estimates. If a move is needed but no eligible destination has a confirmed section, the course stays put and appears in `unresolved`. The separate one-semester reorder can add a semester.
 
 A prerequisite on the plan must occur strictly before its dependent. When a course has several pinned sections, the earliest occurrence can satisfy a later course, regardless of the order of the input terms. Each moved row must meet its own prerequisites at the proposed destination. Courses outside the plan may already be completed, transferred, or covered by AP credit, so they do not constrain moves. The MCP pass ignores corequisites. A refused course stays put and appears in `unresolved`.
 
@@ -206,7 +206,7 @@ A prerequisite on the plan must occur strictly before its dependent. When a cour
 }
 ```
 
-A chosen CRN stays on the course. A pinned course moves only when the destination catalog contains that same CRN. Otherwise the course stays in its term and is listed in `unresolved`. An unpinned clash can still move, and that move does not invent a CRN. Two rows that share a subject and number stay separate when their CRNs differ. The shared fixture is `tests/fixtures/mcp-reorganize-fixture.json`.
+A chosen CRN stays on the course. The CRN must be listed for that course in its term's snapshot. Another section of the same course does not count. If the CRN is missing there, or the course has to move, it goes only to a term whose snapshot lists that same CRN for the course. Otherwise the course stays in its term and is listed in `unresolved`. An unpinned clash can still move, and that move does not invent a CRN. Two rows that share a subject and number stay separate when their CRNs differ. The shared fixture is `tests/fixtures/mcp-reorganize-fixture.json`.
 
 ### list_plans
 
