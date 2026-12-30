@@ -1663,7 +1663,7 @@ pub fn petition_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         else {
             return root.upcast();
         };
-        let Some(requirements) = state.requirements.get(&plan.id) else {
+        let Some(requirements) = state.requirements.get(&plan.id).map(|r| &r.rules) else {
             return root.upcast();
         };
         let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
