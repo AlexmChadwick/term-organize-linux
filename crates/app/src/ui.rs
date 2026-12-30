@@ -730,10 +730,15 @@ fn reveal(widget: &gtk::Widget) {
                 }
             });
             if let Some(bounds) = content.and_then(|content| target.compute_bounds(&content)) {
+                // `clamp_page` animates, and a focus change can snap that back to the top.
                 let top = f64::from(bounds.y());
-                scrolled
-                    .vadjustment()
-                    .clamp_page(top, top + f64::from(bounds.height()));
+                let bottom = top + f64::from(bounds.height());
+                let adjustment = scrolled.vadjustment();
+                if top < adjustment.value() {
+                    adjustment.set_value(top);
+                } else if bottom > adjustment.value() + adjustment.page_size() {
+                    adjustment.set_value(bottom - adjustment.page_size());
+                }
             }
             target = current.clone();
         }
