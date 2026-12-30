@@ -304,6 +304,9 @@ impl PreferencesDraft {
         if !is_english(description) {
             return self.clone();
         }
+        self.grounded_in_english(description)
+    }
+    fn grounded_in_english(&self, description: &str) -> Self {
         let text = format!(" {} ", description.to_ascii_lowercase());
         let mentions = |cues: &[&str]| cues.iter().any(|c| text.contains(c));
         let mut copy = self.clone();
@@ -621,7 +624,12 @@ pub fn interpret(text: &str) -> Result<PreferencesDraft, InterpretError> {
         return Err(InterpretError::TooLong);
     }
     let (wishes, blocks) = take_blocks(&weekday_clauses(description));
-    let mut draft = extract(&wishes).grounded(&wishes);
+    let mut draft = extract(&wishes);
+    // Judge the language from the whole description. The words left after
+    // removing weekday limits and commitments can be too few to recognize.
+    if is_english(description) || is_english(&wishes) {
+        draft = draft.grounded_in_english(&wishes);
+    }
     draft.blocked_times = (!blocks.is_empty()).then_some(blocks);
     if draft.is_empty() {
         return Err(InterpretError::NothingFound);
