@@ -1281,8 +1281,10 @@ pub(super) struct DegreeWork {
     pub(super) requested: HashSet<CourseKey>,
 }
 
+type ReadIndexes = dyn Fn(&CatalogIndex) -> Vec<CatalogIndex> + Send + Sync;
+
 pub(super) struct DegreeSources {
-    pub(super) indexes: Arc<dyn Fn(&CatalogIndex) -> Vec<CatalogIndex> + Send + Sync>,
+    pub(super) indexes: Arc<ReadIndexes>,
     pub(super) banner: Arc<dyn AttributeSource + Send + Sync>,
     pub(super) directory: PathBuf,
     /// Held while asking Banner and writing the attribute cache.
