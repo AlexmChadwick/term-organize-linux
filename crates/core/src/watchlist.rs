@@ -5,7 +5,7 @@ use crate::banner::{sections_with_live_seats, LiveSeat};
 use crate::links::section_url;
 use crate::model::*;
 use crate::store::{self, FileStamp};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,8 +100,8 @@ pub enum WatchStatus {
 }
 
 impl WatchStatus {
-    pub fn of(item: &WatchItem, is_missing: bool) -> Self {
-        if is_missing {
+    pub fn of(item: &WatchItem) -> Self {
+        if item.is_missing {
             Self::Missing
         } else if item.last_seats_remaining > 0 {
             Self::Open
@@ -165,8 +165,8 @@ pub fn ago(then: f64, now: f64) -> String {
 
 /// Status line for one watched section. This is the last Banner check stored on
 /// the item, not the seat count frozen in the catalog snapshot.
-pub fn row_line(item: &WatchItem, missing: bool, now: f64) -> String {
-    let status = WatchStatus::of(item, missing);
+pub fn row_line(item: &WatchItem, now: f64) -> String {
+    let status = WatchStatus::of(item);
     let when = match item.last_checked_at {
         Some(then) => ago(then, now),
         None => "not checked".into(),
@@ -195,11 +195,11 @@ pub struct Refresh {
 
 impl Refresh {
     pub fn compare(&self, items: &[WatchItem], checked_at: f64) -> Outcome {
-        apply(items, items, &self.live, checked_at, &mut HashSet::new())
+        apply(items, items, &self.live, checked_at)
     }
 
     /// Fetch first, then decide transitions under the same lock as the write.
-    /// The desktop's missing flags and both readers' baselines advance together.
+    /// Missing status is saved with the check, so every reader sees the same result.
     pub fn commit(
         &self,
         dir: &Path,
@@ -207,24 +207,14 @@ impl Refresh {
         checked_at: f64,
         data: &mut UserData,
         stamp: &mut FileStamp,
-        missing: &mut HashSet<String>,
     ) -> Result<Vec<WatchlistAlert>, String> {
-        let (saved, (alerts, flags)) = store::update_merging(dir, data, stamp, |current| {
-            let mut flags = missing.clone();
-            retain_missing(&mut flags, &data.watchlist, &current.watchlist);
-            let outcome = apply(
-                &current.watchlist,
-                requested,
-                &self.live,
-                checked_at,
-                &mut flags,
-            );
+        let (saved, alerts) = store::update_merging(dir, data, stamp, |current| {
+            let outcome = apply(&current.watchlist, requested, &self.live, checked_at);
             current.watchlist = outcome.items;
-            (outcome.alerts, flags)
+            outcome.alerts
         })?;
         *data = saved.baseline.clone();
         *stamp = saved;
-        *missing = flags;
         Ok(alerts)
     }
 }
@@ -255,10 +245,16 @@ pub fn fetch(
         match lookup(term, &keys) {
             Ok(seats) => {
                 let sections = if term == snapshot_term { snapshot } else { &[] };
-                live.insert(
-                    term.to_owned(),
-                    sections_with_live_seats(sections, &pairs, seats),
-                );
+                let seats = sections_with_live_seats(sections, &pairs, seats);
+                for item in items.iter().filter(|item| item.term_code == term) {
+                    if find_seat(item, &seats).is_some_and(|seat| lost_queue(item, seat)) {
+                        errors.push(format!(
+                            "{term} (Banner omitted the waitlist for CRN {})",
+                            item.crn
+                        ));
+                    }
+                }
+                live.insert(term.to_owned(), seats);
             }
             Err(error) => errors.push(format!("{term} ({error})")),
         }
@@ -276,7 +272,7 @@ pub fn compare(
         .iter()
         .map(|(term, rows)| (term.clone(), rows.iter().map(LiveSeat::from).collect()))
         .collect();
-    apply(items, items, &live, checked_at, &mut HashSet::new())
+    apply(items, items, &live, checked_at)
 }
 
 fn matches_request(item: &WatchItem, requested: &[WatchItem]) -> bool {
@@ -285,24 +281,25 @@ fn matches_request(item: &WatchItem, requested: &[WatchItem]) -> bool {
         .any(|w| w.same_watch(item) && w.last_checked_at == item.last_checked_at)
 }
 
-/// A missing flag describes one check of one watch. An external save can
-/// replace a watch or advance its check while keeping the same term and CRN.
-pub fn retain_missing(flags: &mut HashSet<String>, previous: &[WatchItem], current: &[WatchItem]) {
-    flags.retain(|id| {
-        current
-            .iter()
-            .any(|item| item.id() == *id && matches_request(item, previous))
-    });
+fn find_seat<'a>(item: &WatchItem, seats: &'a [LiveSeat]) -> Option<&'a LiveSeat> {
+    seats
+        .iter()
+        .find(|s| s.crn == item.crn && s.course_key == item.course_key)
+}
+
+/// A queue held this section's seats, and the response says nothing about it.
+/// That is a failed check of the section, not evidence that the queue cleared.
+fn lost_queue(item: &WatchItem, seat: &LiveSeat) -> bool {
+    item.had_queue() && seat.waitlist_count.is_none()
 }
 
 /// Apply a background check to watches still present and unchanged since dispatch.
-/// Keep current notification preferences and missing flags for unchecked watches.
+/// Keep current notification preferences, and leave unchecked watches as they were.
 pub fn apply(
     items: &[WatchItem],
     requested: &[WatchItem],
     live: &HashMap<String, Vec<LiveSeat>>,
     checked_at: f64,
-    missing_watch: &mut HashSet<String>,
 ) -> Outcome {
     let mut next = Vec::new();
     let mut alerts = Vec::new();
@@ -318,18 +315,18 @@ pub fn apply(
             next.push(item.clone());
             continue;
         }
-        missing_watch.remove(&item.id());
-        let found = sections
-            .iter()
-            .find(|s| s.crn == item.crn && s.course_key == item.course_key);
-        let Some(section) = found else {
+        let Some(section) = find_seat(item, sections) else {
             let mut kept = item.clone();
             kept.last_checked_at = Some(checked_at);
-            missing_watch.insert(kept.id());
+            kept.is_missing = true;
             missing.push(kept.id());
             next.push(kept);
             continue;
         };
+        if lost_queue(item, section) {
+            next.push(item.clone());
+            continue;
+        }
         let seats = section.open_seats();
         let wait = section.waitlist_remaining;
         let seat_alert = item.last_seats_remaining <= 0 && seats > 0;
@@ -365,6 +362,10 @@ pub fn apply(
         if let Some(room) = wait {
             updated.last_waitlist_remaining = room;
         }
+        if section.waitlist_count.is_some() {
+            updated.last_waitlist_count = section.waitlist_count;
+        }
+        updated.is_missing = false;
         updated.seat_capacity = section.seat_capacity;
         updated.last_checked_at = Some(checked_at);
         if seat_alert || wait_alert {
@@ -397,8 +398,10 @@ mod tests {
             added_at: 0.0,
             last_seats_remaining: seats,
             last_waitlist_remaining: 0,
+            last_waitlist_count: None,
             seat_capacity: capacity,
             last_checked_at: checked,
+            is_missing: false,
             notify_on_waitlist: false,
             last_notified_at: None,
         }
@@ -407,15 +410,18 @@ mod tests {
     #[test]
     fn row_line_uses_the_last_check_not_an_older_snapshot() {
         assert_eq!(
-            row_line(&item(4, 42, Some(1_000.0)), false, 1_030.0),
+            row_line(&item(4, 42, Some(1_000.0)), 1_030.0),
             "4 of 42 open · just now"
         );
+        assert_eq!(row_line(&item(0, 40, None), 1_000.0), "Full · not checked");
         assert_eq!(
-            row_line(&item(0, 40, None), false, 1_000.0),
-            "Full · not checked"
-        );
-        assert_eq!(
-            row_line(&item(4, 42, Some(1_000.0)), true, 90_000.0),
+            row_line(
+                &WatchItem {
+                    is_missing: true,
+                    ..item(4, 42, Some(1_000.0))
+                },
+                90_000.0
+            ),
             "No longer listed · yesterday"
         );
     }
@@ -428,7 +434,7 @@ mod tests {
             class_type: String::new(),
             seats_remaining: 2,
             seat_capacity: 42,
-            waitlist_count: queued,
+            waitlist_count: Some(queued),
             waitlist_capacity: 10,
             waitlist_remaining: Some(10 - queued),
         }
@@ -442,6 +448,7 @@ mod tests {
             original.watchlist.push(WatchItem {
                 crn: crn.into(),
                 notify_on_waitlist: true,
+                is_missing: true,
                 ..item(0, 42, Some(1.))
             });
         }
@@ -464,24 +471,16 @@ mod tests {
         desktop.create_plan("New plan", "202710");
         store::save_merging(&dir, &desktop, &desktop_stamp).unwrap();
 
-        let mut flags = requested.iter().map(WatchItem::id).collect();
         let alerts = result
-            .commit(
-                &dir,
-                &requested,
-                3.,
-                &mut timer,
-                &mut timer_stamp,
-                &mut flags,
-            )
+            .commit(&dir, &requested, 3., &mut timer, &mut timer_stamp)
             .unwrap();
         assert!(alerts.is_empty());
-        assert!(flags.is_empty());
         assert_eq!(timer.watchlist.len(), 2);
         assert_eq!(timer.watchlist[0], desktop.watchlist[0]);
         let continued = &timer.watchlist[1];
         assert_eq!(continued.crn, "3");
         assert!(!continued.notify_on_waitlist);
+        assert!(!continued.is_missing);
         assert_eq!(continued.last_waitlist_remaining, 7);
         assert_eq!(continued.last_checked_at, Some(3.));
         assert_eq!(continued.last_notified_at, None);
@@ -551,14 +550,7 @@ mod tests {
             let result = fetch(&requested, "", &[], |_, _| Ok(vec![live_seat(0)]));
             barrier.wait();
             let alerts = result
-                .commit(
-                    &dir,
-                    &requested,
-                    time,
-                    &mut data,
-                    &mut stamp,
-                    &mut HashSet::new(),
-                )
+                .commit(&dir, &requested, time, &mut data, &mut stamp)
                 .unwrap();
             (data, alerts)
         };
@@ -632,11 +624,11 @@ mod tests {
 
     #[test]
     fn partial_check_keeps_missing_status_and_isolates_reused_crns() {
-        let first = item(0, 42, Some(1.0));
+        let mut first = item(0, 42, Some(1.0));
+        first.is_missing = true;
         let mut second = first.clone();
         second.term_code = "202730".into();
         second.section_label = "09".into();
-        let mut missing = HashSet::from([first.id(), second.id()]);
         let snapshot = serde_json::from_value(serde_json::json!({
             "crn":"12726","subject":"CS","number":"3000","sectionNumber":"01"
         }))
@@ -650,22 +642,16 @@ mod tests {
             }
         });
         assert_eq!(result.errors, ["202710 (offline)"]);
-        let outcome = apply(&items, &items, &result.live, 2., &mut missing);
+        let outcome = apply(&items, &items, &result.live, 2.);
         assert_eq!(outcome.checked_term_codes, ["202730"]);
         assert_eq!(outcome.items[0], first);
-        assert_eq!(missing, HashSet::from([first.id()]));
+        assert!(!outcome.items[1].is_missing);
         assert_eq!(outcome.alerts.len(), 1);
         assert_eq!(outcome.alerts[0].term_code, second.term_code);
         assert_eq!(outcome.alerts[0].section_name, "Section 09");
         let recovered = fetch(&items, "", &[], |_, _| Ok(vec![live_seat(0)]));
-        let again = apply(
-            &outcome.items,
-            &outcome.items,
-            &recovered.live,
-            3.,
-            &mut missing,
-        );
-        assert!(missing.is_empty());
+        let again = recovered.compare(&outcome.items, 3.);
+        assert!(again.items.iter().all(|item| !item.is_missing));
         assert_eq!(again.alerts.len(), 1);
         assert_eq!(again.alerts[0].term_code, first.term_code);
     }
@@ -679,10 +665,8 @@ mod tests {
         current[1].added_at = 2.;
         current[2].last_checked_at = Some(2.);
         let live = HashMap::from([("202710".to_string(), vec![])]);
-        let mut missing = HashSet::new();
-        let outcome = apply(&current, &requested, &live, 3., &mut missing);
+        let outcome = apply(&current, &requested, &live, 3.);
         assert_eq!(outcome.items, current);
-        assert!(missing.is_empty());
     }
 
     #[test]

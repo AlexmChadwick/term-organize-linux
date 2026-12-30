@@ -292,7 +292,10 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.course_notes.clear();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
-        persist(&mut state);
+        // A read-only window can still browse other terms.
+        if state.load_error.is_none() {
+            persist(&mut state);
+        }
     }
     let terms = known_terms(&shell.borrow().state.borrow().index);
     apply_term_model(shell, &terms, &code);
@@ -1661,8 +1664,7 @@ fn apply_drop(shell: &Rc<RefCell<Shell>>, payload: &str, term_id: Uuid, position
             return false;
         }
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
-        true
+        persist(&mut state)
     };
     if moved {
         refresh(shell);
@@ -1690,7 +1692,9 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
         };
         reorder::apply(suggestion, plan);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
     }
     toast(shell, &suggestion.title);
     refresh(shell);
@@ -2987,6 +2991,106 @@ mod tests {
             Some(plan_a.id)
         );
         assert_eq!(schedule_snapshot(&shell).plan.unwrap().id, plan_a.id);
+
+        // A second click names the course already there and adds nothing.
+        let course = index(a, 4).catalog.courses[0].clone();
+        let before = std::fs::read(dir.join("user.json")).unwrap();
+        let message = insert_course(&mut shell.borrow().state.borrow_mut(), a, &course, None);
+        assert_eq!(
+            message.unwrap(),
+            format!("CS 3000 is already in Fall for term {a}")
+        );
+        assert_eq!(std::fs::read(dir.join("user.json")).unwrap(), before);
+
+        watch_edits_are_undone_while_another_writer_holds_the_lock(&shell, &dir);
+        shell.borrow().window.close();
+        damaged_file_opens_read_only_until_repaired(&app, &dir);
+    }
+
+    fn watch_edits_are_undone_while_another_writer_holds_the_lock(
+        shell: &Rc<RefCell<Shell>>,
+        dir: &std::path::Path,
+    ) {
+        let watches = || shell.borrow().state.borrow().data.watchlist.clone();
+        let on_disk = || store::load_user_checked(dir).unwrap().watchlist;
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        shell.borrow().state.borrow_mut().on_save_error = Some(Rc::new({
+            let errors = errors.clone();
+            move |error| errors.borrow_mut().push(error)
+        }));
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(dir.join("user.json.lock"))
+            .unwrap();
+        let catalog = crate::ui::watch_tests::index("202710", 4).catalog;
+        let add = || watch_section(shell, "202710", &catalog.sections[0], "Example");
+
+        lock.lock().unwrap();
+        add();
+        assert!(watches().is_empty());
+        lock.unlock().unwrap();
+        add();
+        let id = watches()[0].id();
+        set_waitlist(shell, &id, true);
+        assert_eq!(errors.borrow().len(), 1);
+        let watched = watches();
+        assert!(watched[0].notify_on_waitlist);
+        assert_eq!(on_disk(), watched);
+
+        lock.lock().unwrap();
+        set_waitlist(shell, &id, false);
+        assert_eq!(watches(), watched);
+        remove_watch(shell, &id);
+        assert_eq!(watches(), watched);
+        lock.unlock().unwrap();
+        assert_eq!(on_disk(), watched);
+        assert_eq!(errors.borrow().len(), 3);
+        assert!(errors.borrow().iter().all(|e| e.contains("Timed out")));
+
+        remove_watch(shell, &id);
+        assert!(watches().is_empty());
+        assert!(on_disk().is_empty());
+        assert_eq!(errors.borrow().len(), 3);
+    }
+
+    fn damaged_file_opens_read_only_until_repaired(app: &adw::Application, dir: &std::path::Path) {
+        let path = dir.join("user.json");
+        let mut data = store::load_user_checked(dir).unwrap();
+        data.watchlist.push(WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&crate::ui::watch_tests::index("202710", 4).catalog.sections[0])
+        });
+        let mut file = serde_json::to_value(&data).unwrap();
+        let repaired = serde_json::to_vec_pretty(&file).unwrap();
+        file["watchlist"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({}));
+        let damaged = serde_json::to_vec_pretty(&file).unwrap();
+        std::fs::write(&path, &damaged).unwrap();
+
+        let shell = present(app, None, true).unwrap();
+        let shown = || shell.borrow().state.borrow().data.clone();
+        let banner = shell.borrow().recovery.clone();
+        assert!(banner.is_revealed());
+        assert!(banner.title().contains("invalid watchlist"));
+        assert_eq!(shown().plans, data.plans);
+        assert_eq!(shown().watchlist, data.watchlist);
+        let key = CourseKey::parse("CS 3500").unwrap();
+        remove_watch(&shell, &data.watchlist[0].id());
+        save_course(&shell, "202710", &key);
+        // Opening a listed course records a recent, which is skipped here.
+        open_course_window(&shell, &CourseKey::parse("CS 3000").unwrap());
+        assert_eq!(shown().recents, data.recents);
+        assert_eq!(shown().watchlist, data.watchlist);
+        assert_eq!(shown().saved, data.saved);
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+        std::fs::write(&path, repaired).unwrap();
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        assert!(!banner.is_revealed());
+        remove_watch(&shell, &data.watchlist[0].id());
+        assert!(store::load_user_checked(dir).unwrap().watchlist.is_empty());
     }
 
     #[test]

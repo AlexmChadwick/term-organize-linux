@@ -1117,8 +1117,10 @@ fn watchlist_links_sync_and_disclaimer() {
         added_at: 0.0,
         last_seats_remaining: 0,
         last_waitlist_remaining: 0,
+        last_waitlist_count: None,
         seat_capacity: 40,
         last_checked_at: None,
+        is_missing: false,
         notify_on_waitlist: true,
         last_notified_at: None,
     };

@@ -117,8 +117,10 @@ fn watch_item(crn: &str, added_at: f64) -> WatchItem {
         added_at,
         last_seats_remaining: 0,
         last_waitlist_remaining: 2,
+        last_waitlist_count: None,
         seat_capacity: 40,
         last_checked_at: Some(DATE),
+        is_missing: false,
         notify_on_waitlist: false,
         last_notified_at: None,
     }
@@ -265,8 +267,10 @@ fn shell_watch(
         added_at: 0.0,
         last_seats_remaining: seats,
         last_waitlist_remaining: waitlist,
+        last_waitlist_count: None,
         seat_capacity: capacity,
         last_checked_at: None,
+        is_missing: false,
         notify_on_waitlist: notify,
         last_notified_at: None,
     }
@@ -1642,22 +1646,26 @@ fn terms_that_were_not_checked_stay_untouched() {
 #[test]
 fn statuses_describe_the_last_check() {
     let open = shell_watch("12345", 3, 0, 40, false, "202710");
-    assert_eq!(WatchStatus::of(&open, false), WatchStatus::Open);
+    assert_eq!(WatchStatus::of(&open), WatchStatus::Open);
     assert_eq!(WatchStatus::Open.detail(&open), "3 of 40 open");
     assert_eq!(WatchStatus::Open.spoken_detail(&open), "3 of 40 seats open");
     let no_limit = shell_watch("12345", 1, 0, 0, false, "202710");
     assert_eq!(WatchStatus::Open.detail(&no_limit), "1 open");
     assert_eq!(WatchStatus::Open.spoken_detail(&no_limit), "1 seat open");
     let waitlist = shell_watch("12345", 0, 1, 40, false, "202710");
-    assert_eq!(WatchStatus::of(&waitlist, false), WatchStatus::Waitlist);
+    assert_eq!(WatchStatus::of(&waitlist), WatchStatus::Waitlist);
     assert_eq!(
         WatchStatus::Waitlist.detail(&waitlist),
         "Full · 1 waitlist spot open"
     );
     let full = shell_watch("12345", 0, 0, 40, false, "202710");
-    assert_eq!(WatchStatus::of(&full, false), WatchStatus::Full);
+    assert_eq!(WatchStatus::of(&full), WatchStatus::Full);
     assert_eq!(WatchStatus::Full.detail(&full), "Full");
-    assert_eq!(WatchStatus::of(&open, true), WatchStatus::Missing);
+    let missing = WatchItem {
+        is_missing: true,
+        ..open.clone()
+    };
+    assert_eq!(WatchStatus::of(&missing), WatchStatus::Missing);
     assert_eq!(WatchStatus::Missing.detail(&open), "No longer listed");
 }
 

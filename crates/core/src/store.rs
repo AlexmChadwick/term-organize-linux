@@ -105,6 +105,22 @@ pub fn load_stamped_checked(dir: &Path) -> Result<(UserData, FileStamp), String>
     Ok((stamp.baseline.clone(), stamp))
 }
 
+/// Load what the window can show, plus the reason it must not be edited.
+///
+/// A file that fails the strict check still yields every record that decodes.
+/// Saves keep refusing that file, so its original bytes stay in place. The stamp
+/// describes those bytes, so a repaired file is seen as an outside edit.
+pub fn load_readable(dir: &Path) -> (UserData, FileStamp, Option<String>) {
+    match inspect(dir) {
+        Ok(mut disk) => {
+            let error = disk.parse_error.take();
+            let stamp = disk.into_stamp();
+            (stamp.baseline.clone(), stamp, error)
+        }
+        Err(error) => (UserData::default(), FileStamp::empty(), Some(error)),
+    }
+}
+
 pub fn read_stamp(dir: &Path) -> FileStamp {
     inspect(dir)
         .map(DiskFile::into_stamp)
@@ -314,6 +330,8 @@ fn save_merging_locked<T>(
 struct DiskFile {
     hash: String,
     mtime: Option<SystemTime>,
+    /// `None` when there is no file. Only the readable records when
+    /// `parse_error` is set.
     data: Option<UserData>,
     parse_error: Option<String>,
 }
@@ -354,7 +372,10 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
         .and_then(|text| parse_user_text(&path, text));
     let (data, parse_error) = match parsed {
         Ok(data) => (Some(data), None),
-        Err(error) => (None, Some(error)),
+        Err(error) => (
+            Some(import_json(&String::from_utf8_lossy(&bytes))),
+            Some(error),
+        ),
     };
     Ok(DiskFile {
         hash: sha256_hex(&bytes),
@@ -1072,6 +1093,32 @@ mod tests {
         assert!(error.contains("malformed JSON"));
         assert_eq!(fs::read(dir.join("user.json")).unwrap(), b"not json");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_file_yields_its_readable_records_and_keeps_its_bytes() {
+        let dir = temp_dir("readable");
+        let path = dir.join("user.json");
+        let mut data = UserData::default();
+        data.create_plan("Fall", "202710");
+        let mut file = serde_json::to_value(&data).unwrap();
+        file["watchlist"] = serde_json::json!([
+            {"termCode":"202710","crn":"1","courseKey":{"subject":"CS","number":"3000"}},
+            {"termCode":"202710"}
+        ]);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let (shown, stamp, error) = load_readable(&dir);
+        assert!(error.unwrap().contains("invalid watchlist"));
+        assert_eq!(shown.plans, data.plans);
+        assert_eq!(shown.watchlist.len(), 1);
+        assert!(load_user_checked(&dir).is_err());
+        assert!(save_merging(&dir, &shown, &stamp).is_err());
+        assert!(save_user(&dir, &shown).is_err());
+        assert!(fold_external(&dir, &shown, &stamp).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(load_readable(&dir).2.is_none());
     }
 
     #[test]

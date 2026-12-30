@@ -1624,7 +1624,8 @@ pub struct LiveSeat {
     pub seats_remaining: i32,
     /// A queue count alone does not establish how much room remains.
     pub waitlist_remaining: Option<i32>,
-    pub waitlist_count: i32,
+    /// `None` when the response had no waitlist fields.
+    pub waitlist_count: Option<i32>,
     pub waitlist_capacity: i32,
     pub seat_capacity: i32,
 }
@@ -1668,7 +1669,7 @@ fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
 
 impl LiveSeat {
     pub fn open_seats(&self) -> i32 {
-        open_seats(self.seats_remaining, self.waitlist_count)
+        open_seats(self.seats_remaining, self.waitlist_count.unwrap_or(0))
     }
 }
 
@@ -1681,7 +1682,7 @@ impl From<&CourseSection> for LiveSeat {
             class_type: section.class_type.clone(),
             seats_remaining: section.seats_remaining,
             seat_capacity: section.seat_capacity,
-            waitlist_count: section.waitlist_count,
+            waitlist_count: Some(section.waitlist_count),
             waitlist_capacity: section.waitlist_capacity,
             waitlist_remaining: Some(section.waitlist_remaining),
         }
@@ -2284,7 +2285,7 @@ mod tests {
                 seats[0].seat_capacity,
                 seats[0].waitlist_count
             ),
-            (2, 50, 2)
+            (2, 50, Some(2))
         );
         server.join().unwrap();
     }
@@ -2416,6 +2417,87 @@ mod tests {
     }
 
     #[test]
+    fn losing_every_waitlist_field_is_not_a_cleared_queue() {
+        let seats = |fields: &str| {
+            let body = format!(
+                r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2{fields}}}]}}"#
+            );
+            parse_live_seats(&body, "CS", "3000")
+        };
+        let check = |watch: &WatchItem, fields: &str, time: f64| {
+            let items = std::slice::from_ref(watch);
+            let result = watchlist::fetch(items, "", &[], |_, _| seats(fields));
+            (result.errors.clone(), result.compare(items, time))
+        };
+        let complete = r#","waitCapacity":10,"waitCount":3,"waitAvailable":7"#;
+        let mut opted_in = present_watch();
+        opted_in.notify_on_waitlist = true;
+        opted_in.last_waitlist_remaining = 7;
+        // Saved by a version that did not record the queue.
+        opted_in.last_waitlist_count = None;
+        let (errors, outcome) = check(&opted_in, "", 2.);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(outcome.items, [opted_in.clone()]);
+
+        let (errors, outcome) = check(&opted_in, complete, 2.);
+        assert!(errors.is_empty() && outcome.alerts.is_empty());
+        let queued = outcome.items[0].clone();
+        assert_eq!(queued.last_waitlist_count, Some(3));
+        let (errors, outcome) = check(&queued, "", 3.);
+        assert_eq!(errors, ["202710 (Banner omitted the waitlist for CRN 1)"]);
+        assert!(outcome.alerts.is_empty() && outcome.missing_ids.is_empty());
+        assert_eq!(outcome.items, [queued.clone()]);
+        let (_, outcome) = check(&queued, complete, 4.);
+        assert!(outcome.alerts.is_empty());
+
+        // An explicit zero does clear the queue.
+        for fields in [
+            r#","waitCapacity":0"#,
+            r#","waitCount":0"#,
+            r#","waitCapacity":10,"waitCount":0,"waitAvailable":10"#,
+        ] {
+            let (errors, outcome) = check(&queued, fields, 4.);
+            assert!(errors.is_empty());
+            assert_eq!(outcome.alerts.len(), 1);
+            assert_eq!(outcome.alerts[0].kind, watchlist::AlertKind::Seats);
+            // Without a queue, absent waitlist fields do not block a check.
+            let (errors, outcome) = check(&outcome.items[0], "", 5.);
+            assert!(errors.is_empty() && outcome.alerts.is_empty());
+            assert_eq!(outcome.items[0].last_checked_at, Some(5.));
+        }
+        let (errors, outcome) = check(&present_watch(), "", 2.);
+        assert!(errors.is_empty());
+        assert_eq!(outcome.alerts.len(), 1);
+    }
+
+    #[test]
+    fn refresh_without_waitlist_fields_keeps_a_known_queue() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        let rows = course_sections(
+            &serde_json::json!({"data":[{"courseReferenceNumber":"1","subject":"CS",
+                "courseNumber":"3000","seatsAvailable":2}]}),
+            &key,
+        )
+        .unwrap();
+        let mut queued = section_shell("1", 2, 40);
+        queued.waitlist_capacity = 10;
+        queued.waitlist_count = 3;
+        queued.waitlist_remaining = 7;
+        let refresh = |prior: CourseSection| {
+            catalog::make_sections(&rows, &HashMap::from([("1".to_string(), prior)])).remove(0)
+        };
+        let mut kept = refresh(queued.clone());
+        for _ in 0..2 {
+            assert_eq!((kept.waitlist_count, kept.waitlist_remaining), (3, 7));
+            assert!(!kept.is_open());
+            kept = refresh(kept);
+        }
+        // The CRN used to belong to another course.
+        queued.number = "3500".into();
+        assert!(refresh(queued).is_open());
+    }
+
+    #[test]
     fn live_seat_json_reads_the_waitlist_fields() {
         let json = r#"{"success":true,"data":[
             {"courseReferenceNumber":"39766","subject":"INAM","courseNumber":"1925","seatsAvailable":0,"maximumEnrollment":15,"waitCapacity":10,"waitCount":7,"waitAvailable":3},
@@ -2424,11 +2506,11 @@ mod tests {
         let seats = parse_live_seats(json, "INAM", "1925").unwrap();
         assert_eq!(
             (seats[0].waitlist_count, seats[0].waitlist_capacity),
-            (7, 10)
+            (Some(7), 10)
         );
         assert_eq!(
             (seats[1].waitlist_count, seats[1].waitlist_capacity),
-            (0, 0)
+            (None, 0)
         );
     }
 
@@ -2633,7 +2715,7 @@ mod tests {
         let seats = vec![LiveSeat {
             seats_remaining: 4,
             waitlist_remaining: Some(7),
-            waitlist_count: 3,
+            waitlist_count: Some(3),
             waitlist_capacity: 10,
             seat_capacity: 42,
             ..LiveSeat::from(&snapshot[0])
@@ -2644,7 +2726,7 @@ mod tests {
         assert_eq!(updated[0].seats_remaining, 4);
         assert_eq!(updated[0].waitlist_remaining, Some(7));
         assert_eq!(updated[0].seat_capacity, 42);
-        assert_eq!(updated[0].waitlist_count, 3);
+        assert_eq!(updated[0].waitlist_count, Some(3));
         assert_eq!(updated[0].waitlist_capacity, 10);
         assert_eq!(updated[0].open_seats(), 0);
         assert_eq!(updated[0].course_key.subject, "CS");

@@ -126,9 +126,11 @@ pub fn strip_device_fields(plan: &mut DegreePlan) {
 
 pub fn strip_watch_checks(item: &mut WatchItem) {
     item.last_checked_at = None;
+    item.is_missing = false;
     item.last_notified_at = None;
     item.last_seats_remaining = 0;
     item.last_waitlist_remaining = 0;
+    item.last_waitlist_count = None;
 }
 
 pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
@@ -650,8 +652,10 @@ fn tracked_form(item: &WatchItem) -> WatchItem {
     let mut item = item.clone();
     item.last_seats_remaining = 0;
     item.last_waitlist_remaining = 0;
+    item.last_waitlist_count = None;
     item.seat_capacity = 0;
     item.last_checked_at = None;
+    item.is_missing = false;
     item.last_notified_at = None;
     item
 }
@@ -1193,6 +1197,8 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
             if let Some(Entity::WatchItem(local)) = current {
                 item.last_seats_remaining = local.last_seats_remaining;
                 item.last_waitlist_remaining = local.last_waitlist_remaining;
+                item.last_waitlist_count = local.last_waitlist_count;
+                item.is_missing = local.is_missing;
                 item.seat_capacity = local.seat_capacity;
                 item.last_checked_at = local.last_checked_at;
                 item.last_notified_at = local.last_notified_at;

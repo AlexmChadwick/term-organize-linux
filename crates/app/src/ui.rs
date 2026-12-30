@@ -71,11 +71,17 @@ struct State {
     term_labels: Vec<String>,
     /// Unordered pair ids the student turned down, newest last. Same store as the Mac prompt.
     dismissed_pairs: Vec<String>,
-    /// Watch items whose last Banner response did not include the CRN.
-    missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    /// `data` before the edit being saved. A failed save goes back to it.
+    settled: UserData,
+    /// Why `user.json` cannot be edited. The window is read-only while this is set.
+    load_error: Option<String>,
+    /// Tells the window that a save failed and its edit was undone.
+    on_save_error: Option<SaveErrorHook>,
 }
+
+type SaveErrorHook = Rc<dyn Fn(String)>;
 
 /// Which text field should keep the caret after a rebuild.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,6 +109,8 @@ struct Shell {
     state: Rc<RefCell<State>>,
     content: gtk::Box,
     toast: adw::ToastOverlay,
+    /// Shown while `user.json` needs repair.
+    recovery: adw::Banner,
     window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
     title: adw::WindowTitle,
@@ -209,6 +217,9 @@ fn install_actions(app: &adw::Application) {
 fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -> State {
     State {
         index,
+        settled: data.clone(),
+        load_error: None,
+        on_save_error: None,
         data,
         area: 0,
         query: String::new(),
@@ -232,8 +243,31 @@ fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -
         term_codes: vec![],
         term_labels: vec![],
         dismissed_pairs: Vec::new(),
-        missing_watch: HashSet::new(),
         stamp,
+    }
+}
+
+/// Launch upkeep: remember the term, clamp saved credits, and pull the sync folder.
+fn prepare_data(data: &mut UserData, stamp: &mut store::FileStamp, index: &CatalogIndex) {
+    if data.preferences.selected_term_code.is_none() {
+        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
+    }
+    let loaded = data.clone();
+    planlogic::clamp_saved_credits(data, &index.catalog.term.code, &index.catalog.courses);
+    if *data != loaded {
+        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), data, stamp) {
+            *data = saved;
+            *stamp = next;
+        }
+    }
+    pull_folder(data);
+    let before = serde_json::to_string(data).unwrap_or_default();
+    planlogic::clamp_saved_credits(data, &index.catalog.term.code, &index.catalog.courses);
+    if serde_json::to_string(data).unwrap_or_default() != before {
+        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), data, stamp) {
+            *data = saved;
+            *stamp = next;
+        }
     }
 }
 
@@ -259,30 +293,15 @@ fn present(
         window.present();
         return None;
     };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
-    if data.preferences.selected_term_code.is_none() {
-        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
-    }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.term.code, &index.catalog.courses);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    pull_folder(&mut data);
-    let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.term.code, &index.catalog.courses);
-    if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
+    let (mut data, mut stamp, load_error) = store::load_readable(&store::data_dir());
+    // Startup upkeep edits the file. Leave a damaged one alone until it is repaired.
+    if load_error.is_none() {
+        prepare_data(&mut data, &mut stamp, &index);
     }
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
     let mut state = initial_state(index, data, stamp);
+    state.load_error = load_error;
     state.dismissed_pairs = gap::load_dismissed();
     let state = Rc::new(RefCell::new(state));
     load_saved_requirements(&state);
@@ -341,7 +360,11 @@ fn present(
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
+    let recovery = adw::Banner::new("");
+    recovery.set_widget_name("recovery");
+    recovery.set_button_label(Some("Reload"));
     column.append(&header);
+    column.append(&recovery);
     column.append(&split);
     toast.set_child(Some(&column));
 
@@ -361,6 +384,7 @@ fn present(
         state,
         content,
         toast: toast.clone(),
+        recovery: recovery.clone(),
         window: window.clone(),
         split: split.clone(),
         title,
@@ -376,6 +400,11 @@ fn present(
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
     }));
+    install_save_error_hook(&shell);
+    recovery.connect_button_clicked({
+        let shell = shell.clone();
+        move |_| apply_external_file(&shell)
+    });
     gap::install_css();
     gap::install_term_menu(&shell, smoke);
 
@@ -429,14 +458,12 @@ fn present(
             apply_link(&shell, link);
         }
     }
-    if !shell
-        .borrow()
-        .state
-        .borrow()
-        .data
-        .preferences
-        .has_completed_onboarding
-    {
+    let greeted = {
+        let shell_ref = shell.borrow();
+        let state = shell_ref.state.borrow();
+        state.load_error.is_some() || state.data.preferences.has_completed_onboarding
+    };
+    if !greeted {
         greet(&shell);
     }
     install_drop(&shell);
@@ -586,6 +613,7 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
             shell_ref.split.shows_content(),
         )
     };
+    sync_recovery(&shell.borrow());
     let page = build_page(shell);
     fill(&page);
     let shell_ref = shell.borrow();
@@ -1333,7 +1361,9 @@ fn listed_course_page(
         let shell = shell.clone();
         let term = term.to_owned();
         let course = course.clone();
-        move |_| add_listed_course(&shell, &term, &course, None)
+        move |_| {
+            add_listed_course(&shell, &term, &course, None);
+        }
     });
     bar.append(&save);
     bar.append(&add);
@@ -2955,14 +2985,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
 }
 
 fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let (watched, missing) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            Rc::new(state.data.watchlist.clone()),
-            state.missing_watch.clone(),
-        )
-    };
+    let watched = Rc::new(shell.borrow().state.borrow().data.watchlist.clone());
     let now = now_secs();
     let root = page_column("Watchlist", "Seat alerts run while Term Organize is open, and termorganize --seat-watch can run from a timer.");
     let check = gtk::Button::with_label("Check seats");
@@ -2988,7 +3011,7 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     list.set_activate_on_single_click(false);
     for watch in watched.iter() {
         let id = watch.id();
-        let seats = watchlist::row_line(watch, missing.contains(&id), now);
+        let seats = watchlist::row_line(watch, now);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(8);
         row.set_margin_bottom(8);
@@ -3541,7 +3564,7 @@ fn attach_schedule_drop(widget: &impl IsA<gtk::Widget>, shell: &Rc<RefCell<Shell
 }
 
 fn new_schedule(shell: &Rc<RefCell<Shell>>) {
-    let id = {
+    {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         let term = state.index.catalog.term.code.clone();
@@ -3571,10 +3594,10 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
         state.plan = Some(id);
         state.area = 5;
         state.generated.clear();
-        persist(&mut state);
-        id
-    };
-    let _ = id;
+        if !persist(&mut state) {
+            return;
+        }
+    }
     select_area(shell, 5);
     toast(shell, "New schedule");
 }
@@ -3603,7 +3626,8 @@ fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     add_pinned_course(shell, key, None);
 }
 
-fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) {
+/// False when the change could not be saved.
+fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) -> bool {
     let (term, course) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
@@ -3614,77 +3638,98 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
     };
     let Some(course) = course else {
         toast(shell, "That course isn’t in this term");
-        return;
+        return true;
     };
-    add_listed_course(shell, &term, &course, crn);
+    add_listed_course(shell, &term, &course, crn)
 }
 
-fn add_listed_course(shell: &Rc<RefCell<Shell>>, term: &str, course: &Course, crn: Option<&str>) {
+fn add_listed_course(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    course: &Course,
+    crn: Option<&str>,
+) -> bool {
+    let message = insert_course(&mut shell.borrow().state.borrow_mut(), term, course, crn);
+    if let Some(message) = &message {
+        toast(shell, message);
+    }
+    message.is_some()
+}
+
+/// Add the course to the term's plan and save. Returns what happened, or `None`
+/// when the save failed and nothing was added.
+fn insert_course(
+    state: &mut State,
+    term: &str,
+    course: &Course,
+    crn: Option<&str>,
+) -> Option<String> {
     let key = course.key();
     let chosen_credits = course
         .is_variable_credit()
         .then_some(course.default_credits());
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        let id = if let Some(plan) = plan_for_term(&state, term) {
-            plan.id
-        } else {
-            let plan = SchedulePlan {
-                id: Uuid::new_v4(),
-                name: "My schedule".into(),
-                term_code: term.into(),
-                courses: vec![],
-                selected_crns: vec![],
-                filters: ScheduleFilters::default(),
-                preferences: None,
-                favorite_combinations: vec![],
-                is_primary: true,
-                created_at: now_secs(),
-                updated_at: now_secs(),
-            };
-            state.data.add_schedule(plan)
+    let mut already_in = None;
+    let id = if let Some(plan) = plan_for_term(state, term) {
+        plan.id
+    } else {
+        let plan = SchedulePlan {
+            id: Uuid::new_v4(),
+            name: "My schedule".into(),
+            term_code: term.into(),
+            courses: vec![],
+            selected_crns: vec![],
+            filters: ScheduleFilters::default(),
+            preferences: None,
+            favorite_combinations: vec![],
+            is_primary: true,
+            created_at: now_secs(),
+            updated_at: now_secs(),
         };
-        if let Some(plan) = state
-            .data
-            .plans
-            .iter_mut()
-            .find(|p| p.id == id && p.term_code == term)
-        {
-            let existing = plan
-                .courses
-                .iter()
-                .filter(|course| course.key == key)
-                .map(|course| course.pinned_crn.as_deref())
-                .collect::<Vec<_>>();
-            if planlogic::repeated_course_allowed(existing, crn) {
-                let color = plan.next_color_index();
-                let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
-                plan.courses.push(PlanCourse {
-                    id: uuid::Uuid::new_v4(),
-                    key: key.clone(),
-                    is_required: true,
-                    excluded_crns: HashSet::new(),
-                    color_index: color,
-                    pinned_crn: pin.clone(),
-                    degree_row_id: None,
-                    credits: chosen_credits,
-                });
-                if let Some(pin) = pin {
-                    if !plan.selected_crns.iter().any(|item| item == &pin) {
-                        plan.selected_crns.push(pin);
-                    }
+        state.data.add_schedule(plan)
+    };
+    if let Some(plan) = state
+        .data
+        .plans
+        .iter_mut()
+        .find(|p| p.id == id && p.term_code == term)
+    {
+        let existing = plan
+            .courses
+            .iter()
+            .filter(|course| course.key == key)
+            .map(|course| course.pinned_crn.as_deref())
+            .collect::<Vec<_>>();
+        if planlogic::repeated_course_allowed(existing, crn) {
+            let color = plan.next_color_index();
+            let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
+            plan.courses.push(PlanCourse {
+                id: uuid::Uuid::new_v4(),
+                key: key.clone(),
+                is_required: true,
+                excluded_crns: HashSet::new(),
+                color_index: color,
+                pinned_crn: pin.clone(),
+                degree_row_id: None,
+                credits: chosen_credits,
+            });
+            if let Some(pin) = pin {
+                if !plan.selected_crns.iter().any(|item| item == &pin) {
+                    plan.selected_crns.push(pin);
                 }
-                plan.updated_at = now_secs();
             }
+            plan.updated_at = now_secs();
+        } else {
+            already_in = Some(plan.name.clone());
         }
-        if state.index.catalog.term.code == term {
-            state.plan = Some(id);
-            state.generated.clear();
-        }
-        persist(&mut state);
     }
-    toast(shell, &format!("Added {key} to term {term}"));
+    if state.index.catalog.term.code == term {
+        state.plan = Some(id);
+        state.generated.clear();
+    }
+    if let Some(plan) = already_in {
+        return Some(format!("{key} is already in {plan} for term {term}"));
+    }
+    persist(state).then(|| format!("Added {key} to term {term}"))
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -3848,7 +3893,9 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                         note = prefs.summary_parts().join(" · ");
                         plan.preferences = Some(prefs);
                         plan.updated_at = now_secs();
-                        persist(&mut state);
+                        if !persist(&mut state) {
+                            return;
+                        }
                     }
                 } else {
                     note = "Make a schedule first".into();
@@ -4036,7 +4083,9 @@ fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
         repeat
     };
     if let Some(message) = repeat {
@@ -4103,7 +4152,9 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
         n
     };
     toast(
@@ -4137,7 +4188,9 @@ fn autofill_schedule(shell: &Rc<RefCell<Shell>>) {
     }
     for (offset, key) in keys.0.iter().enumerate() {
         let crn = keys.1.get(offset).and_then(|crn| crn.as_deref());
-        add_pinned_course(shell, key, crn);
+        if !add_pinned_course(shell, key, crn) {
+            break;
+        }
     }
     refresh(shell);
 }
@@ -4225,7 +4278,9 @@ fn import_degree(shell: &Rc<RefCell<Shell>>) {
                 let id = state.data.add_degree_plan(plan);
                 state.degree = Some(id);
                 state.area = 6;
-                persist(&mut state);
+                if !persist(&mut state) {
+                    return;
+                }
                 drop(state);
                 drop(shell_ref);
                 select_area(&shell, 6);
@@ -4278,7 +4333,9 @@ fn save_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
                 key: key.clone(),
                 saved_at: now_secs(),
             });
-            persist(&mut state);
+            if !persist(&mut state) {
+                return;
+            }
         }
     }
     toast(shell, "Saved");
@@ -4287,6 +4344,9 @@ fn save_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
 fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     let shell = shell.borrow();
     let mut state = shell.state.borrow_mut();
+    if state.load_error.is_some() {
+        return;
+    }
     let term = state.index.catalog.term.code.clone();
     state
         .data
@@ -4341,7 +4401,9 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, term: &str, section: &CourseSection
             added_at: now_secs(),
             ..WatchItem::seed(section)
         });
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
     }
     toast(shell, "Watching that section");
 }
@@ -4360,7 +4422,6 @@ fn remove_watch(shell: &Rc<RefCell<Shell>>, id: &str) {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         state.data.remove_watch(id);
-        state.missing_watch.remove(id);
         persist(&mut state);
     }
     refresh(shell);
@@ -4714,8 +4775,10 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.replace_data(imported);
-            persist(&mut state);
+            state.data = imported;
+            if !persist(&mut state) {
+                return;
+            }
         }
         refresh(&shell);
         toast(&shell, "Data imported");
@@ -4736,7 +4799,7 @@ fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
         let due = {
             let shell_ref = shell.borrow();
             let state = shell_ref.state.borrow();
-            if !state.data.preferences.auto_refresh_seats {
+            if state.load_error.is_some() || !state.data.preferences.auto_refresh_seats {
                 return glib::ControlFlow::Continue;
             }
             state
@@ -4760,6 +4823,11 @@ fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
 fn check_seats(shell: &Rc<RefCell<Shell>>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
+    // The result could not be saved, so do not ask Banner for it.
+    if shell.borrow().state.borrow().load_error.is_some() {
+        toast(shell, READ_ONLY_NOTICE);
+        return;
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -4818,7 +4886,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
             if !result.errors.is_empty() {
                 toast(
                     &shell,
-                    &format!("Some terms could not be checked ({message})."),
+                    &format!("Some seats could not be checked: {message}."),
                 );
             }
             for alert in alerts {
@@ -4871,44 +4939,97 @@ fn commit_seat_check(
     watched: &[WatchItem],
     result: &watchlist::Refresh,
 ) -> Result<Vec<watchlist::WatchlistAlert>, String> {
-    let alerts = result.commit(
-        dir,
-        watched,
-        now_secs(),
-        &mut state.data,
-        &mut state.stamp,
-        &mut state.missing_watch,
-    )?;
+    let alerts = result.commit(dir, watched, now_secs(), &mut state.data, &mut state.stamp)?;
+    state.settled = state.data.clone();
     sync_folder(&state.data);
     Ok(alerts)
 }
 
 impl State {
-    fn replace_data(&mut self, data: UserData) {
-        watchlist::retain_missing(
-            &mut self.missing_watch,
-            &self.data.watchlist,
-            &data.watchlist,
-        );
+    /// Take data that matches the file on disk.
+    fn adopt(&mut self, data: UserData, stamp: store::FileStamp) {
+        self.settled = data.clone();
         self.data = data;
+        self.stamp = stamp;
+        self.load_error = None;
     }
 
     fn reload_user_file(&mut self, dir: &std::path::Path) -> Result<bool, String> {
+        if self.load_error.is_some() {
+            // Nothing was edited while read-only, so there is nothing to merge.
+            let (data, stamp, error) = store::load_readable(dir);
+            self.adopt(data, stamp);
+            self.load_error = error;
+            return Ok(true);
+        }
         let Some((data, stamp)) = store::fold_external(dir, &self.data, &self.stamp)? else {
             return Ok(false);
         };
-        self.replace_data(data);
-        self.stamp = stamp;
+        self.adopt(data, stamp);
         Ok(true)
     }
 }
 
-fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.replace_data(data);
-        state.stamp = stamp;
-        sync_folder(&state.data);
+/// Save the edit just made to `state.data`. When that fails, undo the edit and
+/// report it, so the window never keeps a change that is not on disk.
+fn persist(state: &mut State) -> bool {
+    match store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
+        Ok((data, stamp)) => {
+            state.adopt(data, stamp);
+            sync_folder(&state.data);
+            true
+        }
+        Err(error) => {
+            state.data = state.settled.clone();
+            if let Some(report) = &state.on_save_error {
+                report(error);
+            }
+            false
+        }
     }
+}
+
+const READ_ONLY_NOTICE: &str =
+    "Changes are blocked until user.json is repaired. Nothing was changed.";
+
+fn install_save_error_hook(shell: &Rc<RefCell<Shell>>) {
+    let weak = Rc::downgrade(shell);
+    let hook: SaveErrorHook = Rc::new(move |error| {
+        let weak = weak.clone();
+        // The caller still holds the state, and may be inside a pointer click.
+        glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            let Some(shell) = weak.upgrade() else { return };
+            // Settings rows would keep showing the value that was undone.
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(settings) = window.downcast::<adw::PreferencesWindow>() {
+                    settings.close();
+                }
+            }
+            apply_scheme(&shell.borrow().state.borrow().data.preferences);
+            refresh(&shell);
+            let read_only = shell.borrow().state.borrow().load_error.is_some();
+            if read_only {
+                toast(&shell, READ_ONLY_NOTICE);
+            } else {
+                toast(
+                    &shell,
+                    &format!("Could not save, so the change was undone ({error}). Try again."),
+                );
+            }
+        });
+    });
+    shell.borrow().state.borrow_mut().on_save_error = Some(hook);
+}
+
+/// Show why the window is read-only, or hide the banner once the file is repaired.
+fn sync_recovery(shell: &Shell) {
+    let state = shell.state.borrow();
+    if let Some(error) = &state.load_error {
+        shell.recovery.set_title(&glib::markup_escape_text(&format!(
+            "Read-only: showing the saved records that could be read. {error}. Repair the file, then reload."
+        )));
+    }
+    shell.recovery.set_revealed(state.load_error.is_some());
 }
 
 fn sync_folder(data: &UserData) {
@@ -4990,10 +5111,11 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         .state
         .borrow_mut()
         .reload_user_file(&store::data_dir());
-    if !matches!(changed, Ok(true)) {
-        return;
+    if matches!(changed, Ok(true)) {
+        refresh(shell);
+    } else {
+        sync_recovery(&shell.borrow());
     }
-    refresh(shell);
 }
 
 fn pull_folder(data: &mut UserData) {
@@ -5556,7 +5678,9 @@ fn install_drop(shell: &Rc<RefCell<Shell>>) {
                 let id = state.data.add_degree_plan(plan);
                 state.degree = Some(id);
                 state.area = 6;
-                persist(&mut state);
+                if !persist(&mut state) {
+                    return false;
+                }
                 std::mem::drop(state);
                 std::mem::drop(shell_ref);
                 select_area(&dropped, 6);
@@ -5730,9 +5854,9 @@ mod watch_tests {
     }
 
     #[test]
-    fn timer_recovery_clears_only_the_advanced_missing_row_before_a_desktop_outage() {
+    fn missing_status_is_shared_with_the_timer_and_survives_a_restart() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let catalog = index("202710", 0);
+        let catalog = index("202710", 2);
         let mut data = UserData::default();
         for term in ["202710", "202730"] {
             data.watchlist.push(WatchItem {
@@ -5743,70 +5867,57 @@ mod watch_tests {
         store::save_user(&dir, &data).unwrap();
         let (data, stamp) = store::load_stamped(&dir);
         let mut state = initial_state(catalog, data, stamp);
-        let requested = state.data.watchlist.clone();
-        let missing = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![]));
-        missing
-            .commit(
-                &dir,
-                &requested,
-                1.,
-                &mut state.data,
-                &mut state.stamp,
-                &mut state.missing_watch,
-            )
-            .unwrap();
-        assert_eq!(state.missing_watch.len(), 2);
+        let rows = |data: &UserData| -> Vec<String> {
+            let line = |row| watchlist::row_line(row, 5.);
+            data.watchlist.iter().map(line).collect()
+        };
+        let gone = "No longer listed · just now";
+        let delisted =
+            |watches: &[WatchItem]| watchlist::fetch(watches, "", &[], |_, _| Ok(vec![]));
 
+        // The desktop finds both sections missing, then the timer does too.
+        let requested = state.data.watchlist.clone();
+        delisted(&requested)
+            .commit(&dir, &requested, 1., &mut state.data, &mut state.stamp)
+            .unwrap();
+        assert_eq!(rows(&state.data), [gone, gone]);
         let (mut timer, mut stamp) = store::load_stamped_checked(&dir).unwrap();
         let requested = timer.watchlist.clone();
-        let open = banner::LiveSeat::from(&index("202710", 2).catalog.sections[0]);
-        let recovery = watchlist::fetch(&requested, "", &[], |term, _| {
-            if term == "202710" {
-                Ok(vec![open.clone()])
-            } else {
-                Err("offline".into())
-            }
-        });
-        let alerts = recovery
-            .commit(
-                &dir,
-                &requested,
-                2.,
-                &mut timer,
-                &mut stamp,
-                &mut HashSet::new(),
-            )
+        delisted(&requested)
+            .commit(&dir, &requested, 2., &mut timer, &mut stamp)
             .unwrap();
-        assert_eq!(alerts.len(), 1);
         assert!(state.reload_user_file(&dir).unwrap());
-        assert_eq!(state.missing_watch, HashSet::from([requested[1].id()]));
-        assert_eq!(state.stamp.hash, stamp.hash);
-        assert_eq!(state.data, timer);
+        assert_eq!(state.data.watchlist[0].last_checked_at, Some(2.));
+        assert_eq!(state.data.watchlist[0].last_seats_remaining, 2);
+        assert_eq!(rows(&state.data), [gone, gone]);
 
-        // A partial outage still commits the second term.
+        // Only the first term answers. The second keeps its missing status.
+        let open = banner::LiveSeat::from(&index("202710", 2).catalog.sections[0]);
+        let requested = timer.watchlist.clone();
+        let recovery = watchlist::fetch(&requested, "", &[], |term, _| match term {
+            "202710" => Ok(vec![open.clone()]),
+            _ => Err("offline".into()),
+        });
+        recovery
+            .commit(&dir, &requested, 3., &mut timer, &mut stamp)
+            .unwrap();
+        assert!(state.reload_user_file(&dir).unwrap());
+        assert_eq!(rows(&state.data), ["2 open · just now", gone]);
+        let (restarted, _) = store::load_stamped_checked(&dir).unwrap();
+        assert_eq!(rows(&restarted), rows(&state.data));
+
+        // A desktop outage for the recovered term does not bring the flag back.
         let requested = state.data.watchlist.clone();
-        let outage = watchlist::fetch(&requested, "", &[], |term, _| {
-            if term == "202710" {
-                Err("offline".into())
-            } else {
-                Ok(vec![])
-            }
+        let outage = watchlist::fetch(&requested, "", &[], |term, _| match term {
+            "202710" => Err("offline".into()),
+            _ => Ok(vec![]),
         });
         assert!(commit_seat_check(&dir, &mut state, &requested, &outage)
             .unwrap()
             .is_empty());
-        let row = &state.data.watchlist[0];
-        assert_eq!(row.last_checked_at, Some(2.));
-        assert_eq!(
-            watchlist::row_line(row, state.missing_watch.contains(&row.id()), 3.),
-            "2 open · just now"
-        );
-
-        let mut replacement = state.data.clone();
-        replacement.watchlist[1].added_at = 4.;
-        store::save_user(&dir, &replacement).unwrap();
-        assert!(state.reload_user_file(&dir).unwrap());
-        assert!(state.missing_watch.is_empty());
+        assert_eq!(state.data.watchlist[0].last_checked_at, Some(3.));
+        assert!(!state.data.watchlist[0].is_missing);
+        assert!(state.data.watchlist[1].is_missing);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5820,10 +5931,12 @@ mod watch_tests {
         data.preferences.folder_sync_path = Some(folder.display().to_string());
         let first = WatchItem {
             term_code: "202710".into(),
+            is_missing: true,
             ..WatchItem::seed(&index.catalog.sections[0])
         };
         let second = WatchItem {
             crn: "2".into(),
+            is_missing: false,
             ..first.clone()
         };
         data.watchlist = vec![first.clone(), second.clone()];
@@ -5831,7 +5944,6 @@ mod watch_tests {
         sync_folder(&data);
         let (original, stamp) = store::load_stamped(&dir);
         let mut state = initial_state(index, original.clone(), stamp.clone());
-        state.missing_watch.insert(first.id());
         let mut open = state.index.catalog.sections[0].clone();
         open.seats_remaining = 2;
         let result = watchlist::Refresh {
@@ -5844,7 +5956,6 @@ mod watch_tests {
         assert!(commit_seat_check(&dir, &mut state, &original.watchlist, &result).is_err());
         assert_eq!(state.data, original);
         assert_eq!(state.stamp.hash, stamp.hash);
-        assert_eq!(state.missing_watch, HashSet::from([first.id()]));
         assert_eq!(store::load_user_checked(&dir).unwrap(), original);
         assert_eq!(
             store::load_user_checked(&folder).unwrap().watchlist,
@@ -5855,7 +5966,9 @@ mod watch_tests {
         let alerts = commit_seat_check(&dir, &mut state, &original.watchlist, &result).unwrap();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].crn, first.crn);
-        assert_eq!(state.missing_watch, HashSet::from([second.id()]));
+        assert!(!state.data.watchlist[0].is_missing);
+        assert!(state.data.watchlist[1].is_missing);
+        assert_eq!(state.settled, state.data);
         let (saved, stamp) = store::load_stamped(&dir);
         assert_eq!(saved.watchlist[0].last_seats_remaining, 2);
         assert_eq!(

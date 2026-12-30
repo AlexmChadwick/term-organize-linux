@@ -42,7 +42,10 @@ fn main() {
 }
 
 pub fn load_index() -> Option<CatalogIndex> {
-    let preferred = store::load().preferences.selected_term_code;
+    let preferred = store::load_readable(&store::data_dir())
+        .0
+        .preferences
+        .selected_term_code;
     if let Some(code) = preferred.as_deref() {
         if let Some(index) = crate::ui::index_for_code(code) {
             return Some(index);
@@ -111,14 +114,7 @@ fn seat_watch() -> i32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
-    let alerts = match result.commit(
-        &dir,
-        &watched,
-        now,
-        &mut data,
-        &mut stamp,
-        &mut Default::default(),
-    ) {
+    let alerts = match result.commit(&dir, &watched, now, &mut data, &mut stamp) {
         Ok(alerts) => alerts,
         Err(error) => {
             eprintln!("termorganize: could not save seat check ({error})");

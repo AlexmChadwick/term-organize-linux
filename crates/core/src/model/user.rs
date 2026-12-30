@@ -266,10 +266,17 @@ pub struct WatchItem {
     pub last_seats_remaining: i32,
     #[serde(default)]
     pub last_waitlist_remaining: i32,
+    /// People queued at the last check that reported a queue. Files saved
+    /// before this was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_waitlist_count: Option<i32>,
     #[serde(default)]
     pub seat_capacity: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<f64>,
+    /// The check at `last_checked_at` succeeded but did not list the section.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_missing: bool,
     #[serde(default)]
     pub notify_on_waitlist: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +296,13 @@ impl WatchItem {
             && self.added_at == other.added_at
     }
 
+    /// Whether the last reported queue still holds this section's seats. Older
+    /// files only recorded waitlist room, which still shows a waitlist exists.
+    pub(crate) fn had_queue(&self) -> bool {
+        self.last_waitlist_count
+            .map_or(self.last_waitlist_remaining > 0, |count| count > 0)
+    }
+
     /// A new watch for `section`, seeded from its open seats so a section held
     /// by a queue starts as not open. The caller sets term, title and time.
     pub fn seed(section: &CourseSection) -> Self {
@@ -301,8 +315,10 @@ impl WatchItem {
             added_at: 0.0,
             last_seats_remaining: section.open_seats(),
             last_waitlist_remaining: section.waitlist_remaining,
+            last_waitlist_count: Some(section.waitlist_count),
             seat_capacity: section.seat_capacity,
             last_checked_at: None,
+            is_missing: false,
             notify_on_waitlist: false,
             last_notified_at: None,
         }
