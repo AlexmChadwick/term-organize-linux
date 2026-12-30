@@ -64,7 +64,7 @@ struct State {
     room_day: i32,
     room_query: String,
     room_date: String,
-    requirements: HashMap<Uuid, ProgramRequirements>,
+    requirements: HashMap<Uuid, requirements::Loaded>,
     offering: OfferingHistory,
     course_notes: HashMap<CourseKey, CourseInfo>,
     term_codes: Vec<String>,
@@ -2862,7 +2862,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
         }
     }
     let mut audit_lines = Vec::new();
-    if let Some(requirements) = state.requirements.get(&plan.id) {
+    if let Some(requirements) = state.requirements.get(&plan.id).map(|r| &r.rules) {
         let audit = DegreeAudit::run(
             plan,
             requirements,
@@ -4014,7 +4014,7 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
             return;
         };
         state.degree = Some(id);
-        let requirements = state.requirements.get(&id).cloned();
+        let requirements = state.requirements.get(&id).map(|r| r.rules.clone());
         let index_courses: HashSet<CourseKey> =
             state.index.courses.iter().map(|c| c.key()).collect();
         let credit_for: HashMap<CourseKey, f64> = state
@@ -4297,7 +4297,7 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
             } else if let Ok(html) = std::fs::read_to_string(&path) {
                 let id = active_degree_id(&shell.borrow().state.borrow());
                 if let Some(id) = id {
-                    if let Some(requirements) = program_parser::requirements_from_html(
+                    if let Some(rules) = program_parser::requirements_from_html(
                         &html,
                         program_parser::current_edition(&html)
                             .unwrap_or_else(|| requirements::estimate().current),
@@ -4306,12 +4306,13 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
                             path,
                         },
                     ) {
-                        shell
-                            .borrow()
-                            .state
-                            .borrow_mut()
-                            .requirements
-                            .insert(id, requirements);
+                        shell.borrow().state.borrow_mut().requirements.insert(
+                            id,
+                            requirements::Loaded {
+                                rules,
+                                source: requirements::Source::File,
+                            },
+                        );
                     }
                 }
             }

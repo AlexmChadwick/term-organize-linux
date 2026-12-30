@@ -9,8 +9,28 @@ pub(super) fn estimate() -> CatalogEditions {
     CatalogEditions::estimated(today.year(), today.month() as u32)
 }
 
-pub(super) fn summary(plan: &DegreePlan, saved: Option<&ProgramRequirements>) -> String {
-    if let Some(r) = saved {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Source {
+    Catalog,
+    /// A per-plan copy from an older release, which stamped every download
+    /// with the same year.
+    Legacy,
+    /// An `.html` file, held only in memory.
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Loaded {
+    pub(super) rules: ProgramRequirements,
+    pub(super) source: Source,
+}
+
+fn has_selection(plan: &DegreePlan) -> bool {
+    plan.catalog_year.is_some() || plan.catalog_program_path.is_some()
+}
+
+pub(super) fn summary(plan: &DegreePlan, saved: Option<&Loaded>) -> String {
+    if let Some(Loaded { rules: r, source }) = saved {
         let mut text = format!("{} · {}", r.year, r.program.title);
         if let Some(section) =
             program_setup::concentration(r, plan.concentration_id.as_deref(), None)
@@ -19,15 +39,9 @@ pub(super) fn summary(plan: &DegreePlan, saved: Option<&ProgramRequirements>) ->
         } else if !r.concentrations().is_empty() {
             text.push_str(" · Choose a concentration to include its requirements");
         }
-        let chosen = plan.catalog_year.is_some() || plan.catalog_program_path.is_some();
-        let matches = plan.catalog_year == Some(r.year.start_year)
-            && plan.catalog_program_path.as_deref() == Some(r.program.path.as_str());
-        if chosen && !matches {
-            // The rules came from an older per-plan download rather than the
-            // year and program this plan selected, so do not present that
-            // year as confirmed.
+        if has_selection(plan) && *source != Source::Catalog {
             text.push_str(
-                " · Older download, year not confirmed. Open Load requirements to download the selected year.",
+                " · Year not confirmed. Open Load requirements to download the selected year.",
             );
         }
         text
@@ -56,7 +70,7 @@ pub(super) fn open(shell: &Rc<RefCell<Shell>>) {
     Setup::present(
         &shell_ref.window,
         plan,
-        state.requirements.get(&id),
+        state.requirements.get(&id).map(|loaded| &loaded.rules),
         catalog,
         move |rules, concentration| {
             let shell = weak.upgrade().ok_or("The plan window has closed.")?;
@@ -131,78 +145,70 @@ pub(super) fn restore(state: &mut State) {
 }
 
 fn restore_from(dir: &std::path::Path, state: &mut State, forgotten: Option<Uuid>) {
-    let map = restored_map(
+    state.requirements = restored_map(
         dir,
         &state.data.degree_plans,
         &state.requirements,
         forgotten,
     );
-    state.requirements = map;
 }
 
-/// Rebuild the requirements map from disk. Rules parsed from an `.html` file
-/// exist only in memory, so keep them for plans that still exist without a
-/// catalog selection. `forgotten` names a plan the user just saved or turned
-/// off in the setup dialog; its in-memory rules must not survive.
+/// Rebuild the requirements map from disk. File rules exist only in memory, so
+/// keep them for plans without a catalog selection. `forgotten` names a plan
+/// the user just saved or turned off, which replaces its file rules.
 fn restored_map(
     dir: &std::path::Path,
     plans: &[DegreePlan],
-    in_memory: &HashMap<Uuid, ProgramRequirements>,
+    in_memory: &HashMap<Uuid, Loaded>,
     forgotten: Option<Uuid>,
-) -> HashMap<Uuid, ProgramRequirements> {
+) -> HashMap<Uuid, Loaded> {
     let catalog = ProgramCatalog::new(dir, now_secs());
     plans
         .iter()
         .filter_map(|plan| {
-            if let Some(rules) = saved_for(dir, &catalog, plan) {
-                return Some((plan.id, rules));
-            }
-            if Some(plan.id) == forgotten {
-                return None;
-            }
-            match in_memory.get(&plan.id) {
-                Some(rules)
-                    if plan.catalog_year.is_none() && plan.catalog_program_path.is_none() =>
-                {
-                    Some((plan.id, rules.clone()))
-                }
-                _ => None,
-            }
+            in_memory
+                .get(&plan.id)
+                .filter(|loaded| {
+                    loaded.source == Source::File
+                        && !has_selection(plan)
+                        && Some(plan.id) != forgotten
+                })
+                .cloned()
+                .or_else(|| saved_for(dir, &catalog, plan))
+                .map(|loaded| (plan.id, loaded))
         })
         .collect()
 }
 
-fn saved_for(
-    dir: &std::path::Path,
-    catalog: &ProgramCatalog,
-    plan: &DegreePlan,
-) -> Option<ProgramRequirements> {
-    let legacy = || {
-        std::fs::read(legacy_path(dir, plan.id))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ProgramRequirements>(&bytes).ok())
-    };
-    match (plan.catalog_year, plan.catalog_program_path.as_deref()) {
-        (Some(year @ 1000..=9999), Some(path)) => {
-            catalog
-                .saved_requirements(CatalogYear::new(year), path)
-                .or_else(|| {
-                    // A plan synced from another device can name a year and
-                    // program before this device holds the cached pages. Reuse
-                    // the older per-plan copy when it names the same program;
-                    // summary labels its year as unconfirmed because it was
-                    // never chosen on this device.
-                    let year = CatalogYear::new(year);
-                    legacy().filter(|rules| {
-                        let rules_path = program_setup::program_path(&rules.program.path, year);
-                        let plan_path = program_setup::program_path(path, year);
-                        rules_path.is_some() && rules_path == plan_path
-                    })
-                })
-        }
-        (None, None) => legacy(),
-        _ => None,
+fn saved_for(dir: &std::path::Path, catalog: &ProgramCatalog, plan: &DegreePlan) -> Option<Loaded> {
+    let year = plan
+        .catalog_year
+        .filter(|year| (1000..=9999).contains(year))
+        .map(CatalogYear::new);
+    let path = plan.catalog_program_path.as_deref();
+    if let Some(rules) = year
+        .zip(path)
+        .and_then(|(year, path)| catalog.saved_requirements(year, path))
+    {
+        return Some(Loaded {
+            rules,
+            source: Source::Catalog,
+        });
     }
+    // The older per-plan copy still opens when it names the plan's program.
+    let bytes = std::fs::read(legacy_path(dir, plan.id)).ok()?;
+    let rules: ProgramRequirements = serde_json::from_slice(&bytes).ok()?;
+    if let Some(path) = path {
+        let year = year.unwrap_or(rules.year);
+        let wanted = program_setup::program_path(path, year)?;
+        if program_setup::program_path(&rules.program.path, year)? != wanted {
+            return None;
+        }
+    }
+    Some(Loaded {
+        rules,
+        source: Source::Legacy,
+    })
 }
 
 type Apply = dyn Fn(Option<&ProgramRequirements>, Option<&str>) -> Result<(), String>;
@@ -232,6 +238,8 @@ struct Setup {
     retry: gtk::Button,
     save: gtk::Button,
     apply: Box<Apply>,
+    #[cfg(test)]
+    announced: RefCell<Vec<String>>,
 }
 
 fn picker(title: &str) -> (gtk::Box, gtk::DropDown) {
@@ -239,12 +247,15 @@ fn picker(title: &str) -> (gtk::Box, gtk::DropDown) {
     let label = heading_label(title);
     let choices = gtk::DropDown::from_strings(&[]);
     choices.set_hexpand(true);
-    // The default item is a plain label with no wrapping or ellipsis, so a
-    // long program title would set the minimum width of the whole dialog.
-    // Ellipsize the selected title and wrap the popup rows instead; both
-    // carry the full title in a tooltip.
-    choices.set_factory(Some(&selected_item_factory()));
-    choices.set_list_factory(Some(&popup_item_factory()));
+    // GTK's default item never wraps or ellipsizes, so a long program title
+    // would set the minimum width of the whole dialog.
+    choices.set_factory(Some(&title_factory(|label| {
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    })));
+    choices.set_list_factory(Some(&title_factory(|label| {
+        label.set_wrap(true);
+        label.set_max_width_chars(60);
+    })));
     label.set_mnemonic_widget(Some(&choices));
     choices.update_property(&[gtk::accessible::Property::Label(title)]);
     group.append(&label);
@@ -259,65 +270,27 @@ fn item_text(item: &gtk::ListItem) -> String {
         .unwrap_or_default()
 }
 
-/// Factory for the dropdown button: one ellipsized line, so a long title
-/// cannot widen the dialog, with the full title in a tooltip.
-fn selected_item_factory() -> gtk::SignalListItemFactory {
+/// Show each choice in a label with the full title in a tooltip.
+fn title_factory(style: fn(&gtk::Label)) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
         let label = gtk::Label::new(None);
         label.set_xalign(0.0);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        label.set_max_width_chars(40);
+        style(&label);
         item.set_child(Some(&label));
     });
     factory.connect_bind(|_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let Some(label) = item
-            .child()
-            .and_then(|child| child.downcast::<gtk::Label>().ok())
-        else {
-            return;
-        };
-        let text = item_text(item);
-        label.set_text(&text);
-        label.set_tooltip_text(Some(&text));
-    });
-    factory
-}
-
-/// Factory for the popup rows: a wrapping label, so long titles wrap instead
-/// of widening the list.
-fn popup_item_factory() -> gtk::SignalListItemFactory {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_width_chars(40);
-        label.set_max_width_chars(60);
-        item.set_child(Some(&label));
-    });
-    factory.connect_bind(|_, item| {
-        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
-            return;
-        };
-        let Some(label) = item
-            .child()
-            .and_then(|child| child.downcast::<gtk::Label>().ok())
-        else {
-            return;
-        };
-        let text = item_text(item);
-        label.set_text(&text);
-        label.set_tooltip_text(Some(&text));
+        if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+            let text = item_text(item);
+            label.set_text(&text);
+            label.set_tooltip_text(Some(&text));
+        }
     });
     factory
 }
@@ -460,6 +433,8 @@ impl Setup {
             retry,
             save,
             apply: Box::new(apply),
+            #[cfg(test)]
+            announced: RefCell::default(),
         });
 
         cancel.connect_clicked(glib::clone!(
@@ -601,13 +576,24 @@ impl Setup {
         self.message.set_text(message);
     }
 
-    /// Show a final result or error and announce it, so a screen reader user
-    /// hears it while focus stays on a dropdown or the path entry. The
-    /// announcement comes from this label rather than the window, which is
-    /// safe even when no accessibility bus is running.
-    fn say(&self, text: &str, priority: gtk::AccessibleAnnouncementPriority) {
+    /// Show a result or error and announce it with any newly available action,
+    /// since focus stays on a dropdown or the path entry. Announce from the
+    /// label: GTK can crash announcing from a window without an accessibility bus.
+    fn say(&self, text: &str, action: &str, priority: gtk::AccessibleAnnouncementPriority) {
         self.message.set_text(text);
-        self.message.announce(text, priority);
+        let spoken = format!("{text} {action}");
+        self.message.announce(spoken.trim_end(), priority);
+        #[cfg(test)]
+        self.announced.borrow_mut().push(spoken);
+    }
+
+    fn fail(&self, text: &str) {
+        self.retry.set_visible(true);
+        self.say(
+            text,
+            "Try again is available.",
+            gtk::AccessibleAnnouncementPriority::High,
+        );
     }
 
     /// Reject a late index or page after another year or program was chosen.
@@ -628,10 +614,7 @@ impl Setup {
             };
             match result {
                 Ok(value) => ready(&form, value),
-                Err(message) => {
-                    form.say(&message, gtk::AccessibleAnnouncementPriority::High);
-                    form.retry.set_visible(true);
-                }
+                Err(message) => form.fail(&message),
             }
         });
     }
@@ -687,8 +670,7 @@ impl Setup {
                 form.updating.set(false);
                 form.choose_program();
                 if let Some(error) = error.filter(|_| choices.selected.is_none()) {
-                    form.say(&error, gtk::AccessibleAnnouncementPriority::High);
-                    form.retry.set_visible(true);
+                    form.fail(&error);
                 }
             },
         );
@@ -710,7 +692,12 @@ impl Setup {
 
     fn load_path(self: &Rc<Self>) {
         let Some(path) = program_setup::program_path(&self.path.text(), self.year()) else {
-            self.reset("Use an undergraduate or graduate catalog path for the selected year.");
+            self.reset("");
+            self.say(
+                "Use an undergraduate or graduate catalog path for the selected year.",
+                "",
+                gtk::AccessibleAnnouncementPriority::High,
+            );
             return;
         };
         let program = self
@@ -762,16 +749,18 @@ impl Setup {
                 form.concentration_box
                     .set_visible(!concentrations.is_empty());
                 form.updating.set(false);
-                form.say(
-                    &format!(
-                        "{} sections of requirements from {}.",
-                        rules.sections.len(),
-                        rules.year
-                    ),
-                    gtk::AccessibleAnnouncementPriority::Medium,
+                let text = format!(
+                    "{} sections of requirements from {}.",
+                    rules.sections.len(),
+                    rules.year
                 );
                 *form.rules.borrow_mut() = Some(rules);
                 form.save.set_sensitive(true);
+                form.say(
+                    &text,
+                    "Save is available.",
+                    gtk::AccessibleAnnouncementPriority::Medium,
+                );
             },
         );
     }
@@ -792,7 +781,7 @@ impl Setup {
                     dialog.close();
                 }
             }
-            Err(message) => self.say(&message, gtk::AccessibleAnnouncementPriority::High),
+            Err(message) => self.say(&message, "", gtk::AccessibleAnnouncementPriority::High),
         }
     }
 }
@@ -827,14 +816,17 @@ mod tests {
         let (data, stamp) = store::load_stamped(&dir);
         assert_eq!(
             saved_for(&dir, &repo, &data.degree_plans[0]),
-            Some(rules.clone())
+            Some(legacy(rules.clone()))
         );
 
         let user = dir.join("user.json");
         let original = fs::read(&user).unwrap();
         fs::write(&user, b"{").unwrap();
         assert!(save_selection(&dir, &data, &stamp, id, None, None).is_err());
-        assert_eq!(saved_for(&dir, &repo, &data.degree_plans[0]), Some(rules));
+        assert_eq!(
+            saved_for(&dir, &repo, &data.degree_plans[0]),
+            Some(legacy(rules))
+        );
         fs::write(&user, original).unwrap();
         save_selection(&dir, &data, &stamp, id, None, None).unwrap();
         assert!(saved_for(&dir, &repo, &store::load_user(&dir).degree_plans[0]).is_none());
@@ -881,6 +873,13 @@ mod tests {
         .unwrap()
     }
 
+    fn legacy(rules: ProgramRequirements) -> Loaded {
+        Loaded {
+            rules,
+            source: Source::Legacy,
+        }
+    }
+
     #[test]
     fn restore_keeps_in_memory_file_rules_only_for_unselected_plans() {
         let dir = std::env::temp_dir().join(format!("restore-{}", Uuid::new_v4()));
@@ -892,21 +891,34 @@ mod tests {
             catalog_program_path: Some("undergraduate/example/".into()),
             ..Default::default()
         });
-        let rules = file_rules(2024, "File", "undergraduate/example/");
+        let rules = file_rules(2024, "File", "/tmp/audit.html");
+        let file = Loaded {
+            rules: rules.clone(),
+            source: Source::File,
+        };
+        let turned_off_elsewhere = data.add_degree_plan(DegreePlan::default());
         let mut in_memory = HashMap::new();
         for id in [keep, forgotten, selected, Uuid::new_v4()] {
-            in_memory.insert(id, rules.clone());
+            in_memory.insert(id, file.clone());
         }
+        in_memory.insert(
+            turned_off_elsewhere,
+            Loaded {
+                rules: rules.clone(),
+                source: Source::Catalog,
+            },
+        );
+        // An opened file also wins over an older per-plan copy on disk.
+        let path = legacy_path(&dir, keep);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = file_rules(2026, "Old", "undergraduate/example/");
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
         let map = restored_map(&dir, &data.degree_plans, &in_memory, Some(forgotten));
-        // A plan that still exists without a catalog selection keeps the rules
-        // loaded from an .html file, which are never written to disk.
-        assert_eq!(map.get(&keep), Some(&rules));
-        // A plan the user just saved or turned off loses them.
-        assert!(!map.contains_key(&forgotten));
-        // A plan with a catalog selection and no cached copy shows none.
-        assert!(!map.contains_key(&selected));
-        // A plan that no longer exists loses them.
-        assert_eq!(map.len(), 1);
+        assert_eq!(map, HashMap::from([(keep, file)]));
+        // Without the opened file, the older copy loads as before.
+        let map = restored_map(&dir, &data.degree_plans, &HashMap::new(), None);
+        assert_eq!(map, HashMap::from([(keep, legacy(old))]));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -923,17 +935,25 @@ mod tests {
         let plan = data.degree_plans.iter().find(|p| p.id == id).unwrap();
         // The old per-plan copy, stamped with the year the previous release
         // hardcoded for every download.
-        let legacy = file_rules(2026, "Example, BS (Boston)", "undergraduate/example/");
+        let old = file_rules(2026, "Example, BS (Boston)", "undergraduate/example/");
         let path = legacy_path(&dir, id);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
         let repo = ProgramCatalog::new(&dir, now_secs());
 
         // The cache has no copy, so the older file opens instead of the audit
         // vanishing, and its year is labeled as not confirmed.
-        assert_eq!(saved_for(&dir, &repo, plan), Some(legacy.clone()));
-        let text = summary(plan, Some(&legacy));
-        assert!(text.contains("year not confirmed"), "{text}");
+        assert_eq!(saved_for(&dir, &repo, plan), Some(legacy(old.clone())));
+        let text = summary(plan, Some(&legacy(old.clone())));
+        assert!(text.contains("Year not confirmed"), "{text}");
+        // The old stamp proves nothing even when it equals the selected year.
+        let mut same_year = plan.clone();
+        same_year.catalog_year = Some(2026);
+        let found = saved_for(&dir, &repo, &same_year).unwrap();
+        assert!(summary(&same_year, Some(&found)).contains("Year not confirmed"));
+        // A plan carrying only one of the two fields also keeps its audit.
+        same_year.catalog_program_path = None;
+        assert!(saved_for(&dir, &repo, &same_year).is_some());
 
         // A legacy file for a different program is not this plan's audit.
         let other = file_rules(2026, "Other, MS", "graduate/other/");
@@ -942,7 +962,7 @@ mod tests {
 
         // Once the cached copy for the selected year exists it wins and its
         // year matches the plan, so no label is needed.
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
         let repo = ProgramCatalog::new(&dir, now_secs()).with_fetcher(|url| {
             match url.strip_prefix(CatalogEditions::SITE).unwrap() {
                 "archive/2024-2025/undergraduate/example/" => Ok(Some(PAGE.to_string())),
@@ -959,8 +979,9 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.year, CatalogYear::new(2024));
         let cached = saved_for(&dir, &repo, plan).unwrap();
-        assert_eq!(cached.year, CatalogYear::new(2024));
-        assert!(!summary(plan, Some(&cached)).contains("year not confirmed"));
+        assert_eq!(cached.rules.year, CatalogYear::new(2024));
+        assert_eq!(cached.source, Source::Catalog);
+        assert!(!summary(plan, Some(&cached)).contains("Year not confirmed"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1016,7 +1037,7 @@ mod tests {
             Setup::present(
                 &window,
                 &plan,
-                saved.as_ref(),
+                saved.as_ref().map(|loaded| &loaded.rules),
                 repo.clone(),
                 move |rules, concentration| {
                     save_selection(&dir, &data, &stamp, id, rules, concentration).map(|_| ())
@@ -1027,9 +1048,19 @@ mod tests {
         let form = open();
         wait_for(|| form.retry.is_visible());
         assert_eq!(form.message.text(), "Try later");
+        assert_eq!(
+            *form.announced.borrow(),
+            ["Try later Try again is available."]
+        );
         assert!(!form.save.is_sensitive());
         form.retry.emit_clicked();
         wait_for(|| form.save.is_sensitive());
+        assert!(form
+            .announced
+            .borrow()
+            .last()
+            .unwrap()
+            .ends_with("Save is available."));
         assert_eq!(form.program.selected(), 1);
         assert!(form.program.enables_search());
         assert_eq!(
@@ -1047,6 +1078,14 @@ mod tests {
         let form = open();
         wait_for(|| form.save.is_sensitive());
         form.program.set_selected(3);
+        form.path.set_text("https://example.com/");
+        form.path.emit_activate();
+        assert!(form
+            .announced
+            .borrow()
+            .last()
+            .unwrap()
+            .starts_with("Use an undergraduate"));
         form.path
             .set_text("archive/2024-2025/undergraduate/example/");
         form.path.emit_activate();
@@ -1081,7 +1120,7 @@ mod tests {
             .catalog_year
             .is_none());
         let rules = saved_for(&dir, &repo, plan).unwrap();
-        assert_eq!(rules.year, CatalogYear::new(2024));
+        assert_eq!(rules.rules.year, CatalogYear::new(2024));
         assert!(summary(plan, Some(&rules)).contains("Systems"));
 
         let form = open();
@@ -1164,11 +1203,14 @@ mod tests {
             .unwrap()
             .clone();
         let saved = saved_for(&dir, &repo, &plan);
-        assert_eq!(saved.as_ref().map(|r| r.year), Some(CatalogYear::new(2026)));
+        assert_eq!(
+            saved.as_ref().map(|r| r.rules.year),
+            Some(CatalogYear::new(2026))
+        );
         let form = Setup::present(
             &window,
             &plan,
-            saved.as_ref(),
+            saved.as_ref().map(|loaded| &loaded.rules),
             repo.clone(),
             |_, _| -> Result<(), String> { Ok(()) },
         );
@@ -1199,10 +1241,8 @@ mod tests {
         let dialog = window.visible_dialog().unwrap();
         let content = dialog.child().unwrap();
         let (min, _, _, _) = content.measure(gtk::Orientation::Horizontal, -1);
-        assert!(
-            min <= 560,
-            "dialog minimum width {min} grew past its 520 design width"
-        );
+        // The main window can be 360 wide.
+        assert!(min <= 360, "dialog minimum width is {min}");
         find_button(dialog.upcast_ref(), "Cancel")
             .unwrap()
             .emit_clicked();
