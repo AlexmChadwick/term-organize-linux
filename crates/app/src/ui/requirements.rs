@@ -160,13 +160,14 @@ fn restored_map(
             if Some(plan.id) == forgotten {
                 return None;
             }
-            let unselected = plan.catalog_year.is_none() && plan.catalog_program_path.is_none();
-            if unselected {
-                if let Some(rules) = in_memory.get(&plan.id) {
-                    return Some((plan.id, rules.clone()));
+            match in_memory.get(&plan.id) {
+                Some(rules)
+                    if plan.catalog_year.is_none() && plan.catalog_program_path.is_none() =>
+                {
+                    Some((plan.id, rules.clone()))
                 }
+                _ => None,
             }
-            None
         })
         .collect()
 }
@@ -254,7 +255,7 @@ fn picker(title: &str) -> (gtk::Box, gtk::DropDown) {
 fn item_text(item: &gtk::ListItem) -> String {
     item.item()
         .and_then(|object| object.downcast::<gtk::StringObject>().ok())
-        .map(|string| string.string())
+        .map(|string| string.string().to_string())
         .unwrap_or_default()
 }
 
