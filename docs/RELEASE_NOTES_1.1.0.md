@@ -2,7 +2,7 @@
 
 **Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.**
 
-Plan a semester offline using the Fall 2026 and Spring 2027 catalogs. Search shows waitlist availability and marks sections restricted to the College of Professional Studies. Calendar exports include final exams. Refresh seats online before relying on a snapshot.
+Plan a semester offline using the Fall 2026 and Spring 2027 catalogs. Section rows show how many people are waiting. With a positive waitlist capacity, `Waitlist 2/10` means two people are waiting out of a possible ten. A section with anyone waiting counts as closed. Search also marks College of Professional Studies restrictions. Calendar exports include final exams. Refresh seats online before relying on a snapshot.
 
 The [source for this build](https://github.com/AlexmChadwick/term-organize-linux/tree/v1.1.0) is available under AGPL-3.0-only. Course information is © Northeastern University and is outside that grant.
 

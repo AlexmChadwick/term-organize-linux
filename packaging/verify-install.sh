@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the staged installation before publishing either package.
+# Check the staged installation shared by all three packages.
 set -euo pipefail
 
 prefix=${1:?expected install prefix}
@@ -39,7 +39,19 @@ appstreamcli validate --no-net "$metainfo"
 require_text "<id>$id</id>" "$metainfo"
 require_text "<launchable type=\"desktop-id\">$id.desktop</launchable>" "$metainfo"
 require_text "<project_license>AGPL-3.0-only</project_license>" "$metainfo"
-require_text "$notice" "$metainfo"
+python3 - "$metainfo" "$notice" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+path, notice = sys.argv[1:]
+paragraphs = ET.parse(path).findall("description/p")
+if not any(
+    not p.get("{http://www.w3.org/XML/1998/namespace}lang")
+    and notice in " ".join("".join(p.itertext()).split())
+    for p in paragraphs
+):
+    sys.exit(f"Missing unofficial notice in the AppStream description of {path}")
+PY
 
 cmp packaging/org.termorganize.TermOrganize.svg "$icon"
 for size in 64 128 256; do

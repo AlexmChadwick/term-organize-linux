@@ -33,7 +33,7 @@
       <description>
         <p>Plan courses offline for Spring 2027 and Fall 2026.</p>
         <ul>
-          <li>See open waitlist places and College of Professional Studies restrictions.</li>
+          <li>See waitlist counts and College of Professional Studies restrictions. Sections with anyone waiting count as closed.</li>
           <li>Include final exams in calendar exports.</li>
           <li>Import degree plan PDFs with the bundled text converter in Flatpak.</li>
         </ul>

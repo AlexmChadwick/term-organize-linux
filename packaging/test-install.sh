@@ -14,14 +14,14 @@ packaging/verify-install.sh "$prefix"
 appstreamcli validate-tree --no-net "$appdir"
 
 expect_rejection() {
-  local key=$1
+  local key=$1 expected=${2:-"Invalid $1 in [Desktop Entry]"}
   # These entries must pass generic syntax validation.
   desktop-file-validate "$desktop"
   if packaging/verify-install.sh "$prefix" >"$appdir/result" 2>&1; then
     echo "Verifier accepted an invalid $key" >&2
     exit 1
   fi
-  if ! grep -Fq "Invalid $key in [Desktop Entry]" "$appdir/result"; then
+  if ! grep -Fq "$expected" "$appdir/result"; then
     cat "$appdir/result" >&2
     exit 1
   fi
@@ -47,3 +47,11 @@ expect_rejection Icon
 
 sed 's/^Comment=.*/Comment=Search courses.\n# &/' "$source_desktop" >"$desktop"
 expect_rejection Comment
+
+# An XML comment still matches a text search but is invisible in the store.
+cp "$source_desktop" "$desktop"
+metainfo="$prefix/share/metainfo/$id.metainfo.xml"
+sed -i '/<p>Unofficial\./s/.*/<!-- & -->/' "$metainfo"
+appstreamcli validate --no-net "$metainfo"
+expect_rejection description "Missing unofficial notice in the AppStream description"
+echo "Rejected five invalid launchers and a hidden AppStream notice"

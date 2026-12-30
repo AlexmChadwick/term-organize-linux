@@ -7,7 +7,7 @@ Term Organize is unofficial and is not affiliated with, endorsed by, or sponsore
 ### Course planning
 
 - Search the Fall 2026 and Spring 2027 snapshots offline. Refresh section details and seat counts from the public Banner class search.
-- See remaining waitlist places and College of Professional Studies restrictions. A section with a queue no longer counts as open.
+- See how many people are waiting and check College of Professional Studies restrictions. A section with a queue counts as closed.
 - Include final exams in calendar exports and skip empty calendars. Changing a duplicate course row leaves its other copies alone.
 - Keep the local student name and ID when pulling a synced plan. The sync copy omits both fields.
 - Query the catalog and degree plans through the optional local MCP server built from source. See [MCP.md](docs/MCP.md).
