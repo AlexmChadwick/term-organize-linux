@@ -49,6 +49,8 @@ jobs:
             cargo test -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
       - name: Schedule favorites and saved sections
         run: |
-          TERMORGANIZE_DATA="$(mktemp -d)" GDK_BACKEND=x11 GSK_RENDERER=cairo \
-            dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
-            cargo test -p termorganize ui::schedule_browser::tests::gtk_star_apply_and_clear -- --ignored --exact
+          for name in gtk_star_apply_and_clear gtk_unlisted_crn_and_keyboard_results; do
+            TERMORGANIZE_DATA="$(mktemp -d)" GDK_BACKEND=x11 GSK_RENDERER=cairo \
+              dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+              cargo test -p termorganize "ui::schedule_browser::tests::$name" -- --ignored --exact
+          done

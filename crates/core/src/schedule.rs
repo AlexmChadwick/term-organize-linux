@@ -3980,30 +3980,79 @@ fn locked_input(
     input
 }
 
-// A missing legacy selection cannot be attributed to one of several topics.
-// For a single row, Swift keeps the lock unless another course accounts for
-// a known selection. Generation and Use This Schedule must agree on this.
-fn missing_legacy_pin<'a>(
+/// Selected CRNs the catalog no longer lists and no row pins.
+pub fn unlisted_crns<'a>(
     plan: &'a SchedulePlan,
-    course: &PlanCourse,
     index: &crate::index::CatalogIndex,
-) -> Option<&'a str> {
-    if plan
-        .courses
-        .iter()
-        .any(|other| other.id != course.id && other.key == course.key)
-        || plan.selected_crns.iter().any(|crn| {
-            index
-                .section_crn(crn)
-                .is_some_and(|section| section.course_key() != course.key)
-        })
-    {
-        return None;
-    }
+) -> Vec<&'a str> {
     plan.selected_crns
         .iter()
-        .find(|crn| index.section_crn(crn).is_none())
         .map(String::as_str)
+        .filter(|crn| {
+            index.section_crn(crn).is_none()
+                && !plan.courses.iter().any(|row| {
+                    crate::planlogic::chosen_crn(row.pinned_crn.as_deref()) == Some(*crn)
+                })
+        })
+        .collect()
+}
+
+/// What a plan row already holds. The window, Clear section, generation and
+/// Use This Schedule all read this, so they agree on which rows are locked.
+#[derive(Clone, Debug, Default)]
+pub struct RowChoice {
+    pub sections: Vec<CourseSection>,
+    /// CRNs that lock the row without resolving to one of its sections.
+    pub unavailable: Vec<String>,
+    /// The unavailable CRNs are unpinned and another row could own them.
+    pub ambiguous: bool,
+    pub can_clear: bool,
+}
+
+impl RowChoice {
+    pub fn is_locked(&self) -> bool {
+        !self.sections.is_empty() || !self.unavailable.is_empty()
+    }
+}
+
+/// One choice per plan row, in plan order.
+///
+/// A missing legacy selection cannot be attributed to one of several topics.
+/// For a single row of a course, Swift keeps the lock unless another course
+/// accounts for a known selection. A CRN pinned to a row belongs to that row
+/// and never locks a different one.
+pub fn row_choices(plan: &SchedulePlan, index: &crate::index::CatalogIndex) -> Vec<RowChoice> {
+    let unlisted = unlisted_crns(plan, index);
+    plan.courses
+        .iter()
+        .zip(pinned_sections(plan, Some(index)))
+        .map(|(row, sections)| {
+            let repeated = plan
+                .courses
+                .iter()
+                .any(|other| other.id != row.id && other.key == row.key);
+            let mut choice = RowChoice {
+                sections,
+                ..RowChoice::default()
+            };
+            if choice.sections.is_empty() {
+                if let Some(pin) = crate::planlogic::chosen_crn(row.pinned_crn.as_deref()) {
+                    choice.unavailable.push(pin.to_string());
+                } else if !repeated
+                    && !plan.selected_crns.iter().any(|crn| {
+                        index
+                            .section_crn(crn)
+                            .is_some_and(|section| section.course_key() != row.key)
+                    })
+                {
+                    choice.unavailable = unlisted.iter().map(|crn| crn.to_string()).collect();
+                    choice.ambiguous = !unlisted.is_empty() && plan.courses.len() > 1;
+                }
+            }
+            choice.can_clear = choice.is_locked() && !repeated && !choice.ambiguous;
+            choice
+        })
+        .collect()
 }
 
 /// Fill only unchosen rows, in plan order. Resolve legacy choices before
@@ -4016,15 +4065,9 @@ pub fn adopt_generated_schedule(
     if plan.term_code != index.catalog.term.code {
         return 0;
     }
-    let mut available: Vec<_> = plan
-        .courses
+    let mut available: Vec<_> = row_choices(plan, index)
         .iter()
-        .zip(pinned_sections(plan, Some(index)))
-        .map(|(row, selected)| {
-            selected.is_empty()
-                && crate::planlogic::chosen_crn(row.pinned_crn.as_deref()).is_none()
-                && missing_legacy_pin(plan, row, index).is_none()
-        })
+        .map(|choice| !choice.is_locked())
         .collect();
     let mut added = 0;
     for crn in crns {
@@ -4055,66 +4098,71 @@ pub fn adopt_generated_schedule(
 }
 
 /// A repeated course needs a distinct pin on every row. Only a standalone
-/// row can return to letting the generator choose its section.
+/// row can return to letting the generator choose its section. A missing
+/// legacy CRN is cleared here only when no other row could own it.
 pub fn clear_section(
     plan: &mut SchedulePlan,
     row_id: uuid::Uuid,
     index: &crate::index::CatalogIndex,
 ) -> bool {
+    if plan.term_code != index.catalog.term.code {
+        return false;
+    }
     let Some(i) = plan.courses.iter().position(|row| row.id == row_id) else {
         return false;
     };
-    let row = &plan.courses[i];
-    if plan.term_code != index.catalog.term.code
-        || plan
-            .courses
-            .iter()
-            .any(|other| other.id != row_id && other.key == row.key)
-    {
+    let choice = row_choices(plan, index).swap_remove(i);
+    if !choice.can_clear {
         return false;
     }
-    let pin = crate::planlogic::chosen_crn(row.pinned_crn.as_deref());
-    let before = plan.selected_crns.len();
+    let row = &mut plan.courses[i];
+    row.pinned_crn = None;
     plan.selected_crns.retain(|crn| {
-        Some(crn.as_str()) != pin
+        !choice.unavailable.contains(crn)
             && index
                 .section_crn(crn)
                 .is_none_or(|s| s.course_key() != row.key)
     });
-    let changed = pin.is_some() || plan.selected_crns.len() != before;
-    if changed {
-        plan.courses[i].pinned_crn = None;
+    true
+}
+
+/// Remove one unlisted selection by CRN without deciding which row it was for.
+pub fn remove_unlisted_crn(
+    plan: &mut SchedulePlan,
+    crn: &str,
+    index: &crate::index::CatalogIndex,
+) -> bool {
+    if plan.term_code != index.catalog.term.code || !unlisted_crns(plan, index).contains(&crn) {
+        return false;
     }
-    changed
+    plan.selected_crns.retain(|selected| selected != crn);
+    true
 }
 
 pub fn inputs_for(
     plan: &SchedulePlan,
     index: &crate::index::CatalogIndex,
 ) -> Vec<ScheduleCourseInput> {
-    let pins = pinned_sections(plan, Some(index));
-    let claimed: HashSet<String> = pins
+    let choices = row_choices(plan, index);
+    let claimed: HashSet<String> = choices
         .iter()
-        .flatten()
+        .flat_map(|choice| &choice.sections)
         .map(|section| section.crn.clone())
         .collect();
     let mut inputs = Vec::new();
-    for (course, selected) in plan.courses.iter().zip(pins) {
+    for (course, choice) in plan.courses.iter().zip(choices) {
+        let selected = choice.sections;
         let topics = index
             .course(&course.key)
             .is_some_and(|listed| listed.special_topics);
-        if let Some(crn) = crate::planlogic::chosen_crn(course.pinned_crn.as_deref()) {
-            if selected.is_empty() {
-                let listed = index.section_crn(crn);
-                let missing = listed.is_none_or(|section| section.course_key() != course.key);
-                if missing {
-                    inputs.push(locked_input(course, index, crn));
-                    continue;
-                }
-            }
-        } else if selected.is_empty() {
-            if let Some(missing) = missing_legacy_pin(plan, course, index) {
-                inputs.push(locked_input(course, index, missing));
+        if let Some(crn) = choice.unavailable.first() {
+            // A listed CRN repeated on a second row leaves that row open to the
+            // course's other sections.
+            let repeated_pin = index
+                .section_crn(crn)
+                .is_some_and(|section| section.course_key() == course.key);
+            if !repeated_pin {
+                inputs.push(locked_input(course, index, crn));
                 continue;
             }
         }

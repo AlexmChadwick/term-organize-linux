@@ -85,6 +85,7 @@ enum KeepFocus {
     Professors,
     RoomBuilding,
     RoomDate,
+    ScheduleResult,
 }
 
 impl KeepFocus {
@@ -95,6 +96,7 @@ impl KeepFocus {
             Self::Professors => "to-focus-professors",
             Self::RoomBuilding => "to-focus-rooms",
             Self::RoomDate => "to-focus-room-date",
+            Self::ScheduleResult => "to-focus-schedule-result",
         }
     }
 }
@@ -614,23 +616,38 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
     shell_ref.split.set_collapsed(collapsed);
     shell_ref.split.set_show_content(shows_content);
     shell_ref.reload_pane_share.take();
-    if let Some(which) = shell_ref.keep_focus.take() {
-        restore_focus(&page, which);
+    let mut result = None;
+    match shell_ref.keep_focus.take() {
+        Some(KeepFocus::ScheduleResult) => {
+            // Focus the new row now, not when idle, so a held arrow key keeps moving.
+            result = find_named(&page, KeepFocus::ScheduleResult.widget_name());
+            if let Some(row) = &result {
+                row.grab_focus();
+            }
+        }
+        Some(which) => restore_focus(&page, which),
+        None => {}
     }
-    if area_before == shell_ref.state.borrow().area
+    let keeps_scroll = area_before == shell_ref.state.borrow().area
         && scroll_values(&page).len() == saved_scroll.len()
-        && saved_scroll.iter().any(|value| *value > 1.0)
-    {
+        && saved_scroll.iter().any(|value| *value > 1.0);
+    if keeps_scroll || result.is_some() {
         let page = page.clone();
         let tries = Rc::new(Cell::new(0));
         glib::timeout_add_local(Duration::from_millis(50), move || {
             tries.set(tries.get() + 1);
             // The new page reports a zero scroll range until it is allocated.
-            let waiting = scroll_not_ready(&page, &saved_scroll) && tries.get() < 8;
-            if waiting {
+            let waiting = (keeps_scroll && scroll_not_ready(&page, &saved_scroll))
+                || result.as_ref().is_some_and(|row| row.height() == 0);
+            if waiting && tries.get() < 8 {
                 glib::ControlFlow::Continue
             } else {
-                apply_scroll(&page, &saved_scroll);
+                if keeps_scroll {
+                    apply_scroll(&page, &saved_scroll);
+                }
+                if let Some(row) = &result {
+                    reveal(row);
+                }
                 glib::ControlFlow::Break
             }
         });
@@ -696,6 +713,32 @@ fn apply_scroll(root: &gtk::Widget, values: &[f64]) {
         }
     }
     walk(root, values, &mut index);
+}
+
+/// Scroll every enclosing view just far enough to show `widget`.
+fn reveal(widget: &gtk::Widget) {
+    let mut target = widget.clone();
+    let mut parent = widget.parent();
+    while let Some(current) = parent {
+        if let Some(scrolled) = current.downcast_ref::<gtk::ScrolledWindow>() {
+            // Measure inside the scrolled content. Its own offset can be a frame old.
+            let content = scrolled.child().and_then(|child| {
+                if child.is::<gtk::Viewport>() {
+                    child.first_child()
+                } else {
+                    Some(child)
+                }
+            });
+            if let Some(bounds) = content.and_then(|content| target.compute_bounds(&content)) {
+                let top = f64::from(bounds.y());
+                scrolled
+                    .vadjustment()
+                    .clamp_page(top, top + f64::from(bounds.height()));
+            }
+            target = current.clone();
+        }
+        parent = current.parent();
+    }
 }
 
 fn restore_focus(root: &gtk::Widget, which: KeepFocus) {
@@ -2265,7 +2308,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         label.set_xalign(0.0);
         text.append(&label);
         if !course.chosen.is_empty() {
-            text.append(&dim_label(&format!("Saved CRN · {}", course.chosen)));
+            text.append(&dim_label(&course.chosen));
         }
         if let Some(pin) = &course.conflicting_pin {
             text.append(&dim_label(&format!(
@@ -2361,6 +2404,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     attach_schedule_drop(&main, shell);
     main.append(&course_list);
+    schedule_browser::append_unlisted(&main, shell, schedule_id, &snapshot.unlisted);
     let add = gtk::Entry::builder()
         .placeholder_text("Add a code, like CS 3000")
         .build();
@@ -2422,6 +2466,8 @@ struct ScheduleSnap {
     plans: Vec<(Uuid, String, usize, bool)>,
     plan: Option<SchedulePlan>,
     courses: Vec<ScheduleCourseLine>,
+    /// Unlisted CRNs that no row's Clear section removes.
+    unlisted: Vec<String>,
     pref_summary: String,
     preview: schedule_browser::Preview,
     suggestions: Vec<String>,
@@ -2452,20 +2498,39 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         .map(|p| (p.id, p.name.clone(), p.courses.len(), p.is_primary))
         .collect::<Vec<_>>();
     let plan = current_plan(&state).cloned();
+    let choices = plan
+        .as_ref()
+        .map(|p| schedule::row_choices(p, &state.index))
+        .unwrap_or_default();
+    let unlisted = plan
+        .as_ref()
+        .map(|p| schedule::unlisted_crns(p, &state.index))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|crn| {
+            !choices
+                .iter()
+                .any(|choice| choice.can_clear && choice.unavailable.iter().any(|c| c == crn))
+        })
+        .map(str::to_string)
+        .collect();
     let courses = plan
         .as_ref()
         .map(|p| {
             p.courses
                 .iter()
-                .zip(schedule::pinned_sections(p, Some(&state.index)))
-                .map(|(course, selected)| {
-                    let chosen = match planlogic::chosen_crn(course.pinned_crn.as_deref()) {
-                        Some(pin) if selected.is_empty() => format!("{pin} (unavailable)"),
-                        _ => selected
-                            .iter()
-                            .map(|s| s.crn.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", "),
+                .zip(&choices)
+                .map(|(course, choice)| {
+                    let missing = choice.unavailable.join(", ");
+                    let chosen = if choice.ambiguous {
+                        format!("Locked by unavailable CRN {missing}")
+                    } else if !missing.is_empty() {
+                        format!("Saved CRN · {missing} (unavailable)")
+                    } else if choice.is_locked() {
+                        let crns: Vec<_> = choice.sections.iter().map(|s| s.crn.as_str()).collect();
+                        format!("Saved CRN · {}", crns.join(", "))
+                    } else {
+                        String::new()
                     };
                     let credits = state.index.course(&course.key).and_then(|listed| {
                         if !listed.is_variable_credit() {
@@ -2480,11 +2545,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
                     });
                     ScheduleCourseLine {
                         id: course.id,
-                        can_clear: !chosen.is_empty()
-                            && !p
-                                .courses
-                                .iter()
-                                .any(|other| other.id != course.id && other.key == course.key),
+                        can_clear: choice.can_clear,
                         chosen,
                         conflicting_pin: planlogic::conflicting_degree_pin(
                             p,
@@ -2546,6 +2607,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         plans,
         plan,
         courses,
+        unlisted,
         pref_summary: prefs.summary_parts().join(" · "),
         preview,
         suggestions,

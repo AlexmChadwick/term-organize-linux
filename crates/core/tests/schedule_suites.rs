@@ -4923,6 +4923,97 @@ fn use_schedule_respects_vanished_pins_and_term_boundaries() {
     assert!(other.selected_crns.is_empty());
 }
 
+fn reload(plan: &SchedulePlan) -> SchedulePlan {
+    serde_json::from_str(&serde_json::to_string(plan).unwrap()).unwrap()
+}
+
+#[test]
+fn clearing_a_vanished_choice_reopens_the_only_row() {
+    let index = clashing_index();
+    let favorite = vec!["A1".to_string()];
+    for pin in [None, Some("GONE".to_string())] {
+        let mut plan = plan_with(&["CS 3000"], &["GONE"]);
+        plan.courses[0].pinned_crn = pin;
+        plan.favorite_combinations.push(favorite.clone());
+        let choice = schedule::row_choices(&plan, &index).remove(0);
+        assert_eq!(choice.unavailable, ["GONE"]);
+        assert!(choice.can_clear && !choice.ambiguous);
+        assert_eq!(
+            schedule::inputs_for(&plan, &index)[0]
+                .unavailable_pin
+                .as_deref(),
+            Some("GONE")
+        );
+
+        let id = plan.courses[0].id;
+        assert!(schedule::clear_section(&mut plan, id, &index));
+        let mut plan = reload(&plan);
+        assert!(plan.selected_crns.is_empty());
+        assert_eq!(plan.courses[0].pinned_crn, None);
+        assert!(!schedule::row_choices(&plan, &index)[0].is_locked());
+        assert!(!schedule::clear_section(&mut plan, id, &index));
+
+        let result = generate(
+            &schedule::inputs_for(&plan, &index),
+            &SchedulePreferences::default(),
+        );
+        expect_sets(&result, &[&["A1"]]);
+        assert_eq!(
+            schedule::adopt_generated_schedule(&mut plan, &favorite, &index),
+            1
+        );
+        assert_eq!(plan.selected_crns, ["A1"]);
+        assert_eq!(plan.favorite_combinations, [favorite.clone()]);
+    }
+}
+
+#[test]
+fn an_unowned_vanished_crn_is_removed_by_crn_only() {
+    let index = clashing_index();
+    // Two unchosen courses: both stay locked and neither row claims the CRN.
+    let mut plan = plan_with(&["CS 3000", "ENGW 1111"], &["GONE", "GONE2"]);
+    plan.favorite_combinations.push(vec!["A1".into()]);
+    for choice in schedule::row_choices(&plan, &index) {
+        assert!(choice.is_locked() && choice.ambiguous && !choice.can_clear);
+    }
+    let id = plan.courses[0].id;
+    let before = plan.clone();
+    assert!(!schedule::clear_section(&mut plan, id, &index));
+    assert!(!schedule::remove_unlisted_crn(&mut plan, "A1", &index));
+    assert_eq!(plan, before);
+    assert!(schedule::remove_unlisted_crn(&mut plan, "GONE", &index));
+    let mut plan = reload(&plan);
+    assert_eq!(plan.selected_crns, ["GONE2"]);
+    assert!(schedule::remove_unlisted_crn(&mut plan, "GONE2", &index));
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut plan, &["A1".into(), "C1".into()], &index),
+        2
+    );
+    assert_eq!(plan.favorite_combinations, before.favorite_combinations);
+
+    // A known choice for another course survives removal.
+    let mut plan = plan_with(&["CS 3000", "ENGW 1111"], &["A1", "GONE"]);
+    assert_eq!(schedule::unlisted_crns(&plan, &index), ["GONE"]);
+    assert!(schedule::remove_unlisted_crn(&mut plan, "GONE", &index));
+    assert_eq!(plan.selected_crns, ["A1"]);
+
+    // Neither topic of a repeated course is assumed to own the CRN.
+    let plan = plan_with(&["CS 3000", "CS 3000"], &["GONE"]);
+    assert!(schedule::row_choices(&plan, &index)
+        .iter()
+        .all(|choice| !choice.is_locked() && !choice.can_clear));
+    assert_eq!(schedule::unlisted_crns(&plan, &index), ["GONE"]);
+
+    // A missing CRN pinned to one row does not lock another, and is not
+    // offered for removal by CRN.
+    let mut plan = plan_with(&["CS 3000", "ENGW 1111"], &["GONE"]);
+    plan.courses[0].pinned_crn = Some("GONE".into());
+    let choices = schedule::row_choices(&plan, &index);
+    assert!(choices[0].can_clear && !choices[1].is_locked());
+    assert!(!schedule::remove_unlisted_crn(&mut plan, "GONE", &index));
+    assert_eq!(schedule::inputs_for(&plan, &index)[1].sections.len(), 1);
+}
+
 #[test]
 fn repeated_topics_keep_distinct_sections_and_first_course_order() {
     let index = tiny_index(

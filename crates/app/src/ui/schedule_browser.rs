@@ -189,8 +189,7 @@ impl Preview {
                 let shell = shell.clone();
                 button.connect_clicked(move |_| {
                     if let Some(i) = target {
-                        shell.borrow().state.borrow_mut().browser.picked = i;
-                        refresh(&shell);
+                        pick(&shell, i);
                     }
                 });
                 navigation.append(&button);
@@ -211,6 +210,7 @@ impl Preview {
             row.set_child(Some(&label));
             list.append(&row);
             if start + i == self.picked {
+                row.set_widget_name(KeepFocus::ScheduleResult.widget_name());
                 list.select_row(Some(&row));
             }
         }
@@ -221,8 +221,7 @@ impl Preview {
                 let Ok(i) = usize::try_from(row.index()) else {
                     return;
                 };
-                shell.borrow().state.borrow_mut().browser.picked = start + i;
-                refresh(&shell);
+                pick(&shell, start + i);
             }
         });
         main.append(
@@ -266,6 +265,41 @@ impl Preview {
         main.append(&actions);
         main.append(&dim_label("Use This Schedule fills unchosen sections only. Clear a saved section first to choose a different one."));
     }
+}
+
+/// Preview another result and leave keyboard focus on its row.
+fn pick(shell: &Rc<RefCell<Shell>>, i: usize) {
+    shell.borrow().state.borrow_mut().browser.picked = i;
+    hold_focus(shell, KeepFocus::ScheduleResult);
+    refresh(shell);
+}
+
+/// Offer removal by CRN when a missing section cannot be tied to one row.
+pub(super) fn append_unlisted(
+    main: &gtk::Box,
+    shell: &Rc<RefCell<Shell>>,
+    plan_id: Uuid,
+    crns: &[String],
+) {
+    if crns.is_empty() {
+        return;
+    }
+    main.append(&dim_label(
+        "These saved CRNs are not in the current catalog, and the plan does not record which course they were for. A course locked by one stays locked until you remove it.",
+    ));
+    let actions = wrapping_box();
+    for crn in crns {
+        let button = gtk::Button::with_label(&format!("Remove CRN {crn}"));
+        let shell = shell.clone();
+        let crn = crn.clone();
+        button.connect_clicked(move |_| {
+            edit(&shell, plan_id, true, |plan, index| {
+                schedule::remove_unlisted_crn(plan, &crn, index)
+            })
+        });
+        actions.append(&button);
+    }
+    main.append(&actions);
 }
 
 pub(super) fn clear(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -413,16 +447,18 @@ mod tests {
         None
     }
 
-    #[test]
-    #[ignore = "run with a fresh TERMORGANIZE_DATA under Xvfb, see CI"]
-    fn gtk_star_apply_and_clear() {
+    /// Open Schedules on a saved plan with these courses and selected CRNs.
+    fn open_plan(codes: &[&str], selected: &[&str]) -> gtk::Window {
         let dir = std::env::var_os("TERMORGANIZE_DATA").expect("isolated test directory");
         assert!(std::fs::read_dir(dir).unwrap().next().is_none());
         let mut data = UserData::default();
         data.preferences.has_completed_onboarding = true;
         data.preferences.selected_term_code = Some("202710".into());
         let plan = data.create_plan("Example", "202710");
-        data.add_course(CourseKey::parse("CS 3000").unwrap(), plan.id);
+        for code in codes {
+            data.add_course(CourseKey::parse(code).unwrap(), plan.id);
+        }
+        data.plans[0].selected_crns = selected.iter().map(|crn| crn.to_string()).collect();
         store::save(&data).unwrap();
 
         adw::init().unwrap();
@@ -432,12 +468,113 @@ mod tests {
         app.connect_startup(install_actions);
         app.register(None::<&gio::Cancellable>).unwrap();
         present(&app, Some("termorganize://schedule".into()), true);
-        let window = app.windows().remove(0);
-        let click = |label: &str| {
-            let button = button(window.upcast_ref(), label)
-                .unwrap_or_else(|| panic!("Missing schedule control {label}"));
-            button.emit_clicked();
-        };
+        app.windows().remove(0)
+    }
+
+    fn press(window: &gtk::Window, label: &str) {
+        button(window.upcast_ref(), label)
+            .unwrap_or_else(|| panic!("Missing schedule control {label}"))
+            .emit_clicked();
+    }
+
+    /// The focused result's text. Fails if focus is anywhere but a result.
+    fn focused_result(window: &gtk::Window) -> (gtk::ListBoxRow, String) {
+        let row = gtk::prelude::RootExt::focus(window)
+            .and_downcast::<gtk::ListBoxRow>()
+            .expect("focus stays on a result row");
+        assert!(row.is_selected());
+        let text = row.child().and_downcast::<gtk::Label>().unwrap().text();
+        (row, text.to_string())
+    }
+
+    /// Check the focused result's number and that Copy CRNs follows it.
+    fn assert_active(window: &gtk::Window, number: usize) {
+        let (_, text) = focused_result(window);
+        press(window, "Copy CRNs");
+        let copied = window
+            .clipboard()
+            .content()
+            .unwrap()
+            .value(glib::Type::STRING)
+            .unwrap()
+            .get::<String>()
+            .unwrap();
+        assert!(!copied.is_empty());
+        let shown = text.split(" · ").next().unwrap();
+        assert_eq!(shown, format!("{number}. {copied}"));
+    }
+
+    /// Emit the action GTK binds to Down (or End) on the focused result's list.
+    fn move_focus(window: &gtk::Window, step: gtk::MovementStep) {
+        focused_result(window)
+            .0
+            .parent()
+            .and_downcast::<gtk::ListBox>()
+            .unwrap()
+            .emit_move_cursor(step, 1, false, false);
+    }
+
+    fn settle() {
+        let done = Rc::new(Cell::new(false));
+        glib::timeout_add_local_once(Duration::from_millis(700), {
+            let done = done.clone();
+            move || done.set(true)
+        });
+        while !done.get() {
+            glib::MainContext::default().iteration(true);
+        }
+    }
+
+    fn list_scroll(row: &gtk::ListBoxRow) -> gtk::Adjustment {
+        row.ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+            .unwrap()
+            .vadjustment()
+    }
+
+    #[test]
+    #[ignore = "run with a fresh TERMORGANIZE_DATA under Xvfb, see CI"]
+    fn gtk_unlisted_crn_and_keyboard_results() {
+        let window = open_plan(&["ENGW 1111", "CS 3000"], &["GONE"]);
+        // Either course could own the CRN, so neither row offers to clear it.
+        assert!(button(window.upcast_ref(), "Clear section").is_none());
+        press(&window, "Remove CRN GONE");
+        assert!(store::load().plans[0].selected_crns.is_empty());
+        assert!(button(window.upcast_ref(), "Remove CRN GONE").is_none());
+
+        press(&window, "Generate");
+        settle();
+        find_named(window.upcast_ref(), KeepFocus::ScheduleResult.widget_name())
+            .unwrap()
+            .grab_focus();
+        assert_active(&window, 1);
+        move_focus(&window, gtk::MovementStep::DisplayLines);
+        assert_active(&window, 2);
+        move_focus(&window, gtk::MovementStep::DisplayLines);
+        assert_active(&window, 3);
+        move_focus(&window, gtk::MovementStep::BufferEnds);
+        assert_active(&window, PAGE_SIZE);
+        settle();
+        // The end of the page is scrolled into view, and Next returns to the top.
+        assert!(list_scroll(&focused_result(&window).0).value() > 1.0);
+        press(&window, "Next");
+        assert_active(&window, PAGE_SIZE + 1);
+        settle();
+        assert_active(&window, PAGE_SIZE + 1);
+        assert!(list_scroll(&focused_result(&window).0).value() < 1.0);
+        press(&window, "Previous");
+        assert_active(&window, 1);
+    }
+
+    #[test]
+    #[ignore = "run with a fresh TERMORGANIZE_DATA under Xvfb, see CI"]
+    fn gtk_star_apply_and_clear() {
+        let window = open_plan(&["CS 3000"], &["GONE"]);
+        let click = |label: &str| press(&window, label);
+        // The only course must own the missing CRN, so its row can clear it.
+        assert!(button(window.upcast_ref(), "Remove CRN GONE").is_none());
+        click("Clear section");
+        assert!(store::load().plans[0].selected_crns.is_empty());
         click("Generate");
         click("Add to Favorites");
         let starred = store::load().plans.remove(0);
