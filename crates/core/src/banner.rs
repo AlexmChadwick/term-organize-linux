@@ -2437,7 +2437,7 @@ mod tests {
         opted_in.last_waitlist_count = None;
         let (errors, outcome) = check(&opted_in, "", 2.);
         assert_eq!(errors.len(), 1);
-        assert_eq!(outcome.items, [opted_in.clone()]);
+        assert_eq!(outcome.items, std::slice::from_ref(&opted_in));
 
         let (errors, outcome) = check(&opted_in, complete, 2.);
         assert!(errors.is_empty() && outcome.alerts.is_empty());
@@ -2446,7 +2446,7 @@ mod tests {
         let (errors, outcome) = check(&queued, "", 3.);
         assert_eq!(errors, ["202710 (Banner omitted the waitlist for CRN 1)"]);
         assert!(outcome.alerts.is_empty() && outcome.missing_ids.is_empty());
-        assert_eq!(outcome.items, [queued.clone()]);
+        assert_eq!(outcome.items, std::slice::from_ref(&queued));
         let (_, outcome) = check(&queued, complete, 4.);
         assert!(outcome.alerts.is_empty());
 
