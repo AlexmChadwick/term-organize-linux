@@ -47,7 +47,12 @@ jobs:
         run: |
           dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
             cargo test -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
-      - name: Degree editor focus during attribute lookups
+      - name: Degree page focus and attribute lookups
         run: |
-          GDK_BACKEND=x11 GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
-            cargo test -p termorganize ui::degree_tests::degree_edits_survive_local_and_delayed_banner_answers -- --ignored --exact
+          # GTK is bound to one thread, so each test needs its own process.
+          for name in degree_edits_survive_local_and_delayed_banner_answers \
+            nupath_retry_keeps_keyboard_focus \
+            local_answers_do_not_wait_for_a_pending_banner_lookup; do
+            GDK_BACKEND=x11 GSK_RENDERER=cairo dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+              cargo test -p termorganize "ui::degree_tests::$name" -- --ignored --exact
+          done

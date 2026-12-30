@@ -2341,6 +2341,32 @@ fn anExplicitRetryRechecksOnlyTheRequestedMissingCourse() {
 }
 
 #[test]
+fn aWaitingLookupReloadsAnswersSavedByAnotherWorker() {
+    let directory = std::env::temp_dir().join(format!("attributes-{}", Uuid::new_v4()));
+    let keys = [key("CS 4100"), key("CS 4200")];
+    let source =
+        FakeSections::new(&[("202710", &[("CS 4100", &["NCEX"]), ("CS 4200", &["NCCE"])])]);
+    let mut waiting = AttributeRepository::new(source.clone(), &directory);
+    assert!(waiting.local_answers(&keys, &[]).is_empty());
+    let saved = AttributeRepository::new(source.clone(), &directory).lookup(&keys[..1], &[]);
+
+    waiting.reload();
+    let answers = waiting.lookup_unlisted(&keys, &[]);
+    assert_eq!(answers[&keys[0]], saved[&keys[0]]);
+    // The second request names only the course that is still unanswered.
+    assert_eq!(
+        *source.calls.borrow(),
+        vec![
+            ("202710".into(), vec![keys[0].clone()]),
+            ("202710".into(), vec![keys[1].clone()]),
+        ]
+    );
+    let mut fresh = AttributeRepository::new(source, &directory);
+    assert_eq!(fresh.local_answers(&keys, &[]), answers);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn failuresAreNotCached() {
     let banner = FakeSections::new(&[("202610", &[("HIST 1130", &["NCDD"])])]);
     banner.failing.borrow_mut().insert("202650".into());

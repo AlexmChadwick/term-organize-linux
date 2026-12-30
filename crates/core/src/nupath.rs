@@ -245,6 +245,20 @@ pub trait AttributeSource {
     ) -> Result<HashMap<CourseKey, HashSet<String>>, String>;
 }
 
+impl<T: AttributeSource + ?Sized> AttributeSource for std::sync::Arc<T> {
+    fn terms(&self) -> Result<Vec<Term>, String> {
+        (**self).terms()
+    }
+
+    fn section_attributes(
+        &self,
+        term: &str,
+        courses: &[CourseKey],
+    ) -> Result<HashMap<CourseKey, HashSet<String>>, String> {
+        (**self).section_attributes(term, courses)
+    }
+}
+
 /// Attributes of a course's sections, or why they weren't found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttributeLookup {
@@ -305,6 +319,13 @@ impl<F: AttributeSource> AttributeRepository<F> {
         }
     }
 
+    /// Drop the in-memory cache so the next call reads what another worker saved.
+    pub fn reload(&mut self) {
+        self.entries.clear();
+        self.loaded = false;
+        self.dirty = false;
+    }
+
     /// An explicit retry can bypass the week-long negative cache for these keys
     /// without discarding any confirmed attributes or other courses' results.
     pub fn forget_missing(&mut self, keys: &[CourseKey]) {
@@ -344,6 +365,27 @@ impl<F: AttributeSource> AttributeRepository<F> {
         indexes: &[CatalogIndex],
     ) -> HashMap<CourseKey, AttributeLookup> {
         let mut results = self.local_answers(keys, indexes);
+        let remaining: Vec<_> = keys
+            .iter()
+            .filter(|key| !results.contains_key(key))
+            .cloned()
+            .collect();
+        let loaded: Vec<_> = indexes
+            .iter()
+            .map(|index| index.catalog.term.clone())
+            .collect();
+        results.extend(self.lookup_unlisted(&remaining, &loaded));
+        results
+    }
+
+    /// Answers for courses that no loaded schedule lists, from the cache and then
+    /// Banner. `loaded` names the schedules already checked, so Banner skips them.
+    pub fn lookup_unlisted(
+        &mut self,
+        keys: &[CourseKey],
+        loaded: &[Term],
+    ) -> HashMap<CourseKey, AttributeLookup> {
+        let mut results = self.local_answers(keys, &[]);
         let mut seen = HashSet::new();
         let mut remaining = Vec::new();
         for key in keys {
@@ -373,20 +415,13 @@ impl<F: AttributeSource> AttributeRepository<F> {
             }
             return results;
         }
-        for index in indexes {
-            if index.catalog.term.college() == College::Neu
-                && !terms
-                    .iter()
-                    .any(|term| term.code == index.catalog.term.code)
-            {
-                terms.push(index.catalog.term.clone());
+        for term in loaded {
+            if term.college() == College::Neu && !terms.iter().any(|have| have.code == term.code) {
+                terms.push(term.clone());
             }
         }
         let window = attribute_window(&terms, self.window_months);
-        let loaded: HashSet<String> = indexes
-            .iter()
-            .map(|index| index.catalog.term.code.clone())
-            .collect();
+        let loaded: HashSet<String> = loaded.iter().map(|term| term.code.clone()).collect();
         for term in window.iter().filter(|term| !loaded.contains(&term.code)) {
             let mut start = 0;
             while start < remaining.len() {
@@ -509,7 +544,9 @@ impl<F: AttributeSource> AttributeRepository<F> {
         if let Some(parent) = self.file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&self.file, bytes);
+        // Another worker may read this file while it is being replaced.
+        let tmp = self.file.with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.file));
     }
 }
 

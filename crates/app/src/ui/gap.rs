@@ -2,10 +2,12 @@
 //! petition questions, and the rest of the preferences survey.
 
 use super::*;
+use std::sync::{Arc, Mutex, PoisonError};
 use termorganize_core::archive;
 use termorganize_core::catalog;
 use termorganize_core::course_info::{self, CourseInfoRepository};
 use termorganize_core::editing;
+use termorganize_core::nupath::AttributeSource;
 use termorganize_core::offering::{OfferingHistory, OfferingRepository, OfferingSource};
 use termorganize_core::outline::{
     GroupKind, ItemKind, PathContent, RequisiteItem, RequisiteLayout, RequisitePart,
@@ -277,7 +279,7 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
     });
 }
 
-fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
+pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
     let code = index.catalog.term.code.clone();
     {
         let shell_ref = shell.borrow();
@@ -290,7 +292,7 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
         state.attribute_lookups.clear();
-        state.retry_attributes.clear();
+        state.degree_work = DegreeWork::default();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
         persist(&mut state);
@@ -379,6 +381,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                         state.index = index;
                         if live {
                             state.attribute_lookups.remove(&key);
+                            state.degree_work = DegreeWork::default();
                         }
                         state.generated.clear();
                         state.picked = 0;
@@ -1267,103 +1270,172 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
     views
 }
 
+/// Degree lookups in flight for the open catalog. Replacing this value drops
+/// their replies and cancels any that are still waiting for Banner.
+#[derive(Default)]
+pub(super) struct DegreeWork {
+    token: Arc<()>,
+    /// A worker is reading schedules. Courses added meanwhile wait for it.
+    pub(super) reading: bool,
+    history_requested: bool,
+    pub(super) requested: HashSet<CourseKey>,
+}
+
+pub(super) struct DegreeSources {
+    pub(super) indexes: Arc<dyn Fn(&CatalogIndex) -> Vec<CatalogIndex> + Send + Sync>,
+    pub(super) banner: Arc<dyn AttributeSource + Send + Sync>,
+    pub(super) directory: PathBuf,
+    /// Held while asking Banner and writing the attribute cache.
+    pub(super) banner_turn: Arc<Mutex<()>>,
+}
+
+impl Default for DegreeSources {
+    fn default() -> Self {
+        Self {
+            indexes: Arc::new(termorganize_core::offering::indexes_for_history),
+            banner: Arc::new(BannerClient::default()),
+            directory: store::data_dir(),
+            banner_turn: Arc::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DegreeReply {
+    history: Option<OfferingHistory>,
+    answers: HashMap<CourseKey, AttributeLookup>,
+    done: bool,
+}
+
+// Read schedules and the attribute cache on a worker and publish what they
+// answer. Only courses they do not answer wait for a turn with Banner.
 pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<CourseKey>) {
     let shell_ref = shell.borrow();
     let mut state = shell_ref.state.borrow_mut();
-    let need_attributes = !loading.is_empty() && !state.loading_attributes;
-    let history_keys = if state.offering.checked_terms.is_empty() {
-        active_degree_id(&state)
-            .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
-            .map(plan_keys)
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
-    if history_keys.is_empty() && !need_attributes {
+    if state.degree_work.reading {
         return;
     }
-    let indexes = termorganize_core::offering::indexes_for_history(&state.index);
-    if !history_keys.is_empty() {
-        state.offering = local_history(&indexes, &history_keys);
-    }
-    if !need_attributes {
-        return;
-    }
-
-    drop(state);
-    drop(shell_ref);
-    start_attribute_lookup(
-        shell,
-        loading,
-        indexes,
-        AttributeRepository::new(BannerClient::default(), store::data_dir()),
-    );
-}
-
-// One worker owns the attribute cache at a time. Publish local answers
-// before asking Banner about courses absent from every loaded term.
-pub(super) fn start_attribute_lookup(
-    shell: &Rc<RefCell<Shell>>,
-    loading: &HashSet<CourseKey>,
-    indexes: Vec<CatalogIndex>,
-    mut repo: AttributeRepository<impl termorganize_core::nupath::AttributeSource + Send + 'static>,
-) {
-    let shell_ref = shell.borrow();
-    let mut state = shell_ref.state.borrow_mut();
-    state.loading_attributes = true;
-    let term = state.index.catalog.term.code.clone();
-    let sections_updated_at = state.index.catalog.sections_updated_at;
-    let keys: Vec<_> = loading.iter().cloned().collect();
-    let retry: Vec<_> = keys
-        .iter()
-        .filter(|key| state.retry_attributes.remove(*key))
+    let history_keys =
+        if state.offering.checked_terms.is_empty() && !state.degree_work.history_requested {
+            active_degree_id(&state)
+                .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
+                .map(plan_keys)
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+    let keys: Vec<_> = loading
+        .difference(&state.degree_work.requested)
         .cloned()
         .collect();
+    if history_keys.is_empty() && keys.is_empty() {
+        return;
+    }
+    let retry: Vec<_> = keys
+        .iter()
+        .filter(|key| state.retry_attributes.contains(key))
+        .cloned()
+        .collect();
+    state.degree_work.reading = true;
+    state.degree_work.history_requested |= !history_keys.is_empty();
+    state.degree_work.requested.extend(keys.iter().cloned());
+    let token = Arc::downgrade(&state.degree_work.token);
+    let selected = state.index.clone();
+    let sources = &shell_ref.degree_sources;
+    let read_indexes = sources.indexes.clone();
+    let banner_turn = sources.banner_turn.clone();
+    let mut repo = AttributeRepository::new(sources.banner.clone(), &sources.directory);
+    let requested = keys.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        repo.forget_missing(&retry);
-        let local = repo.local_answers(&keys, &indexes);
-        let remaining: Vec<_> = keys
-            .into_iter()
-            .filter(|key| !local.contains_key(key))
-            .collect();
-        if !local.is_empty() && tx.send((local, remaining.is_empty())).is_err() {
-            return;
-        }
-        if !remaining.is_empty() {
-            let _ = tx.send((repo.lookup(&remaining, &indexes), true));
+    std::thread::spawn({
+        let token = token.clone();
+        move || {
+            let indexes = read_indexes(&selected);
+            let history =
+                (!history_keys.is_empty()).then(|| local_history(&indexes, &history_keys));
+            let mut answers = repo.local_answers(&keys, &indexes);
+            answers
+                .retain(|key, answer| *answer != AttributeLookup::NotFound || !retry.contains(key));
+            let remaining: Vec<_> = keys
+                .into_iter()
+                .filter(|key| !answers.contains_key(key))
+                .collect();
+            let loaded: Vec<_> = indexes
+                .iter()
+                .map(|index| index.catalog.term.clone())
+                .collect();
+            // Waiting for Banner can take minutes. Do not hold every schedule meanwhile.
+            drop((indexes, selected));
+            let done = remaining.is_empty();
+            let reply = DegreeReply {
+                history,
+                answers,
+                done,
+            };
+            if tx.send(reply).is_err() || done {
+                return;
+            }
+            let _turn = banner_turn.lock().unwrap_or_else(PoisonError::into_inner);
+            if token.strong_count() == 0 {
+                return;
+            }
+            repo.reload();
+            repo.forget_missing(&retry);
+            let _ = tx.send(DegreeReply {
+                answers: repo.lookup_unlisted(&remaining, &loaded),
+                done: true,
+                ..DegreeReply::default()
+            });
         }
     });
     let shell = shell.clone();
-    let requested = loading.clone();
+    let mut reading = true;
     glib::timeout_add_local(Duration::from_millis(200), move || {
         use std::sync::mpsc::TryRecvError;
-        let (answers, done) = match rx.try_recv() {
+        if token.strong_count() == 0 {
+            return glib::ControlFlow::Break;
+        }
+        let reply = match rx.try_recv() {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            Err(TryRecvError::Disconnected) => (HashMap::new(), true),
+            Err(TryRecvError::Disconnected) => DegreeReply {
+                done: true,
+                ..DegreeReply::default()
+            },
         };
+        let mut history_changed = false;
         {
             let shell_ref = shell.borrow();
             let mut state = shell_ref.state.borrow_mut();
-            state.loading_attributes = !done;
-            if state.index.catalog.term.code == term
-                && state.index.catalog.sections_updated_at == sections_updated_at
-            {
-                state.attribute_lookups.extend(answers);
-                if done {
-                    // A lost worker reply must not restart the request on every redraw.
-                    for key in &requested {
-                        state
-                            .attribute_lookups
+            if std::mem::take(&mut reading) {
+                state.degree_work.reading = false;
+            }
+            // A finished older-term check has more history than this.
+            if let Some(history) = reply.history {
+                if state.offering.checked_terms.is_empty() {
+                    state.offering = history;
+                    history_changed = true;
+                }
+            }
+            let mut answers = reply.answers;
+            if reply.done {
+                // A lost worker reply must not restart the request on every redraw.
+                for key in &requested {
+                    if state.degree_work.requested.contains(key) {
+                        answers
                             .entry(key.clone())
                             .or_insert(AttributeLookup::Failed);
                     }
                 }
             }
+            for (key, answer) in answers {
+                state.degree_work.requested.remove(&key);
+                state.retry_attributes.remove(&key);
+                state.attribute_lookups.insert(key, answer);
+            }
         }
-        refresh_degree_data(&shell, false);
-        if done {
+        refresh_degree_data(&shell, history_changed, false);
+        if reply.done {
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue
@@ -1476,7 +1548,7 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
                 &shell,
                 &format!("Checked {checked} terms. {found} older catalog entries."),
             );
-            refresh_degree_data(&shell, true);
+            refresh_degree_data(&shell, true, true);
             glib::ControlFlow::Break
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -1523,7 +1595,39 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
     });
     attach_semester_drop(&list, shell, semester.id, count);
     card.append(&list);
-    for suggestion in &semester.suggestions {
+    let moves = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    moves.set_widget_name(&format!("suggestions-{}", semester.id));
+    show_suggestions(&moves, shell, &semester.suggestions);
+    card.append(&moves);
+    card.upcast()
+}
+
+/// Fills in offering history without rebuilding the course rows, so their
+/// steppers and buttons keep focus.
+pub(super) fn show_offering_history(shell: &Rc<RefCell<Shell>>, root: &gtk::Box) {
+    for semester in semester_snapshot(shell) {
+        for course in &semester.courses {
+            let name = format!("offering-{}", course.id);
+            if let Some(label) = find_named(root.upcast_ref(), &name).and_downcast::<gtk::Label>() {
+                label.set_text(&course.detail);
+                label.set_visible(!course.detail.is_empty());
+            }
+        }
+        let name = format!("suggestions-{}", semester.id);
+        if let Some(moves) = find_named(root.upcast_ref(), &name).and_downcast::<gtk::Box>() {
+            show_suggestions(&moves, shell, &semester.suggestions);
+        }
+    }
+}
+
+fn show_suggestions(
+    moves: &gtk::Box,
+    shell: &Rc<RefCell<Shell>>,
+    suggestions: &[reorder::Suggestion],
+) {
+    super::clear_panel(moves);
+    moves.set_visible(!suggestions.is_empty());
+    for suggestion in suggestions {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
         row.append(&selectable(&suggestion.title));
         row.append(&dim_label(&suggestion.reasons.join(" · ")));
@@ -1534,9 +1638,8 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
             move |_| apply_move(&shell, &suggestion)
         });
         row.append(&apply);
-        card.append(&row);
+        moves.append(&row);
     }
-    card.upcast()
 }
 
 fn course_drag_row(
@@ -1557,9 +1660,10 @@ fn course_drag_row(
     label.set_xalign(0.0);
     label.set_wrap(true);
     text.append(&label);
-    if !course.detail.is_empty() {
-        text.append(&dim_label(&course.detail));
-    }
+    let detail = dim_label(&course.detail);
+    detail.set_widget_name(&format!("offering-{}", course.id));
+    detail.set_visible(!course.detail.is_empty());
+    text.append(&detail);
     if let Some(note) = &course.cps {
         text.append(&dim_label(note));
     }
