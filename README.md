@@ -119,10 +119,7 @@ With the build dependencies above plus `appstream`, `desktop-file-utils`, `librs
 ```bash
 cargo build --locked --release -p termorganize
 flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
-appdir=$(mktemp -d)
-packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
-packaging/verify-install.sh "$appdir/usr"
-appstreamcli validate-tree --no-net "$appdir"
+packaging/test-install.sh "${CARGO_TARGET_DIR:-target}/release/termorganize"
 ```
 
 For the complete x86_64 bundles, install the system packages and Flatpak runtimes listed in [the release workflow](.github/workflows/release.yml), then run `packaging/build-release.sh`. It vendors locked crates, builds the Flatpak and runs linuxdeploy with the GTK 4 plugin. It checks each installation and leaves the unsigned bundles and `AppDir` in `dist/`. The script does not publish anything.

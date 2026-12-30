@@ -46,10 +46,7 @@ jobs:
         run: |
           shellcheck packaging/*.sh
           flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
-          appdir=$(mktemp -d)
-          packaging/install-app.sh target/release/termorganize "$appdir/usr"
-          packaging/verify-install.sh "$appdir/usr"
-          appstreamcli validate-tree --no-net "$appdir"
+          packaging/test-install.sh target/release/termorganize
       - name: Layout smoke
         run: |
           mkdir -p /tmp/termorganize-smoke
