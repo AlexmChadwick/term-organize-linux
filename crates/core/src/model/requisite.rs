@@ -1,7 +1,7 @@
 use super::section::CourseKey;
-use serde::de::{self, MapAccess, Visitor};
+use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::fmt;
+use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Requisite {
@@ -12,6 +12,14 @@ pub enum Requisite {
 }
 
 impl Requisite {
+    pub(crate) fn any_course(&self, matches: &impl Fn(&CourseKey) -> bool) -> bool {
+        match self {
+            Self::Course(key) => matches(key),
+            Self::Test { .. } => false,
+            Self::And(items) | Self::Or(items) => items.iter().any(|item| item.any_course(matches)),
+        }
+    }
+
     pub fn referenced_courses(&self) -> Vec<CourseKey> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -163,47 +171,36 @@ impl Serialize for Requisite {
 
 impl<'de> Deserialize<'de> for Requisite {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Requisite;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                write!(f, "requisite object")
+        // Swift's decodeIfPresent checks keys in this order, regardless of JSON
+        // field order. Null falls through. Only the chosen node must be valid.
+        fn decode<E: de::Error>(node: &Value) -> Result<Requisite, E> {
+            if !node.is_object() {
+                return Err(E::custom("expected a requisite object"));
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut subject = None;
-                let mut number = None;
-                let mut test = None;
-                let mut score = None;
-                let mut and = None;
-                let mut or = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "s" => subject = Some(map.next_value()?),
-                        "n" => number = Some(map.next_value()?),
-                        "test" => test = Some(map.next_value()?),
-                        "score" => score = Some(map.next_value()?),
-                        "and" => and = Some(map.next_value()?),
-                        "or" => or = Some(map.next_value()?),
-                        _ => {
-                            let _ = map.next_value::<de::IgnoredAny>()?;
-                        }
-                    }
+            for kind in ["and", "or"] {
+                if !node[kind].is_null() {
+                    let items = node[kind]
+                        .as_array()
+                        .ok_or_else(|| E::custom(format!("expected an array for {kind}")))?;
+                    let children = items.iter().map(decode).collect::<Result<_, E>>()?;
+                    return Ok(if kind == "and" {
+                        Requisite::And(children)
+                    } else {
+                        Requisite::Or(children)
+                    });
                 }
-                if let Some(items) = and {
-                    return Ok(Requisite::And(items));
-                }
-                if let Some(items) = or {
-                    return Ok(Requisite::Or(items));
-                }
-                if let Some(name) = test {
-                    return Ok(Requisite::Test { name, score });
-                }
-                Ok(Requisite::Course(CourseKey {
-                    subject: subject.ok_or_else(|| de::Error::missing_field("s"))?,
-                    number: number.ok_or_else(|| de::Error::missing_field("n"))?,
-                }))
             }
+            if !node["test"].is_null() {
+                return Ok(Requisite::Test {
+                    name: String::deserialize(&node["test"]).map_err(E::custom)?,
+                    score: Option::<f64>::deserialize(&node["score"]).map_err(E::custom)?,
+                });
+            }
+            Ok(Requisite::Course(CourseKey {
+                subject: String::deserialize(&node["s"]).map_err(E::custom)?,
+                number: String::deserialize(&node["n"]).map_err(E::custom)?,
+            }))
         }
-        deserializer.deserialize_map(V)
+        decode(&Value::deserialize(deserializer)?)
     }
 }

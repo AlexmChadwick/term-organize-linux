@@ -628,20 +628,7 @@ impl<F, O> CourseInfoStore<F, O> {
 
     /// True when `derived` changed.
     fn rebuild_equivalences(&mut self) -> bool {
-        let groups: Vec<Vec<CourseKey>> = self
-            .infos
-            .values()
-            .filter(|info| !info.equivalents.is_empty())
-            .map(|info| {
-                let mut group = vec![info.key.clone()];
-                group.extend(info.equivalents.iter().cloned());
-                group
-            })
-            .collect();
-        let mut result = CourseEquivalences::from_groups(&groups);
-        for index in &self.indexes {
-            result = result.merging(&CourseEquivalences::from_cross_listed(index));
-        }
+        let result = CourseEquivalences::from_catalogs(&self.indexes, &self.infos);
         if result == self.derived {
             return false;
         }

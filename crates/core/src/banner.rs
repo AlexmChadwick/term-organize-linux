@@ -18,18 +18,20 @@ impl SubjectLookup {
     pub fn new(subjects: &[Subject]) -> Self {
         let mut by_name = HashMap::new();
         for s in subjects {
-            by_name.insert(s.name.to_ascii_lowercase(), s.code.clone());
-            by_name.insert(s.code.to_ascii_lowercase(), s.code.clone());
+            by_name.insert(lowercase_nfc(&s.name), s.code.clone());
+            by_name.insert(lowercase_nfc(&s.code), s.code.clone());
         }
         Self { by_name }
     }
     pub fn code(&self, name: &str) -> String {
         let trimmed = name.trim();
-        if let Some(code) = self.by_name.get(&trimmed.to_ascii_lowercase()) {
+        if let Some(code) = self.by_name.get(&lowercase_nfc(trimmed)) {
             return code.clone();
         }
-        if let Some(m) = Regex::new(r"\s+-\s+[A-Z]{2,5}$").unwrap().find(trimmed) {
-            let base = trimmed[..m.start()].to_ascii_lowercase();
+        static CAMPUS: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"\s+-\s+[A-Z]{2,5}$").unwrap());
+        if let Some(m) = CAMPUS.find(trimmed) {
+            let base = lowercase_nfc(&trimmed[..m.start()]);
             if let Some(code) = self.by_name.get(&base) {
                 return code.clone();
             }

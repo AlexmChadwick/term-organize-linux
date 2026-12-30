@@ -6,6 +6,7 @@ use termorganize_core::archive;
 use termorganize_core::catalog;
 use termorganize_core::course_info::{self, CourseInfoRepository};
 use termorganize_core::editing;
+use termorganize_core::index::{CourseDependent, PrerequisiteRole};
 use termorganize_core::offering::{OfferingHistory, OfferingRepository, OfferingSource};
 use termorganize_core::outline::{
     GroupKind, ItemKind, PathContent, RequisiteItem, RequisiteLayout, RequisitePart,
@@ -38,7 +39,7 @@ pub fn install_css() {
     let provider = gtk::CssProvider::new();
     provider.load_from_string(
         ".req-chip { padding: 2px 4px; }
-         .req-grey { opacity: 0.5; }
+         .req-unoffered { font-weight: normal; }
          .req-branch { margin-left: 12px; padding: 4px; }
          .semester-card { padding: 12px; }
          .day-toggle { min-width: 2.75em; padding: 6px 8px; }",
@@ -856,31 +857,7 @@ fn render_missing_course(
         }
     }
 
-    let dependents: Vec<CourseKey> = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state
-            .index
-            .courses
-            .iter()
-            .filter(|c| {
-                c.prereqs
-                    .as_ref()
-                    .is_some_and(|r| r.referenced_courses().contains(key))
-            })
-            .map(|c| c.key())
-            .collect()
-    };
-    if !dependents.is_empty() {
-        root.append(&heading_label("Leads to"));
-        root.append(&selectable(
-            &dependents
-                .iter()
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
+    append_dependents(shell, &root, key);
 
     root.append(&heading_label("0 sections"));
     root.append(&dim_label("No sections in this term."));
@@ -928,6 +905,87 @@ pub fn attach_named_course_drag(widget: &impl IsA<gtk::Widget>) {
     widget.add_controller(source);
 }
 
+pub(super) fn append_dependents(shell: &Rc<RefCell<Shell>>, root: &gtk::Box, key: &CourseKey) {
+    let dependents = shell.borrow().state.borrow().index.dependents(key);
+    let shell = shell.clone();
+    append_dependent_buttons(root, dependents, move |key| open_course_window(&shell, key));
+}
+
+fn append_dependent_buttons(
+    root: &gtk::Box,
+    dependents: Vec<CourseDependent>,
+    open: impl Fn(&CourseKey) + Clone + 'static,
+) {
+    const LIMIT: usize = 12;
+    if dependents.is_empty() {
+        return;
+    }
+    root.append(&heading_label("Leads to"));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    draw_dependents(&content, &dependents[..dependents.len().min(LIMIT)], &open);
+    root.append(&content);
+    if dependents.len() > LIMIT {
+        let show_all = gtk::Button::with_label(&format!("Show All {}", dependents.len()));
+        show_all.set_halign(gtk::Align::Start);
+        show_all.connect_clicked(move |button| {
+            while let Some(child) = content.first_child() {
+                content.remove(&child);
+            }
+            let buttons = draw_dependents(&content, &dependents, &open);
+            // Resume at the first newly revealed course when Show All disappears.
+            buttons[LIMIT].grab_focus();
+            button.set_visible(false);
+        });
+        root.append(&show_all);
+    }
+}
+
+fn draw_dependents(
+    content: &gtk::Box,
+    dependents: &[CourseDependent],
+    open: &(impl Fn(&CourseKey) + Clone + 'static),
+) -> Vec<gtk::Button> {
+    let mut buttons = Vec::with_capacity(dependents.len());
+    for group in dependents.chunk_by(|a, b| a.role == b.role) {
+        let role = match group[0].role {
+            PrerequisiteRole::Required => Some(("Required", "required prerequisite")),
+            PrerequisiteRole::Option => Some(("One option", "one option among its prerequisites")),
+            PrerequisiteRole::Unknown => None,
+        };
+        if let Some((caption, _)) = role {
+            content.append(&dim_label(caption));
+        }
+        let row = wrapping_box();
+        for dependent in group {
+            let item = RequisiteItem {
+                kind: ItemKind::Course(dependent.key.clone()),
+                is_complete: false,
+                via: None,
+                is_offered: dependent.is_offered,
+            };
+            let button = chip_button(&item, open.clone());
+            let description: Vec<&str> = role
+                .map(|(_, description)| description)
+                .into_iter()
+                .chain((!dependent.is_offered).then_some("Not offered this term"))
+                .collect();
+            if !description.is_empty() {
+                button.update_property(&[gtk::accessible::Property::Description(
+                    &description.join(". "),
+                )]);
+            }
+            // Only the button should be a tab stop, not its flow box wrapper.
+            let child = gtk::FlowBoxChild::new();
+            child.set_focusable(false);
+            child.set_child(Some(&button));
+            row.append(&child);
+            buttons.push(button);
+        }
+        content.append(&row);
+    }
+    buttons
+}
+
 pub fn requisite_block(
     shell: &Rc<RefCell<Shell>>,
     requisite: &Requisite,
@@ -946,12 +1004,13 @@ pub fn requisite_block(
         let completed: HashSet<CourseKey> = plan
             .map(|plan| plan.completed_keys().into_iter().collect())
             .unwrap_or_default();
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-            &CourseEquivalences::from_declarations(
-                plan.map(|plan| plan.course_equivalences.as_slice())
-                    .unwrap_or(&[]),
-            ),
-        );
+        let equivalences =
+            state
+                .catalog_equivalences()
+                .merging(&CourseEquivalences::from_declarations(
+                    plan.map(|plan| plan.course_equivalences.as_slice())
+                        .unwrap_or(&[]),
+                ));
         (offered, completed, equivalences)
     };
     let Some(layout) = RequisiteLayout::build(
@@ -1044,12 +1103,19 @@ fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind
 }
 
 fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
+    let shell = shell.clone();
+    chip_button(item, move |key| open_course_window(&shell, key)).upcast()
+}
+
+fn chip_button(item: &RequisiteItem, open: impl Fn(&CourseKey) + 'static) -> gtk::Button {
     let text = match &item.kind {
         ItemKind::Course(key) => {
             if let Some(via) = &item.via {
                 format!("{key} via {via}")
             } else if item.is_complete {
                 format!("{key} · done")
+            } else if item.is_greyed_out() {
+                format!("{key} · not offered")
             } else {
                 key.to_string()
             }
@@ -1066,15 +1132,12 @@ fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
         button.add_css_class("suggested-action");
     }
     if item.is_greyed_out() {
-        button.add_css_class("req-grey");
+        button.add_css_class("req-unoffered");
     }
     if let Some(key) = item.course_key().cloned() {
-        button.connect_clicked({
-            let shell = shell.clone();
-            move |_| open_course_window(&shell, &key)
-        });
+        button.connect_clicked(move |_| open(&key));
     }
-    button.upcast()
+    button
 }
 
 /// Small whole-number stepper. The label reads `Credits: 4 (1 to 8)`.
@@ -1180,9 +1243,7 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
         return vec![];
     };
     let history = &state.offering;
-    let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-        &CourseEquivalences::from_declarations(&plan.course_equivalences),
-    );
+    let equivalences = state.catalog_equivalences();
     let mut views = Vec::new();
     for term in &plan.terms {
         let mut courses = Vec::new();
@@ -1666,9 +1727,7 @@ pub fn petition_section(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let Some(requirements) = state.requirements.get(&plan.id) else {
             return root.upcast();
         };
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-            &CourseEquivalences::from_declarations(&plan.course_equivalences),
-        );
+        let equivalences = state.catalog_equivalences();
         let questions = petition::questions(plan, requirements, &equivalences, None);
         let audit = DegreeAudit::run(
             plan,
@@ -2671,9 +2730,11 @@ fn equivalence_prompts(shell: &Rc<RefCell<Shell>>) -> Vec<(CourseKey, CourseKey,
     else {
         return vec![];
     };
-    let known = CourseEquivalences::from_cross_listed(&state.index).merging(
-        &CourseEquivalences::from_declarations(&plan.course_equivalences),
-    );
+    let known = state
+        .catalog_equivalences()
+        .merging(&CourseEquivalences::from_declarations(
+            &plan.course_equivalences,
+        ));
     let dismissed: HashSet<String> = state.dismissed_pairs.iter().cloned().collect();
     let mut plan_titles = HashMap::new();
     let mut retired = Vec::new();
@@ -2771,14 +2832,12 @@ fn declare_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
         else {
             return;
         };
-        let known = CourseEquivalences::from_declarations(&plan.course_equivalences);
-        if taken != counts_as && !known.are_equivalent(taken, counts_as) {
-            plan.course_equivalences.push(CourseEquivalence {
-                id: Uuid::new_v4(),
-                course: taken.clone(),
-                counts_as: counts_as.clone(),
-                note: String::new(),
-            });
+        if termorganize_core::equivalences::declare_equivalence(
+            plan,
+            taken.clone(),
+            counts_as.clone(),
+            "",
+        ) {
             plan.updated_at = Some(now_secs().to_string());
             persist(&mut state);
         }
@@ -2805,6 +2864,103 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn focused_button(window: &gtk::Window, label: &str) -> gtk::Button {
+        let focused = gtk::prelude::GtkWindowExt::focus(window).expect("a focused widget");
+        let button = focused
+            .downcast::<gtk::Button>()
+            .expect("focus on a button");
+        assert_eq!(button.label().as_deref(), Some(label));
+        button
+    }
+
+    fn check_dependent(window: &gtk::Window, number: u32) -> gtk::Button {
+        use glib::translate::{from_glib_full, ToGlibPtr};
+
+        let button = focused_button(
+            window,
+            &match number {
+                3005 | 3013 => format!("CS {number} · not offered"),
+                _ => format!("CS {number}"),
+            },
+        );
+        let expected = match number {
+            3005 => c"required prerequisite. Not offered this term",
+            3013 => c"Not offered this term",
+            3000..=3004 => c"required prerequisite",
+            3006..=3012 => c"one option among its prerequisites",
+            _ => {
+                assert!(!gtk::test_accessible_has_property(
+                    &button,
+                    gtk::AccessibleProperty::Description
+                ));
+                return button;
+            }
+        };
+        // GTK's variadic test helper has no safe gtk-rs binding. Description
+        // takes a NUL-terminated string and returns an owned mismatch or NULL.
+        let mismatch: Option<glib::GString> = unsafe {
+            from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
+                button.upcast_ref::<gtk::Accessible>().to_glib_none().0,
+                gtk::ffi::GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                expected.as_ptr(),
+            ))
+        };
+        assert_eq!(mismatch, None, "description of CS {number}");
+        button
+    }
+
+    #[test]
+    #[ignore = "requires a display and GTK_A11Y=test"]
+    fn dependent_buttons_keep_roles_and_tab_order_across_show_all() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let before = gtk::Button::with_label("Before");
+        let after = gtk::Button::with_label("After");
+        root.append(&before);
+        let dependents = (3000..3015)
+            .map(|number| CourseDependent {
+                key: CourseKey::parse(&format!("CS {number}")).unwrap(),
+                role: match number {
+                    3000..=3005 => PrerequisiteRole::Required,
+                    3006..=3012 => PrerequisiteRole::Option,
+                    _ => PrerequisiteRole::Unknown,
+                },
+                is_offered: !matches!(number, 3005 | 3013),
+            })
+            .collect();
+        let opened = Rc::new(RefCell::new(None));
+        append_dependent_buttons(&root, dependents, {
+            let opened = opened.clone();
+            move |key| *opened.borrow_mut() = Some(key.clone())
+        });
+        root.append(&after);
+        window.set_child(Some(&root));
+        window.present();
+        gtk::test_widget_wait_for_draw(&window);
+        assert!(before.grab_focus());
+        for number in 3000..3012 {
+            assert!(root.child_focus(gtk::DirectionType::TabForward));
+            check_dependent(&window, number);
+        }
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        focused_button(&window, "Show All 15").emit_clicked();
+        gtk::test_widget_wait_for_draw(&window);
+        check_dependent(&window, 3012).emit_clicked();
+        assert_eq!(*opened.borrow(), CourseKey::parse("CS 3012"));
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        check_dependent(&window, 3013);
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        check_dependent(&window, 3014);
+        assert!(root.child_focus(gtk::DirectionType::TabForward));
+        assert!(after.is_focus());
+        for number in (3000..3015).rev() {
+            assert!(root.child_focus(gtk::DirectionType::TabBackward));
+            check_dependent(&window, number);
+        }
+        window.close();
+    }
 
     #[test]
     fn lost_worker_reply_ends_loading_and_allows_retry() {

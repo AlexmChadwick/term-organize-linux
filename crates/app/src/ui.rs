@@ -77,6 +77,12 @@ struct State {
     stamp: store::FileStamp,
 }
 
+impl State {
+    fn catalog_equivalences(&self) -> CourseEquivalences {
+        CourseEquivalences::from_catalogs(std::slice::from_ref(&self.index), &self.course_notes)
+    }
+}
+
 /// Which text field should keep the caret after a rebuild.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeepFocus {
@@ -1340,17 +1346,7 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
         root.append(&heading_label("Corequisites"));
         root.append(&gap::requisite_block(shell, coreq, "Corequisites"));
     }
-    if !course.postreqs.is_empty() {
-        root.append(&heading_label("Leads to"));
-        root.append(&selectable(
-            &course
-                .postreqs
-                .iter()
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
-    }
+    gap::append_dependents(shell, &root, key);
     root.append(&heading_label(&format!("{} sections", sections.len())));
     let header = gtk::ScrolledWindow::builder()
         .child(&root)
@@ -2819,6 +2815,13 @@ struct DegreeSnap {
     catalog_path: String,
 }
 
+fn corequisite_warning(key: &CourseKey, term: &DegreePlanTerm, text: &str) -> String {
+    format!(
+        "{key} in {} needs {text} to meet its corequisites",
+        term.short_name()
+    )
+}
+
 fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
     let shell_ref = shell.borrow();
     let state = shell_ref.state.borrow();
@@ -2841,9 +2844,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
         };
     };
     let mut checks = Vec::new();
-    let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
-        &CourseEquivalences::from_declarations(&plan.course_equivalences),
-    );
+    let equivalences = state.catalog_equivalences();
     let dupes = planlogic::duplicate_keys(plan);
     if !dupes.is_empty() {
         checks.push(planlogic::duplicate_plan_notice(dupes.len()));
@@ -2871,6 +2872,22 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
                     key,
                     term.short_name()
                 ));
+            }
+            let coreqs = |key: &CourseKey| {
+                state
+                    .course_notes
+                    .get(key)
+                    .map(|info| info.corequisites.clone())
+            };
+            if let PrereqStatus::Missing(text) = planlogic::corequisite_status(
+                key,
+                index,
+                plan,
+                Some(&state.index),
+                Some(&coreqs),
+                &equivalences,
+            ) {
+                checks.push(corequisite_warning(key, term, &text));
             }
         }
     }
@@ -4028,6 +4045,7 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
         };
         state.degree = Some(id);
         let requirements = state.requirements.get(&id).cloned();
+        let equivalences = state.catalog_equivalences();
         let index_courses: HashSet<CourseKey> =
             state.index.courses.iter().map(|c| c.key()).collect();
         let credit_for: HashMap<CourseKey, f64> = state
@@ -4046,10 +4064,15 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
         }
         let mut missing = Vec::new();
         if let Some(requirements) = requirements {
+            let have = equivalences
+                .merging(&CourseEquivalences::from_declarations(
+                    &plan.course_equivalences,
+                ))
+                .expand(&have);
             let audit = DegreeAudit::run(
                 plan,
                 &requirements,
-                &CourseEquivalences::none(),
+                &equivalences,
                 &DegreeCourseAttributes::none(),
             );
             for rule in audit.rule_results() {
@@ -5639,6 +5662,43 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod degree_checks {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_corequisite_choices_have_readable_warnings_alone_and_in_a_group() {
+        let term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+        let plan = DegreePlan {
+            terms: vec![term.clone()],
+            ..DegreePlan::default()
+        };
+        let key = CourseKey::parse("CS 3000").unwrap();
+        for (coreqs, expected) in [
+            (json!({"or":[]}),
+             "CS 3000 in Spring 2027 needs an unspecified course to meet its corequisites"),
+            (json!({"and":[{"s":"CS","n":"3001"},{"or":[]}]}),
+             "CS 3000 in Spring 2027 needs CS 3001 and an unspecified course to meet its corequisites"),
+        ] {
+            let index = CatalogIndex::build(serde_json::from_value(json!({
+                "version": 1, "term": {"code":"202730","bannerDescription":"Spring 2027"},
+                "subjects": [], "sections": [], "campuses": [], "attributes": [],
+                "courses": [{"subject":"CS","number":"3000","title":"Project",
+                             "detailsLoaded":true,"coreqs":coreqs}]
+            })).unwrap());
+            assert!(!index.course(&key).unwrap().has_no_corequisites());
+            let status = planlogic::corequisite_status(
+                &key, 0, &plan, Some(&index), None, &CourseEquivalences::none()
+            );
+            let PrereqStatus::Missing(text) = status else {
+                panic!("expected an unmet corequisite");
+            };
+            assert_eq!(corequisite_warning(&key, &term, &text), expected);
+        }
+    }
 }
 
 #[cfg(test)]

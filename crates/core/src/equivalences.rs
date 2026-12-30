@@ -1,8 +1,10 @@
 //! Symmetric, transitive groups of interchangeable courses.
 
-use crate::model::{CourseEquivalence, CourseKey, DegreePlan, Requisite};
+use crate::course_info::CourseInfo;
+use crate::index::CatalogIndex;
+use crate::model::{lowercase_nfc, CourseEquivalence, CourseKey, DegreePlan, Requisite};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -119,8 +121,13 @@ impl CourseEquivalences {
     }
     pub fn expand(&self, taken: &HashSet<CourseKey>) -> HashSet<CourseKey> {
         let mut out = taken.clone();
+        let mut seen = HashSet::new();
         for key in taken {
-            out.extend(self.group_of(key));
+            if let Some(&i) = self.index.get(key) {
+                if seen.insert(i) {
+                    out.extend(self.groups[i].iter().cloned());
+                }
+            }
         }
         out
     }
@@ -255,13 +262,7 @@ pub fn cross_list_equivalent(
     if a_topics || b_topics || a_number != b_number || a_subject == b_subject {
         return false;
     }
-    let norm = |title: &str| {
-        title
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase()
-    };
+    let norm = |title: &str| lowercase_nfc(&title.split_whitespace().collect::<Vec<_>>().join(" "));
     let (a, b) = (norm(a_title), norm(b_title));
     !a.is_empty() && a == b
 }
@@ -271,8 +272,27 @@ pub fn titles_alike(a: &str, b: &str) -> bool {
 }
 
 impl CourseEquivalences {
+    /// Banner mutual exclusions and cross-lists from the loaded terms.
+    /// Plan declarations are applied separately so they stay local to each plan.
+    pub fn from_catalogs(indexes: &[CatalogIndex], infos: &HashMap<CourseKey, CourseInfo>) -> Self {
+        let groups: Vec<_> = infos
+            .values()
+            .filter(|info| !info.equivalents.is_empty())
+            .map(|info| {
+                let mut group = vec![info.key.clone()];
+                group.extend(info.equivalents.iter().cloned());
+                group
+            })
+            .collect();
+        let mut result = Self::from_groups(&groups);
+        for index in indexes {
+            result = result.merging(&Self::from_cross_listed(index));
+        }
+        result
+    }
+
     /// Cross-listed sections that are the same course under more than one subject.
-    pub fn from_cross_listed(index: &crate::index::CatalogIndex) -> Self {
+    pub fn from_cross_listed(index: &CatalogIndex) -> Self {
         let mut pairs = Vec::new();
         for section in &index.catalog.sections {
             if section.cross_list_crns.is_empty() {

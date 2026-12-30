@@ -6,19 +6,19 @@
 //! [`crate::reorder::suggestions`] moves blocking courses out of one semester and can append a
 //! semester. This pass does not. It only moves a course into another term the plan already has,
 //! using the catalogs handed to it (for the MCP server, the bundled Fall 2026 and Spring 2027
-//! snapshots) as the offering history.
+//! snapshots) to confirm sections for each move.
 
 use crate::index::CatalogIndex;
 use crate::model::{
-    CourseKey, DegreePlan, DegreePlanCourse, PlanSeason, Requisite, ScheduleFilters,
+    CourseKey, CourseSection, DegreePlan, DegreePlanCourse, PlanSeason, Requisite, ScheduleFilters,
     SchedulePreferences, Term,
 };
-use crate::offering::{self, OfferingHistory};
+use crate::offering;
 use crate::schedule::{self, Limits, ScheduleCourseInput, ScheduleSort};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 const MAX_MOVES: usize = 32;
-pub const NOTE: &str = "Courses move only among terms already on the plan, so the plan does not gain a semester after the last one. Offering checks use the catalogs passed in (the bundled snapshots for the MCP server). This whole-plan pass is separate from the one-semester reorder. A chosen CRN stays on its course. A pinned course moves only when the destination catalog has that same CRN; otherwise it stays and is unresolved.";
+pub const NOTE: &str = "Courses move only among terms already on the plan. A destination needs a confirmed section in its own catalog. Terms without a matching catalog stay unchanged. This whole-plan pass is separate from the one-semester reorder. A pinned course needs its own CRN listed for that course in its term. If the CRN is missing there, or the course has to move, it goes only to a term whose catalog lists the same CRN. Otherwise it stays and is unresolved.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTerm {
@@ -76,9 +76,7 @@ pub struct DegreeReorganize {
 #[derive(Clone)]
 struct WorkTerm {
     label: String,
-    season: PlanSeason,
-    year: i32,
-    sort: i32,
+    sort: i64,
     exact: Option<usize>,
     courses: Vec<SlotCourse>,
 }
@@ -123,7 +121,6 @@ pub fn catalog_for_term(
 }
 
 pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOutcome {
-    let history = history_from(catalogs);
     let mut terms = Vec::new();
     let mut notes = vec![NOTE.to_string()];
     for slot in plan {
@@ -134,21 +131,30 @@ pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOut
             ));
             terms.push(WorkTerm {
                 label: slot.term.clone(),
-                season: PlanSeason::Fall,
-                year: 0,
-                sort: i32::MAX,
+                sort: i64::MAX,
                 exact: None,
                 courses: slot.courses.clone(),
             });
             continue;
         };
-        let exact = catalog_for_term(catalogs, parsed.season, parsed.year)
-            .and_then(|found| catalogs.iter().position(|index| std::ptr::eq(index, found)));
+        // A Banner code identifies one specific snapshot, even when another
+        // college has a catalog for the same season and year.
+        let exact = catalogs.iter().position(|index| {
+            let term = &index.catalog.term;
+            match &parsed.code {
+                Some(code) => term.code == *code,
+                None => {
+                    term.calendar_year() == parsed.year
+                        && offering::plan_season(term.season()) == parsed.season
+                }
+            }
+        });
         terms.push(WorkTerm {
             label: slot.term.clone(),
-            season: parsed.season,
-            year: parsed.year,
-            sort: parsed.year * 12 + parsed.season.start_month(),
+            // Winter precedes spring and Summer A precedes full summer even
+            // though each pair shares a start month.
+            sort: (i64::from(parsed.year) * 12 + i64::from(parsed.season.start_month())) * 4
+                + i64::from(parsed.season.order_within_month()),
             exact,
             courses: slot.courses.clone(),
         });
@@ -159,7 +165,6 @@ pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOut
     move_unoffered(
         &mut terms,
         catalogs,
-        &history,
         &mut moves,
         &mut unresolved,
         &mut notes,
@@ -167,7 +172,6 @@ pub fn reorganize(plan: &[PlanSlot], catalogs: &[CatalogIndex]) -> ReorganizeOut
     move_clashes(
         &mut terms,
         catalogs,
-        &history,
         &mut moves,
         &mut unresolved,
         &mut notes,
@@ -216,14 +220,25 @@ pub fn reorganize_degree_plan(plan: &DegreePlan, catalogs: &[CatalogIndex]) -> D
             notes: outcome.notes,
         };
     }
-    let mut pool: Vec<DegreePlanCourse> = plan
+    // Keep untouched terms intact, including custom rows and repeated course IDs.
+    let changed: Vec<_> = outcome
         .terms
         .iter()
-        .flat_map(|term| term.courses.iter().filter(|course| course.key.is_some()))
+        .enumerate()
+        .filter(|(index, slot)| **slot != slots[*index])
+        .collect();
+    let mut pool: Vec<DegreePlanCourse> = changed
+        .iter()
+        .flat_map(|(index, _)| {
+            plan.terms[*index]
+                .courses
+                .iter()
+                .filter(|course| course.key.is_some())
+        })
         .cloned()
         .collect();
     let mut next = plan.clone();
-    for (index, slot) in outcome.terms.iter().enumerate() {
+    for (index, slot) in changed {
         let mut rebuilt: Vec<DegreePlanCourse> = plan.terms[index]
             .courses
             .iter()
@@ -242,33 +257,6 @@ pub fn reorganize_degree_plan(plan: &DegreePlan, catalogs: &[CatalogIndex]) -> D
         moves: outcome.moves,
         unresolved: outcome.unresolved,
         notes: outcome.notes,
-    }
-}
-
-fn history_from(catalogs: &[CatalogIndex]) -> OfferingHistory {
-    let mut checked_terms: Vec<String> = catalogs
-        .iter()
-        .map(|index| index.catalog.term.code.clone())
-        .collect();
-    checked_terms.sort();
-    checked_terms.dedup();
-    let mut offered: BTreeMap<CourseKey, BTreeSet<String>> = BTreeMap::new();
-    let mut keys = BTreeSet::new();
-    for index in catalogs {
-        let code = index.catalog.term.code.clone();
-        for course in &index.catalog.courses {
-            keys.insert(course.key());
-        }
-        for section in &index.catalog.sections {
-            let key = section.course_key();
-            keys.insert(key.clone());
-            offered.entry(key).or_default().insert(code.clone());
-        }
-    }
-    OfferingHistory {
-        checked_terms,
-        offered,
-        checked_keys: Some(keys),
     }
 }
 
@@ -303,50 +291,32 @@ fn take_matching_course(
     Some(pool.remove(position))
 }
 
-fn is_offered(
-    key: &CourseKey,
-    term: &WorkTerm,
-    catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
-) -> bool {
-    if term.year == 0 {
-        return true;
-    }
-    if let Some(index) = term.exact.map(|index| &catalogs[index]) {
-        return !index.sections_for(key).is_empty();
-    }
-    history.is_likely_offered(key, term.season).unwrap_or(true)
-}
-
 fn move_unoffered(
     terms: &mut [WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     moves: &mut Vec<CourseMove>,
     unresolved: &mut Vec<UnresolvedCourse>,
     notes: &mut Vec<String>,
 ) {
     for index in 0..terms.len() {
+        // Missing evidence is not a reason to move a course out of a term.
+        let Some(source) = terms[index].exact.map(|i| &catalogs[i]) else {
+            continue;
+        };
         let mut course_index = 0;
         while course_index < terms[index].courses.len() && moves.len() < MAX_MOVES {
             let key = course_key(&terms[index].courses[course_index]);
-            if is_offered(&key, &terms[index], catalogs, history) {
+            let crn =
+                crate::planlogic::chosen_crn(terms[index].courses[course_index].crn.as_deref());
+            if offers(source, &key, crn) {
                 course_index += 1;
                 continue;
             }
-            let reason = format!(
-                "{} {} has no sections in {}.",
-                key.subject, key.number, terms[index].label
-            );
-            if let Err(blocked) = relocate(
-                terms,
-                catalogs,
-                history,
-                index,
-                course_index,
-                &reason,
-                moves,
-            ) {
+            let reason = match crn {
+                Some(crn) => format!("{} does not list CRN {crn} for {key}.", terms[index].label),
+                None => format!("{key} has no sections in {}.", terms[index].label),
+            };
+            if let Err(blocked) = relocate(terms, catalogs, index, course_index, &reason, moves) {
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
                     number: key.number,
@@ -363,7 +333,6 @@ fn move_unoffered(
 fn move_clashes(
     terms: &mut [WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     moves: &mut Vec<CourseMove>,
     unresolved: &mut Vec<UnresolvedCourse>,
     notes: &mut Vec<String>,
@@ -373,15 +342,9 @@ fn move_clashes(
             break;
         }
         if let Some((term_index, course_index, reason)) = first_crn_clash(terms, catalogs) {
-            if let Err(blocked) = relocate(
-                terms,
-                catalogs,
-                history,
-                term_index,
-                course_index,
-                &reason,
-                moves,
-            ) {
+            if let Err(blocked) =
+                relocate(terms, catalogs, term_index, course_index, &reason, moves)
+            {
                 let key = course_key(&terms[term_index].courses[course_index]);
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
@@ -394,15 +357,9 @@ fn move_clashes(
             continue;
         }
         if let Some((term_index, course_index, reason)) = first_generated_clash(terms, catalogs) {
-            if let Err(blocked) = relocate(
-                terms,
-                catalogs,
-                history,
-                term_index,
-                course_index,
-                &reason,
-                moves,
-            ) {
+            if let Err(blocked) =
+                relocate(terms, catalogs, term_index, course_index, &reason, moves)
+            {
                 let key = course_key(&terms[term_index].courses[course_index]);
                 unresolved.push(UnresolvedCourse {
                     subject: key.subject,
@@ -449,17 +406,35 @@ fn first_crn_clash(
     None
 }
 
+/// The section with this CRN, only if it belongs to this course.
+fn pinned_section<'a>(
+    catalog: &'a CatalogIndex,
+    key: &CourseKey,
+    crn: &str,
+) -> Option<&'a CourseSection> {
+    catalog
+        .section_crn(crn)
+        .filter(|section| section.course_key() == *key)
+}
+
+/// A chosen CRN must be one of the course's own sections. Without one, any
+/// section of the course will do.
+fn offers(catalog: &CatalogIndex, key: &CourseKey, crn: Option<&str>) -> bool {
+    match crn {
+        Some(crn) => pinned_section(catalog, key, crn).is_some(),
+        None => !catalog.sections_for(key).is_empty(),
+    }
+}
+
 fn sections_conflict(catalog: &CatalogIndex, left: &SlotCourse, right: &SlotCourse) -> bool {
-    let (Some(left_crn), Some(right_crn)) = (left.crn.as_deref(), right.crn.as_deref()) else {
-        return false;
+    let section = |course: &SlotCourse| {
+        let crn = crate::planlogic::chosen_crn(course.crn.as_deref())?;
+        pinned_section(catalog, &course_key(course), crn)
     };
-    let (Some(left_section), Some(right_section)) = (
-        catalog.section_crn(left_crn),
-        catalog.section_crn(right_crn),
-    ) else {
-        return false;
-    };
-    left_section.conflicts_with(right_section)
+    match (section(left), section(right)) {
+        (Some(left), Some(right)) => left.conflicts_with(right),
+        _ => false,
+    }
 }
 
 fn first_generated_clash(
@@ -529,7 +504,6 @@ fn first_generated_clash(
 fn relocate(
     terms: &mut [WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     from: usize,
     course_index: usize,
     reason: &str,
@@ -541,18 +515,7 @@ fn relocate(
     let course = terms[from].courses[course_index].clone();
     let key = course_key(&course);
     let incoming = course.crn.as_deref();
-    let dest = destination(terms, catalogs, history, from, &key, incoming)?;
-    if crate::planlogic::chosen_crn(incoming).is_some()
-        && crn_for_destination(&course, &key, &terms[dest], catalogs).is_none()
-    {
-        return Err(format!(
-            "{} {} stays pinned to CRN {} because {} does not offer that section.",
-            key.subject,
-            key.number,
-            incoming.unwrap_or("").trim(),
-            terms[dest].label
-        ));
-    }
+    let dest = destination(terms, catalogs, from, &key, incoming)?;
     terms[from].courses.remove(course_index);
     terms[dest].courses.push(course);
     moves.push(CourseMove {
@@ -568,26 +531,26 @@ fn relocate(
 fn destination(
     terms: &[WorkTerm],
     catalogs: &[CatalogIndex],
-    history: &OfferingHistory,
     from: usize,
     key: &CourseKey,
     incoming: Option<&str>,
 ) -> Result<usize, String> {
     let origin = terms[from].sort;
-    let mut candidates: Vec<usize> = (0..terms.len()).filter(|index| *index != from).collect();
+    let pinned = crate::planlogic::chosen_crn(incoming);
+    let mut candidates: Vec<usize> = (0..terms.len())
+        .filter(|&index| {
+            index != from
+                && terms[index]
+                    .exact
+                    .is_some_and(|i| offers(&catalogs[i], key, pinned))
+        })
+        .collect();
     candidates.sort_by_key(|index| {
-        let delta = terms[*index].sort - origin;
-        if delta > 0 {
-            (0, delta)
-        } else {
-            (1, -delta)
-        }
+        let target = terms[*index].sort;
+        (target <= origin, target.abs_diff(origin))
     });
     let mut blocked: Option<String> = None;
     for index in candidates {
-        if !is_offered(key, &terms[index], catalogs, history) {
-            continue;
-        }
         let existing: Vec<Option<&str>> = terms[index]
             .courses
             .iter()
@@ -606,10 +569,23 @@ fn destination(
         return Ok(index);
     }
     Err(blocked.unwrap_or_else(|| {
-        format!(
-            "{} {} stays in {} because no other term on the plan offers it.",
-            key.subject, key.number, terms[from].label
-        )
+        let label = &terms[from].label;
+        let Some(crn) = pinned else {
+            return format!(
+                "{key} stays in {label} because no other eligible term on the plan has a confirmed section."
+            );
+        };
+        let stays = format!(
+            "{key} stays pinned to CRN {crn} in {label} because no other eligible term on the plan lists that section."
+        );
+        let listed = terms[from]
+            .exact
+            .is_some_and(|i| offers(&catalogs[i], key, pinned));
+        if listed {
+            stays
+        } else {
+            format!("{label} does not list CRN {crn} for {key}. {stays}")
+        }
     }))
 }
 
@@ -627,14 +603,12 @@ fn prerequisite_block(
     incoming: Option<&str>,
 ) -> Option<String> {
     let simulated = simulate_move(terms, from, dest, key, incoming);
-    if move_keeps_order(&simulated, catalogs, key) {
-        None
-    } else {
-        Some(format!(
-            "Moving {} {} would put it ahead of a prerequisite that is also in this plan.",
-            key.subject, key.number
-        ))
-    }
+    let (prerequisite, dependent) = order_conflict(&simulated, catalogs, key, terms[dest].sort)?;
+    Some(format!(
+        "Moving {key} to {} would break prerequisite order. {} must precede {dependent}.",
+        terms[dest].label,
+        prerequisite.summary()
+    ))
 }
 
 fn simulate_move(
@@ -647,10 +621,8 @@ fn simulate_move(
     let mut terms = terms.to_vec();
     let Some(position) = terms[from].courses.iter().position(|course| {
         course_key(course) == *key
-            && match crate::planlogic::chosen_crn(incoming) {
-                Some(crn) => course.crn.as_deref() == Some(crn),
-                None => crate::planlogic::chosen_crn(course.crn.as_deref()).is_none(),
-            }
+            && crate::planlogic::chosen_crn(course.crn.as_deref())
+                == crate::planlogic::chosen_crn(incoming)
     }) else {
         return terms;
     };
@@ -659,12 +631,18 @@ fn simulate_move(
     terms
 }
 
-fn move_keeps_order(terms: &[WorkTerm], catalogs: &[CatalogIndex], moved: &CourseKey) -> bool {
+fn order_conflict(
+    terms: &[WorkTerm],
+    catalogs: &[CatalogIndex],
+    moved: &CourseKey,
+    destination: i64,
+) -> Option<(Requisite, CourseKey)> {
     let placed = placement(terms);
+    // This row must qualify at its own destination, even if a different
+    // section of the same number is pinned to another semester.
     if let Some(Some(requisite)) = known_prereq(catalogs, moved) {
-        let course_sort = placed.get(moved).copied().unwrap_or(0);
-        if !prerequisite_holds(requisite, course_sort, &placed) {
-            return false;
+        if let Some(late) = late_prerequisite(requisite, destination, &placed) {
+            return Some((late, moved.clone()));
         }
     }
     for (other, sort) in &placed {
@@ -674,55 +652,50 @@ fn move_keeps_order(terms: &[WorkTerm], catalogs: &[CatalogIndex], moved: &Cours
         let Some(Some(requisite)) = known_prereq(catalogs, other) else {
             continue;
         };
-        if requisite_references(requisite, moved) && !prerequisite_holds(requisite, *sort, &placed)
-        {
-            return false;
+        if requisite.any_course(&|key| key == moved) {
+            if let Some(late) = late_prerequisite(requisite, *sort, &placed) {
+                return Some((late, other.clone()));
+            }
         }
     }
-    true
+    None
 }
 
-fn placement(terms: &[WorkTerm]) -> HashMap<CourseKey, i32> {
-    let mut placed = HashMap::new();
+/// The earliest occurrence can satisfy a later course. Checking each
+/// dependent at its earliest occurrence also protects all its later rows.
+fn placement(terms: &[WorkTerm]) -> BTreeMap<CourseKey, i64> {
+    let mut placed = BTreeMap::new();
     for term in terms {
         for course in &term.courses {
-            placed.entry(course_key(course)).or_insert(term.sort);
+            let first = placed.entry(course_key(course)).or_insert(term.sort);
+            *first = (*first).min(term.sort);
         }
     }
     placed
 }
 
-/// An off-plan course prerequisite holds. A course that is on the plan holds
-/// only when its term is strictly earlier.
-fn prerequisite_holds(
+/// Report one blocking requirement. For alternatives every branch must
+/// fail, so keep the choices together instead of naming one as mandatory.
+fn late_prerequisite(
     requisite: &Requisite,
-    course_sort: i32,
-    placed: &HashMap<CourseKey, i32>,
-) -> bool {
+    course_sort: i64,
+    placed: &BTreeMap<CourseKey, i64>,
+) -> Option<Requisite> {
     match requisite {
-        Requisite::Course(key) => match placed.get(key) {
-            None => true,
-            Some(earlier) => *earlier < course_sort,
-        },
-        Requisite::Test { .. } => true,
+        Requisite::Course(key) => placed
+            .get(key)
+            .filter(|&&sort| sort >= course_sort)
+            .map(|_| requisite.clone()),
+        Requisite::Test { .. } => None,
         Requisite::And(items) => items
             .iter()
-            .all(|item| prerequisite_holds(item, course_sort, placed)),
+            .find_map(|item| late_prerequisite(item, course_sort, placed)),
         Requisite::Or(items) => {
-            items.is_empty()
-                || items
-                    .iter()
-                    .any(|item| prerequisite_holds(item, course_sort, placed))
-        }
-    }
-}
-
-fn requisite_references(requisite: &Requisite, key: &CourseKey) -> bool {
-    match requisite {
-        Requisite::Course(course) => course == key,
-        Requisite::Test { .. } => false,
-        Requisite::And(items) | Requisite::Or(items) => {
-            items.iter().any(|item| requisite_references(item, key))
+            let late = items
+                .iter()
+                .map(|item| late_prerequisite(item, course_sort, placed))
+                .collect::<Option<Vec<_>>>()?;
+            (!late.is_empty()).then_some(Requisite::Or(late))
         }
     }
 }
@@ -739,22 +712,6 @@ fn known_prereq<'a>(
         }
     }
     None
-}
-
-fn crn_for_destination(
-    course: &SlotCourse,
-    key: &CourseKey,
-    dest: &WorkTerm,
-    catalogs: &[CatalogIndex],
-) -> Option<String> {
-    let crn = course.crn.clone()?;
-    let index = dest.exact.map(|index| &catalogs[index])?;
-    let section = index.section_crn(&crn)?;
-    if section.course_key() == *key {
-        Some(crn)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -842,6 +799,57 @@ mod tests {
         assert_eq!(outcome.moves.len(), 1);
         assert_eq!(outcome.moves[0].from, "Fall 2026");
         assert_eq!(outcome.moves[0].to, "Spring 2027");
+    }
+
+    #[test]
+    fn undated_terms_and_seasonal_estimates_cannot_supply_or_receive_courses() {
+        let fall = catalog("202710", "Fall 2026", &[]);
+        let spring = catalog_requiring(
+            "202730",
+            "Spring 2027",
+            &[("CS", "2510", "1", 540, 600, None)],
+        );
+        let catalogs = [fall, spring];
+        let course = SlotCourse {
+            subject: "CS".into(),
+            number: "2510".into(),
+            crn: None,
+        };
+        for label in ["TBD", "Winter 2027", "Spring 2028"] {
+            let plan = [
+                PlanSlot {
+                    term: "Fall 2026".into(),
+                    courses: vec![course.clone()],
+                },
+                PlanSlot {
+                    term: label.into(),
+                    courses: vec![],
+                },
+            ];
+            let outcome = reorganize(&plan, &catalogs);
+            assert_eq!(outcome.terms, plan);
+            assert!(outcome.moves.is_empty());
+            assert_eq!(outcome.unresolved.len(), 1);
+            assert_eq!(outcome.unresolved[0].number, "2510");
+        }
+
+        // No Fall 2026 sections does not prove the course is absent in Fall 2027.
+        for label in ["TBD", "Fall 2027"] {
+            let plan = [
+                PlanSlot {
+                    term: label.into(),
+                    courses: vec![course.clone()],
+                },
+                PlanSlot {
+                    term: "Spring 2027".into(),
+                    courses: vec![],
+                },
+            ];
+            let outcome = reorganize(&plan, &catalogs);
+            assert_eq!(outcome.terms, plan);
+            assert!(outcome.moves.is_empty());
+            assert!(outcome.unresolved.is_empty());
+        }
     }
 
     #[test]
@@ -1059,8 +1067,16 @@ mod tests {
             4.0,
         );
         let id = course.id;
+        let unverified = crate::model::DegreePlanTerm {
+            courses: vec![
+                DegreePlanCourse::catalog(course.key.clone().unwrap(), "Repeat", 4.0),
+                DegreePlanCourse::other("Elective", "", 4.0),
+            ],
+            ..crate::model::DegreePlanTerm::new(PlanSeason::Fall, 2025)
+        };
         let mut plan = DegreePlan {
             terms: vec![
+                unverified.clone(),
                 crate::model::DegreePlanTerm {
                     courses: vec![course],
                     ..crate::model::DegreePlanTerm::new(PlanSeason::Fall, 2026)
@@ -1071,6 +1087,7 @@ mod tests {
         };
         plan.sort_terms();
         let result = reorganize_degree_plan(&plan, &[fall, spring]);
+        assert_eq!(result.plan.terms[0], unverified);
         assert_eq!(result.moves.len(), 1);
         let spring = result
             .plan
@@ -1127,6 +1144,186 @@ mod tests {
         CatalogIndex::build(serde_json::from_value::<TermCatalog>(value).unwrap())
     }
 
+    fn pinned(term: &str, courses: &[(&str, &str)]) -> PlanSlot {
+        PlanSlot {
+            term: term.into(),
+            courses: courses
+                .iter()
+                .map(|(number, crn)| SlotCourse {
+                    subject: "CS".into(),
+                    number: (*number).into(),
+                    crn: Some((*crn).into()),
+                })
+                .collect(),
+        }
+    }
+
+    /// Fall offers CS 2510 as 10002. Spring offers it as 20002.
+    fn pinned_catalogs() -> [CatalogIndex; 2] {
+        [
+            catalog(
+                "202710",
+                "Fall 2026",
+                &[
+                    ("CS", "2500", "10001", 540, 600),
+                    ("CS", "2510", "10002", 570, 630),
+                ],
+            ),
+            catalog(
+                "202730",
+                "Spring 2027",
+                &[
+                    ("CS", "2500", "20001", 540, 600),
+                    ("CS", "2510", "20002", 540, 600),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_pin_from_another_term_moves_even_when_the_source_has_other_sections() {
+        let result = reorganize(
+            &[
+                pinned("Fall 2026", &[("2510", " 20002 ")]),
+                pinned("Spring 2027", &[]),
+            ],
+            &pinned_catalogs(),
+        );
+        assert!(result.unresolved.is_empty());
+        assert!(result.terms[0].courses.is_empty());
+        assert_eq!(result.terms[1].courses[0].crn.as_deref(), Some(" 20002 "));
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.moves[0].to, "Spring 2027");
+        assert_eq!(
+            result.moves[0].reason,
+            "Fall 2026 does not list CRN 20002 for CS 2510."
+        );
+    }
+
+    #[test]
+    fn a_pin_missing_from_every_snapshot_is_unresolved() {
+        // 10001 exists, but it belongs to CS 2500. It must not count for
+        // CS 2510 or be reported as a clash with the CS 2500 row.
+        for crn in ["99999", "10001"] {
+            let plan = [
+                pinned("Fall 2026", &[("2500", "10001"), ("2510", crn)]),
+                pinned("Spring 2027", &[]),
+            ];
+            let result = reorganize(&plan, &pinned_catalogs());
+            assert_eq!(result.terms, plan);
+            assert!(result.moves.is_empty());
+            assert_eq!(result.unresolved.len(), 1, "{crn}");
+            assert_eq!(result.unresolved[0].number, "2510");
+            assert_eq!(
+                result.unresolved[0].reason,
+                format!("Fall 2026 does not list CRN {crn} for CS 2510. CS 2510 stays pinned to CRN {crn} in Fall 2026 because no other eligible term on the plan lists that section.")
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_stays_in_a_listed_term_or_one_without_a_snapshot() {
+        for (term, crn) in [
+            ("Fall 2026", "10002"),
+            ("TBD", "20002"),
+            ("Fall 2027", "20002"),
+        ] {
+            let plan = [pinned(term, &[("2510", crn)]), pinned("Spring 2027", &[])];
+            let result = reorganize(&plan, &pinned_catalogs());
+            assert_eq!(result.terms, plan);
+            assert!(result.moves.is_empty());
+            assert!(result.unresolved.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_winter_prerequisite_counts_even_when_the_spring_repeat_is_listed_first() {
+        let winter = catalog("202720", "Winter 2027", &[("CS", "3500", "1", 540, 600)]);
+        let spring = catalog_requiring(
+            "202730",
+            "Spring 2027",
+            &[
+                ("CS", "3500", "2", 540, 600, None),
+                ("CS", "4500", "3", 660, 720, Some(("CS", "3500"))),
+            ],
+        );
+        let result = reorganize(
+            &[
+                pinned("202730", &[("3500", "2")]),
+                pinned("202720", &[("3500", "1"), ("4500", "3")]),
+            ],
+            &[winter, spring],
+        );
+        assert!(result.unresolved.is_empty());
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.moves[0].to, "202730");
+    }
+
+    #[test]
+    fn a_later_repeat_cannot_hide_a_dependent_in_the_proposed_semester() {
+        let fall = catalog("202710", "Fall 2026", &[]);
+        let spring = catalog_requiring(
+            "202730",
+            "Spring 2027",
+            &[
+                ("CS", "3500", "1", 540, 600, None),
+                ("CS", "4500", "2", 660, 720, Some(("CS", "3500"))),
+            ],
+        );
+        let later = catalog("202810", "Fall 2027", &[("CS", "4500", "3", 540, 600)]);
+        let plan = [
+            pinned("202810", &[("4500", "3")]),
+            pinned("202730", &[("4500", "2")]),
+            pinned("202710", &[("3500", "1")]),
+        ];
+        let result = reorganize(&plan, &[fall, spring, later]);
+        assert!(result.moves.is_empty());
+        assert_eq!(result.terms, plan);
+        assert_eq!(result.unresolved.len(), 1);
+        assert_eq!(
+            result.unresolved[0].reason,
+            "Moving CS 3500 to 202730 would break prerequisite order. CS 3500 must precede CS 4500."
+        );
+    }
+
+    #[test]
+    fn the_moved_row_qualifies_at_its_destination_independently_of_another_pin() {
+        let fall = catalog_requiring(
+            "202710",
+            "Fall 2026",
+            &[("CS", "4500", "1", 540, 600, Some(("CS", "3500")))],
+        );
+        let spring = catalog("202730", "Spring 2027", &[("CS", "3500", "2", 540, 600)]);
+        let later = catalog("202810", "Fall 2027", &[("CS", "4500", "3", 540, 600)]);
+        let result = reorganize(
+            &[
+                pinned("202710", &[("4500", "1")]),
+                pinned("202730", &[("3500", "2"), ("4500", "3")]),
+                pinned("202810", &[]),
+            ],
+            &[fall, spring, later],
+        );
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.moves[0].to, "202810");
+        assert_eq!(result.terms[2].courses[0].crn.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn mcp_reorganization_checks_planned_prerequisites_only() {
+        let mut fall = catalog("202710", "Fall 2026", &[("CS", "4500", "1", 540, 600)]).catalog;
+        fall.courses[0].coreqs = Some(Requisite::Course(CourseKey::parse("CS 4501").unwrap()));
+        let spring = catalog("202730", "Spring 2027", &[("CS", "4501", "2", 540, 600)]);
+        let result = reorganize(
+            &[
+                pinned("202710", &[]),
+                pinned("202730", &[("4500", "1"), ("4501", "2")]),
+            ],
+            &[CatalogIndex::build(fall), spring],
+        );
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.moves[0].to, "202710");
+    }
+
     #[test]
     fn an_off_plan_prerequisite_does_not_block_the_move() {
         let fall = catalog_requiring("202710", "Fall 2026 Semester", &[]);
@@ -1156,6 +1353,25 @@ mod tests {
         assert_eq!(outcome.moves.len(), 1);
         assert_eq!(outcome.moves[0].number, "4500");
         assert_eq!(outcome.moves[0].to, "202730");
+    }
+
+    #[test]
+    fn a_refusal_preserves_alternatives_and_omits_satisfied_requirements() {
+        let course = |number| Requisite::Course(CourseKey::parse(number).unwrap());
+        let tree = Requisite::And(vec![
+            course("CS 1000"),
+            Requisite::Or(vec![course("CS 2000"), course("CS 3000")]),
+        ]);
+        let mut placed = BTreeMap::from([
+            (CourseKey::parse("CS 1000").unwrap(), 1),
+            (CourseKey::parse("CS 2000").unwrap(), 2),
+            (CourseKey::parse("CS 3000").unwrap(), 3),
+        ]);
+        let blocked = late_prerequisite(&tree, 2, &placed).unwrap();
+        assert_eq!(blocked.summary(), "CS 2000 or CS 3000");
+        assert_eq!(late_prerequisite(&tree, 3, &placed), None);
+        placed.remove(&CourseKey::parse("CS 3000").unwrap());
+        assert_eq!(late_prerequisite(&tree, 2, &placed), None);
     }
 
     #[test]
@@ -1193,8 +1409,9 @@ mod tests {
         assert!(outcome.moves.is_empty());
         assert_eq!(outcome.unresolved.len(), 1);
         assert_eq!(outcome.unresolved[0].number, "4500");
-        assert!(outcome.unresolved[0]
-            .reason
-            .contains("prerequisite that is also in this plan"));
+        assert_eq!(
+            outcome.unresolved[0].reason,
+            "Moving CS 4500 to 202730 would break prerequisite order. CS 3500 must precede CS 4500."
+        );
     }
 }

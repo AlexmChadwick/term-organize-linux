@@ -392,7 +392,8 @@ pub struct CourseSection {
     pub meetings: Vec<Meeting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructors: Option<Vec<Instructor>>,
-    #[serde(default)]
+    // Swift snapshots capitalize the acronym. Older Linux caches used "Crns".
+    #[serde(default, rename = "crossListCRNs", alias = "crossListCrns")]
     pub cross_list_crns: Vec<String>,
     #[serde(default)]
     pub attributes: Vec<String>,
