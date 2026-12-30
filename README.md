@@ -24,7 +24,9 @@ The AppImage and native tarball use the host's `pdftotext` for PDF import. All t
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account or collect analytics or tracking data. It saves schedules, degree plans and the watchlist locally. If you enable folder sync, it also writes a copy to the folder you choose.
+
+The app processes degree-audit PDFs locally. It keeps any imported student name and ID fields in the local plan file and omits them from the synced copy. PDF and JSON exports omit those fields unless you turn on "Include student name and ID in exports". The local MCP server does not return them.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
@@ -38,7 +40,7 @@ This repository ships `data/catalog/term-202710.catalog` and `data/catalog/term-
 
 Course lists and section lists are single-selection list views. Arrow keys move one row while that list has focus, and the selected row scrolls into view. Activating a course opens it. Activating a section copies its CRN. On the saved list, Delete or Backspace removes the selected course.
 
-**Seats and waitlist.** A section row shows seats remaining and waitlist remaining, for example `4 seats · waitlist 2`. The detail under the list shows enrollment and waitlist against capacity: `Enrollment 28 / 40 · Waitlist 2 / 10`. Search rows show how many sections are open.
+**Seats and waitlist.** Section rows show available seats and, when waitlist capacity is positive, the number waiting out of that capacity. For example, `0 of 15 open · Waitlist 2/10` means two people are waiting. A section with anyone waiting counts as closed even if seats have just become available. Section details also show enrollment, such as `Enrollment 28 / 40`.
 
 **CPS restriction.** When every section has loaded restrictions and they all limit enrollment to College of Professional Studies students, the course says "Restricted to CPS (College of Professional Studies) students". If some sections are CPS-only and others are unrestricted or still unknown, the course says "Some sections are CPS only". A CPS-only section repeats the longer note. Restrictions that have not been loaded stay blank.
 
@@ -140,16 +142,13 @@ With the build dependencies above plus `appstream`, `desktop-file-utils`, `librs
 export CARGO_TARGET_DIR=$(mktemp -d)
 python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
 flatpak-builder --show-manifest packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml >/dev/null
-appdir=$(mktemp -d)
-packaging/install-app.sh "$appdir/usr"
-packaging/verify-install.sh "$appdir/usr"
-appstreamcli validate-tree --no-net "$appdir"
+packaging/test-install.sh
 cargo clean
 ```
 
 For complete x86_64 builds, follow the [release checklist](docs/RELEASE_CHECKLIST.md). The Flatpak script fetches a pushed Git commit and the archives in `packaging/cargo-sources.json`, then builds with downloads disabled. The native script stages the tarball before running linuxdeploy with the GTK 4 plugin. Both scripts leave unsigned files in `dist/`.
 
-All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak includes Poppler's notices under `/app/share/licenses/poppler`.
+All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`. The AppImage and native tarball use the host's `pdftotext` for PDF import.
 
 ## Local MCP server
 

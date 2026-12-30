@@ -71,10 +71,7 @@ jobs:
           python3 packaging/test-install.py
           python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
           flatpak-builder --show-manifest packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml >/dev/null
-          appdir=$(mktemp -d)
-          packaging/install-app.sh "$appdir/usr"
-          packaging/verify-install.sh "$appdir/usr"
-          appstreamcli validate-tree --no-net "$appdir"
+          packaging/test-install.sh
           SH
       - name: Layout smoke and D-Bus regression
         run: |

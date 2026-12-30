@@ -20,9 +20,20 @@ require_text() {
 
 test -x "$prefix/bin/termorganize"
 desktop-file-validate "$desktop"
-require_text "Exec=termorganize %u" "$desktop"
-require_text "Icon=$id" "$desktop"
-require_text "$notice" "$desktop"
+# Comments, translations and separate desktop actions cannot supply these keys.
+awk -F= -v id="$id" -v notice="$notice" '
+  function invalid(key) {
+    print "Invalid " key " in [Desktop Entry] of " FILENAME
+    exit 1
+  }
+  /^[[:space:]]*\[/ { entry = ($0 == "[Desktop Entry]"); next }
+  entry { fields[$1] = $0 }
+  END {
+    if (fields["Exec"] != "Exec=termorganize %u") invalid("Exec")
+    if (fields["Icon"] != "Icon=" id) invalid("Icon")
+    if (!index(fields["Comment"], notice)) invalid("Comment")
+  }
+' "$desktop" >&2
 
 appstreamcli validate --no-net "$metainfo"
 require_text "<id>$id</id>" "$metainfo"
