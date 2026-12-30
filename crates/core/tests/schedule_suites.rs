@@ -4822,3 +4822,235 @@ fn workload_filter_does_not_report_duplicate_rooms_as_a_blocked_course() {
     section.meetings[1].end = Some(660);
     assert_eq!(reasons(&section), FilterReason::PrefWorkload.bit());
 }
+
+#[test]
+fn starring_a_preview_round_trips_without_choosing_sections() {
+    let index = clashing_index();
+    let mut plan = plan_with(&["ENGW 1111", "CS 3000"], &[]);
+    let prefs = SchedulePreferences::default();
+    let result = schedule::generate(
+        &schedule::inputs_for(&plan, &index),
+        &plan.filters,
+        &prefs,
+        ScheduleSort::Best,
+        &Limits::default(),
+    );
+    let preview = &result.schedules[0];
+    assert!(!preview.is_favorite(&plan));
+    preview.set_favorite(&mut plan, true);
+    preview.set_favorite(&mut plan, true);
+    let mut saved: SchedulePlan =
+        serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    assert_eq!(saved.favorite_combinations, [vec!["A1", "C1"]]);
+    assert!(saved.selected_crns.is_empty());
+    assert!(saved.courses.iter().all(|row| row.pinned_crn.is_none()));
+    // A second copy in display order from an import has the same identity.
+    saved
+        .favorite_combinations
+        .push(vec!["C1".into(), "A1".into()]);
+    let favorites = schedule::favorites_of(&saved, &index, &prefs);
+    assert_eq!(favorites.len(), 1);
+    assert_eq!(favorites[0].crns, ["C1", "A1"]);
+    assert!(favorites[0].is_favorite(&saved));
+    favorites[0].set_favorite(&mut saved, false);
+    assert!(saved.favorite_combinations.is_empty());
+}
+
+#[test]
+fn use_schedule_fills_only_open_rows_and_clear_keeps_favorites() {
+    let index = tiny_index(
+        vec![
+            listed_course("CS", "4973", 4.0),
+            listed_course("MATH", "2331", 4.0),
+        ],
+        vec![
+            sec("11111", "CS", "4973", &[1], 9.0, 10.0),
+            sec("22222", "CS", "4973", &[2], 9.0, 10.0),
+            sec("33333", "MATH", "2331", &[3], 9.0, 10.0),
+            sec("44444", "MATH", "2331", &[4], 9.0, 10.0),
+        ],
+    );
+    let mut plan = plan_with(&["CS 4973", "MATH 2331"], &["11111"]);
+    plan.courses[1].credits = Some(2.5);
+    let combination = vec!["22222".into(), "33333".into()];
+    plan.favorite_combinations.push(combination.clone());
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut plan, &combination, &index),
+        1
+    );
+    assert_eq!(plan.selected_crns, ["11111", "33333"]);
+    assert_eq!(plan.courses[0].pinned_crn, None);
+    assert_eq!(plan.courses[1].pinned_crn.as_deref(), Some("33333"));
+    assert_eq!(plan.courses[1].credits, Some(2.5));
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut plan, &["44444".into()], &index),
+        0
+    );
+    let saved: SchedulePlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    let inputs = schedule::inputs_for(&saved, &index);
+    assert_eq!(inputs[0].sections[0].crn, "11111");
+    assert_eq!(inputs[1].sections.len(), 1);
+    assert_eq!(inputs[1].sections[0].crn, "33333");
+    let id = plan.courses[1].id;
+    assert!(schedule::clear_section(&mut plan, id, &index));
+    assert_eq!(plan.selected_crns, ["11111"]);
+    assert_eq!(plan.courses[1].pinned_crn, None);
+    assert_eq!(schedule::inputs_for(&plan, &index)[1].sections.len(), 2);
+    assert_eq!(plan.favorite_combinations, [combination]);
+}
+
+#[test]
+fn use_schedule_respects_vanished_pins_and_term_boundaries() {
+    let index = clashing_index();
+    for pin in [None, Some("GONE".to_string())] {
+        let mut plan = plan_with(&["CS 3000"], &["GONE"]);
+        plan.courses[0].pinned_crn = pin;
+        let before = plan.clone();
+        assert_eq!(
+            schedule::adopt_generated_schedule(&mut plan, &["A1".into()], &index),
+            0
+        );
+        assert_eq!(plan, before);
+    }
+    let mut other = plan_with(&["CS 3000"], &[]);
+    other.term_code = "202730".into();
+    other.favorite_combinations.push(vec!["A1".into()]);
+    assert!(schedule::favorites_of(&other, &index, &SchedulePreferences::default()).is_empty());
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut other, &["A1".into()], &index),
+        0
+    );
+    assert!(other.selected_crns.is_empty());
+}
+
+fn reload(plan: &SchedulePlan) -> SchedulePlan {
+    serde_json::from_str(&serde_json::to_string(plan).unwrap()).unwrap()
+}
+
+#[test]
+fn clearing_a_vanished_choice_reopens_the_only_row() {
+    let index = clashing_index();
+    let favorite = vec!["A1".to_string()];
+    for pin in [None, Some("GONE".to_string())] {
+        let mut plan = plan_with(&["CS 3000"], &["GONE"]);
+        plan.courses[0].pinned_crn = pin;
+        plan.favorite_combinations.push(favorite.clone());
+        let choice = schedule::row_choices(&plan, &index).remove(0);
+        assert_eq!(choice.unavailable, ["GONE"]);
+        assert!(choice.can_clear && !choice.ambiguous);
+        assert_eq!(
+            schedule::inputs_for(&plan, &index)[0]
+                .unavailable_pin
+                .as_deref(),
+            Some("GONE")
+        );
+
+        let id = plan.courses[0].id;
+        assert!(schedule::clear_section(&mut plan, id, &index));
+        let mut plan = reload(&plan);
+        assert!(plan.selected_crns.is_empty());
+        assert_eq!(plan.courses[0].pinned_crn, None);
+        assert!(!schedule::row_choices(&plan, &index)[0].is_locked());
+        assert!(!schedule::clear_section(&mut plan, id, &index));
+
+        let result = generate(
+            &schedule::inputs_for(&plan, &index),
+            &SchedulePreferences::default(),
+        );
+        expect_sets(&result, &[&["A1"]]);
+        assert_eq!(
+            schedule::adopt_generated_schedule(&mut plan, &favorite, &index),
+            1
+        );
+        assert_eq!(plan.selected_crns, ["A1"]);
+        assert_eq!(plan.favorite_combinations, [favorite.clone()]);
+    }
+}
+
+#[test]
+fn an_unowned_vanished_crn_is_removed_by_crn_only() {
+    let index = clashing_index();
+    // Two unchosen courses: both stay locked and neither row claims the CRN.
+    let mut plan = plan_with(&["CS 3000", "ENGW 1111"], &["GONE", "GONE2"]);
+    plan.favorite_combinations.push(vec!["A1".into()]);
+    for choice in schedule::row_choices(&plan, &index) {
+        assert!(choice.is_locked() && choice.ambiguous && !choice.can_clear);
+    }
+    let id = plan.courses[0].id;
+    let before = plan.clone();
+    assert!(!schedule::clear_section(&mut plan, id, &index));
+    assert!(!schedule::remove_unlisted_crn(&mut plan, "A1", &index));
+    assert_eq!(plan, before);
+    assert!(schedule::remove_unlisted_crn(&mut plan, "GONE", &index));
+    let mut plan = reload(&plan);
+    assert_eq!(plan.selected_crns, ["GONE2"]);
+    assert!(schedule::remove_unlisted_crn(&mut plan, "GONE2", &index));
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut plan, &["A1".into(), "C1".into()], &index),
+        2
+    );
+    assert_eq!(plan.favorite_combinations, before.favorite_combinations);
+
+    // A known choice for another course survives removal.
+    let mut plan = plan_with(&["CS 3000", "ENGW 1111"], &["A1", "GONE"]);
+    assert_eq!(schedule::unlisted_crns(&plan, &index), ["GONE"]);
+    assert!(schedule::remove_unlisted_crn(&mut plan, "GONE", &index));
+    assert_eq!(plan.selected_crns, ["A1"]);
+
+    // Neither topic of a repeated course is assumed to own the CRN.
+    let plan = plan_with(&["CS 3000", "CS 3000"], &["GONE"]);
+    assert!(schedule::row_choices(&plan, &index)
+        .iter()
+        .all(|choice| !choice.is_locked() && !choice.can_clear));
+    assert_eq!(schedule::unlisted_crns(&plan, &index), ["GONE"]);
+
+    // A missing CRN pinned to one row does not lock another, and is not
+    // offered for removal by CRN.
+    let mut plan = plan_with(&["CS 3000", "ENGW 1111"], &["GONE"]);
+    plan.courses[0].pinned_crn = Some("GONE".into());
+    let choices = schedule::row_choices(&plan, &index);
+    assert!(choices[0].can_clear && !choices[1].is_locked());
+    assert!(!schedule::remove_unlisted_crn(&mut plan, "GONE", &index));
+    assert_eq!(schedule::inputs_for(&plan, &index)[1].sections.len(), 1);
+}
+
+#[test]
+fn repeated_topics_keep_distinct_sections_and_first_course_order() {
+    let index = tiny_index(
+        vec![
+            listed_course("CS", "4973", 4.0),
+            listed_course("MATH", "2331", 4.0),
+        ],
+        vec![
+            sec("A", "CS", "4973", &[1], 9.0, 10.0),
+            sec("B", "CS", "4973", &[2], 9.0, 10.0),
+            sec("C", "MATH", "2331", &[3], 9.0, 10.0),
+        ],
+    );
+    let mut plan = plan_with(&["CS 4973", "MATH 2331", "CS 4973"], &["B"]);
+    plan.courses[2].pinned_crn = Some("B".into());
+    let crns = [
+        "GONE".into(),
+        "B".into(),
+        "A".into(),
+        "A".into(),
+        "C".into(),
+    ];
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut plan, &crns, &index),
+        2
+    );
+    assert_eq!(plan.selected_crns, ["B", "A", "C"]);
+    assert_eq!(plan.courses[0].pinned_crn.as_deref(), Some("A"));
+    assert_eq!(plan.courses[2].pinned_crn.as_deref(), Some("B"));
+    let row_id = plan.courses[0].id;
+    assert!(!schedule::clear_section(&mut plan, row_id, &index));
+    assert_eq!(
+        schedule::adopt_generated_schedule(&mut plan, &["B".into()], &index),
+        0
+    );
+    plan.favorite_combinations
+        .push(vec!["A".into(), "B".into(), "C".into()]);
+    let favorites = schedule::favorites_of(&plan, &index, &SchedulePreferences::default());
+    assert_eq!(favorites[0].crns, ["A", "B", "C"]);
+}

@@ -32,6 +32,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 mod gap;
+mod schedule_browser;
 pub(crate) use gap::index_for_code;
 
 const AREAS: &[(&str, &str)] = &[
@@ -57,8 +58,7 @@ struct State {
     subject: Option<String>,
     plan: Option<Uuid>,
     degree: Option<Uuid>,
-    generated: Vec<GeneratedSchedule>,
-    picked: usize,
+    browser: schedule_browser::Browser,
     nl: String,
     room_day: i32,
     room_query: String,
@@ -85,6 +85,7 @@ enum KeepFocus {
     Professors,
     RoomBuilding,
     RoomDate,
+    ScheduleResult,
 }
 
 impl KeepFocus {
@@ -95,6 +96,7 @@ impl KeepFocus {
             Self::Professors => "to-focus-professors",
             Self::RoomBuilding => "to-focus-rooms",
             Self::RoomDate => "to-focus-room-date",
+            Self::ScheduleResult => "to-focus-schedule-result",
         }
     }
 }
@@ -259,8 +261,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         subject: None,
         plan: None,
         degree: None,
-        generated: vec![],
-        picked: 0,
+        browser: schedule_browser::Browser::default(),
         nl: String::new(),
         room_day: 3,
         room_query: String::new(),
@@ -615,23 +616,38 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
     shell_ref.split.set_collapsed(collapsed);
     shell_ref.split.set_show_content(shows_content);
     shell_ref.reload_pane_share.take();
-    if let Some(which) = shell_ref.keep_focus.take() {
-        restore_focus(&page, which);
+    let mut result = None;
+    match shell_ref.keep_focus.take() {
+        Some(KeepFocus::ScheduleResult) => {
+            // Focus the new row now, not when idle, so a held arrow key keeps moving.
+            result = find_named(&page, KeepFocus::ScheduleResult.widget_name());
+            if let Some(row) = &result {
+                row.grab_focus();
+            }
+        }
+        Some(which) => restore_focus(&page, which),
+        None => {}
     }
-    if area_before == shell_ref.state.borrow().area
+    let keeps_scroll = area_before == shell_ref.state.borrow().area
         && scroll_values(&page).len() == saved_scroll.len()
-        && saved_scroll.iter().any(|value| *value > 1.0)
-    {
+        && saved_scroll.iter().any(|value| *value > 1.0);
+    if keeps_scroll || result.is_some() {
         let page = page.clone();
         let tries = Rc::new(Cell::new(0));
         glib::timeout_add_local(Duration::from_millis(50), move || {
             tries.set(tries.get() + 1);
             // The new page reports a zero scroll range until it is allocated.
-            let waiting = scroll_not_ready(&page, &saved_scroll) && tries.get() < 8;
-            if waiting {
+            let waiting = (keeps_scroll && scroll_not_ready(&page, &saved_scroll))
+                || result.as_ref().is_some_and(|row| row.height() == 0);
+            if waiting && tries.get() < 8 {
                 glib::ControlFlow::Continue
             } else {
-                apply_scroll(&page, &saved_scroll);
+                if keeps_scroll {
+                    apply_scroll(&page, &saved_scroll);
+                }
+                if let Some(row) = &result {
+                    reveal(row);
+                }
                 glib::ControlFlow::Break
             }
         });
@@ -697,6 +713,37 @@ fn apply_scroll(root: &gtk::Widget, values: &[f64]) {
         }
     }
     walk(root, values, &mut index);
+}
+
+/// Scroll every enclosing view just far enough to show `widget`.
+fn reveal(widget: &gtk::Widget) {
+    let mut target = widget.clone();
+    let mut parent = widget.parent();
+    while let Some(current) = parent {
+        if let Some(scrolled) = current.downcast_ref::<gtk::ScrolledWindow>() {
+            // Measure inside the scrolled content. Its own offset can be a frame old.
+            let content = scrolled.child().and_then(|child| {
+                if child.is::<gtk::Viewport>() {
+                    child.first_child()
+                } else {
+                    Some(child)
+                }
+            });
+            if let Some(bounds) = content.and_then(|content| target.compute_bounds(&content)) {
+                // `clamp_page` animates, and a focus change can snap that back to the top.
+                let top = f64::from(bounds.y());
+                let bottom = top + f64::from(bounds.height());
+                let adjustment = scrolled.vadjustment();
+                if top < adjustment.value() {
+                    adjustment.set_value(top);
+                } else if bottom > adjustment.value() + adjustment.page_size() {
+                    adjustment.set_value(bottom - adjustment.page_size());
+                }
+            }
+            target = current.clone();
+        }
+        parent = current.parent();
+    }
 }
 
 fn restore_focus(root: &gtk::Widget, which: KeepFocus) {
@@ -2187,7 +2234,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                     return;
                 }
                 shell.borrow().state.borrow_mut().plan = Some(*id);
-                shell.borrow().state.borrow_mut().generated.clear();
+                shell.borrow().state.borrow_mut().browser = schedule_browser::Browser::default();
                 refresh(&shell);
             }
         }
@@ -2205,13 +2252,13 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     main.set_margin_bottom(18);
     main.set_margin_start(12);
     main.set_margin_end(12);
-    if snapshot.plan.is_none() {
+    let Some(plan) = snapshot.plan.as_ref() else {
         main.append(&dim_label(
             "Make a schedule for this term, then add courses from search or a degree plan.",
         ));
         paned.set_end_child(Some(&main));
         return paned.upcast();
-    }
+    };
     let toolbar = wrapping_box();
     for (label, action) in [
         ("Generate", 0),
@@ -2248,7 +2295,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|course| (course.id, course.key.clone()))
             .collect::<Vec<_>>(),
     );
-    let schedule_id = snapshot.plan.as_ref().unwrap().id;
+    let schedule_id = plan.id;
     for course in &snapshot.courses {
         let row_id = course.id;
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -2265,6 +2312,9 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         )));
         label.set_xalign(0.0);
         text.append(&label);
+        if !course.chosen.is_empty() {
+            text.append(&dim_label(&course.chosen));
+        }
         if let Some(pin) = &course.conflicting_pin {
             text.append(&dim_label(&format!(
                 "Degree plan CRN {pin} is pinned to another row."
@@ -2284,6 +2334,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                         },
                         chosen,
                     );
+                    state.browser = schedule_browser::Browser::default();
                     persist(&mut state);
                 }
                 let later = shell_spin.clone();
@@ -2294,6 +2345,16 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             }));
         }
         row.append(&text);
+        if course.can_clear {
+            let clear = gtk::Button::with_label("Clear section");
+            clear.set_tooltip_text(Some(&format!(
+                "Let the generator choose a section for {}",
+                course.key
+            )));
+            let shell = shell.clone();
+            clear.connect_clicked(move |_| schedule_browser::clear(&shell, schedule_id, row_id));
+            row.append(&clear);
+        }
         let remove = gtk::Button::with_label("Remove");
         let shell_remove = shell.clone();
         remove.connect_clicked(move |_| remove_plan_course(&shell_remove, schedule_id, row_id));
@@ -2348,6 +2409,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     attach_schedule_drop(&main, shell);
     main.append(&course_list);
+    schedule_browser::append_unlisted(&main, shell, schedule_id, &snapshot.unlisted);
     let add = gtk::Entry::builder()
         .placeholder_text("Add a code, like CS 3000")
         .build();
@@ -2361,55 +2423,10 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     main.append(&add);
-    main.append(&gap::preference_survey(shell));
     if !snapshot.pref_summary.is_empty() {
         main.append(&selectable(&snapshot.pref_summary));
     }
-    if snapshot.generated.is_empty() {
-        main.append(&dim_label(
-            "Generate builds conflict-free combinations and ranks them.",
-        ));
-    } else {
-        main.append(&heading_label(&format!(
-            "{} schedules",
-            snapshot.total_label
-        )));
-        let list = gtk::ListBox::new();
-        list.add_css_class("boxed-list");
-        for (i, item) in snapshot.generated.iter().enumerate() {
-            let text = format!("{}. {}  ·  {}", i + 1, item.crns, item.reasons);
-            let label = gtk::Label::new(Some(&text));
-            label.set_xalign(0.0);
-            label.set_wrap(true);
-            label.set_margin_top(6);
-            label.set_margin_bottom(6);
-            label.set_margin_start(8);
-            let row = gtk::ListBoxRow::new();
-            row.set_child(Some(&label));
-            list.append(&row);
-            if i == snapshot.picked {
-                list.select_row(Some(&row));
-            }
-        }
-        list.connect_row_selected({
-            let shell = shell.clone();
-            move |_, row| {
-                let Some(row) = row else { return };
-                let index = row.index();
-                if index < 0 {
-                    return;
-                }
-                shell.borrow().state.borrow_mut().picked = index as usize;
-                refresh(&shell);
-            }
-        });
-        main.append(
-            &gtk::ScrolledWindow::builder()
-                .child(&list)
-                .min_content_height(140)
-                .build(),
-        );
-    }
+    snapshot.preview.append_to(&main, shell, plan);
     if !snapshot.suggestions.is_empty() {
         main.append(&heading_label("Nothing fit. Try loosening one rule."));
         for text in &snapshot.suggestions {
@@ -2432,6 +2449,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     };
     drawing.set_draw_func(move |_, cr, width, height| draw_week(cr, width, height, &blocks, &view));
     main.append(&drawing);
+    main.append(&heading_label("Schedule preferences"));
+    main.append(&gap::preference_survey(shell));
     let scroll = gtk::ScrolledWindow::builder().child(&main).build();
     paned.set_end_child(Some(&scroll));
     paned.upcast()
@@ -2440,6 +2459,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
 struct ScheduleCourseLine {
     id: Uuid,
     conflicting_pin: Option<String>,
+    chosen: String,
+    can_clear: bool,
     key: String,
     required: bool,
     /// Chosen value, low, and high for a variable-credit row.
@@ -2450,20 +2471,15 @@ struct ScheduleSnap {
     plans: Vec<(Uuid, String, usize, bool)>,
     plan: Option<SchedulePlan>,
     courses: Vec<ScheduleCourseLine>,
+    /// Unlisted CRNs that no row's Clear section removes.
+    unlisted: Vec<String>,
     pref_summary: String,
-    generated: Vec<SchedLine>,
-    picked: usize,
-    total_label: String,
+    preview: schedule_browser::Preview,
     suggestions: Vec<String>,
     blocks: Vec<WeekBlock>,
     show_weekends: bool,
     start_hour: i32,
     end_hour: i32,
-}
-
-struct SchedLine {
-    crns: String,
-    reasons: String,
 }
 
 #[derive(Clone)]
@@ -2486,23 +2502,41 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         .filter(|p| p.term_code == term)
         .map(|p| (p.id, p.name.clone(), p.courses.len(), p.is_primary))
         .collect::<Vec<_>>();
-    let plan = state
-        .plan
-        .and_then(|id| state.data.plans.iter().find(|p| p.id == id).cloned())
-        .or_else(|| {
-            state
-                .data
-                .plans
+    let plan = current_plan(&state).cloned();
+    let choices = plan
+        .as_ref()
+        .map(|p| schedule::row_choices(p, &state.index))
+        .unwrap_or_default();
+    let unlisted = plan
+        .as_ref()
+        .map(|p| schedule::unlisted_crns(p, &state.index))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|crn| {
+            !choices
                 .iter()
-                .find(|p| p.term_code == term)
-                .cloned()
-        });
+                .any(|choice| choice.can_clear && choice.unavailable.iter().any(|c| c == crn))
+        })
+        .map(str::to_string)
+        .collect();
     let courses = plan
         .as_ref()
         .map(|p| {
             p.courses
                 .iter()
-                .map(|course| {
+                .zip(&choices)
+                .map(|(course, choice)| {
+                    let missing = choice.unavailable.join(", ");
+                    let chosen = if choice.ambiguous {
+                        format!("Locked by unavailable CRN {missing}")
+                    } else if !missing.is_empty() {
+                        format!("Saved CRN · {missing} (unavailable)")
+                    } else if choice.is_locked() {
+                        let crns: Vec<_> = choice.sections.iter().map(|s| s.crn.as_str()).collect();
+                        format!("Saved CRN · {}", crns.join(", "))
+                    } else {
+                        String::new()
+                    };
                     let credits = state.index.course(&course.key).and_then(|listed| {
                         if !listed.is_variable_credit() {
                             return None;
@@ -2516,6 +2550,8 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
                     });
                     ScheduleCourseLine {
                         id: course.id,
+                        can_clear: choice.can_clear,
+                        chosen,
                         conflicting_pin: planlogic::conflicting_degree_pin(
                             p,
                             course,
@@ -2534,25 +2570,14 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         .as_ref()
         .and_then(|p| p.preferences.clone())
         .unwrap_or_default();
-    let generated = state
-        .generated
-        .iter()
-        .take(12)
-        .map(|g| SchedLine {
-            crns: g.crns.join(", "),
-            reasons: g
-                .reasons
-                .iter()
-                .map(|r| r.text.clone())
-                .collect::<Vec<_>>()
-                .join(" · "),
-        })
-        .collect();
-    let picked = state.picked.min(state.generated.len().saturating_sub(1));
-    let sections = state
-        .generated
-        .get(picked)
-        .map(|g| g.sections.clone())
+    let preview = plan
+        .as_ref()
+        .map(|plan| state.browser.snapshot(plan, &state.index))
+        .unwrap_or_default();
+    let sections = preview
+        .current
+        .as_ref()
+        .map(|item| item.sections.as_slice())
         .unwrap_or_default();
     let mut blocks = Vec::new();
     for (i, section) in sections.iter().enumerate() {
@@ -2572,7 +2597,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         }
     }
     let suggestions =
-        if state.generated.is_empty() && plan.as_ref().is_some_and(|p| !p.courses.is_empty()) {
+        if preview.no_results() && plan.as_ref().is_some_and(|p| !p.courses.is_empty()) {
             let inputs = plan_inputs(&state);
             let filters = plan.as_ref().map(|p| p.filters.clone()).unwrap_or_default();
             schedule::suggest_relaxations(&inputs, &filters, &prefs, true)
@@ -2587,10 +2612,9 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         plans,
         plan,
         courses,
+        unlisted,
         pref_summary: prefs.summary_parts().join(" · "),
-        generated,
-        picked,
-        total_label: state.generated.len().to_string(),
+        preview,
         suggestions,
         blocks,
         show_weekends: state.data.preferences.show_weekends,
@@ -2600,10 +2624,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
 }
 
 fn plan_inputs(state: &State) -> Vec<ScheduleCourseInput> {
-    let Some(id) = current_plan_id(state) else {
-        return vec![];
-    };
-    let Some(plan) = state.data.plans.iter().find(|p| p.id == id) else {
+    let Some(plan) = current_plan(state) else {
         return vec![];
     };
     schedule::inputs_for(plan, &state.index)
@@ -2615,19 +2636,24 @@ fn active_degree_id(state: &State) -> Option<Uuid> {
     shown_degree_plan_id(state.degree, &state.data.degree_plans)
 }
 
+fn current_plan(state: &State) -> Option<&SchedulePlan> {
+    let mut plans = state
+        .data
+        .plans
+        .iter()
+        .filter(|plan| plan.term_code == state.index.catalog.term.code);
+    plans
+        .clone()
+        .find(|plan| Some(plan.id) == state.plan)
+        .or_else(|| plans.next())
+}
+
 fn current_plan_id(state: &State) -> Option<Uuid> {
-    let term = &state.index.catalog.term.code;
-    state
-        .plan
-        .filter(|id| state.data.plans.iter().any(|p| p.id == *id))
-        .or_else(|| {
-            state
-                .data
-                .plans
-                .iter()
-                .find(|p| &p.term_code == term)
-                .map(|p| p.id)
-        })
+    current_plan(state).map(|plan| plan.id)
+}
+
+fn current_schedule(state: &State) -> Option<GeneratedSchedule> {
+    state.browser.current(current_plan(state)?, &state.index)
 }
 
 fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -3555,7 +3581,7 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
         let id = state.data.add_schedule(plan);
         state.plan = Some(id);
         state.area = 5;
-        state.generated.clear();
+        state.browser = schedule_browser::Browser::default();
         persist(&mut state);
         id
     };
@@ -3586,6 +3612,9 @@ fn new_degree(shell: &Rc<RefCell<Shell>>) {
 
 fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     add_pinned_course(shell, key, None);
+    if shell.borrow().state.borrow().area == 5 {
+        refresh(shell);
+    }
 }
 
 fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) {
@@ -3655,7 +3684,7 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                 plan.updated_at = now_secs();
             }
         }
-        state.generated.clear();
+        state.browser = schedule_browser::Browser::default();
         persist(&mut state);
     }
     toast(shell, &format!("Added {key}"));
@@ -3672,7 +3701,7 @@ fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
         schedule::update_plan(&mut state.data, plan_id, |plan| {
             plan.updated_at = now_secs()
         });
-        state.generated.clear();
+        state.browser = schedule_browser::Browser::default();
         persist(&mut state);
     }
     refresh(shell);
@@ -3709,7 +3738,7 @@ fn delete_schedule(shell: &Rc<RefCell<Shell>>, id: Uuid) {
         if state.plan == Some(id) {
             state.plan = None;
         }
-        state.generated.clear();
+        state.browser = schedule_browser::Browser::default();
         persist(&mut state);
     }
     refresh(shell);
@@ -3775,8 +3804,7 @@ fn generate(shell: &Rc<RefCell<Shell>>) {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let inputs = plan_inputs(&state);
-        let id = current_plan_id(&state);
-        let plan = id.and_then(|id| state.data.plans.iter().find(|p| p.id == id));
+        let plan = current_plan(&state);
         let filters = plan.map(|p| p.filters.clone()).unwrap_or_default();
         let prefs = plan.and_then(|p| p.preferences.clone()).unwrap_or_default();
         if inputs.is_empty() {
@@ -3802,8 +3830,7 @@ fn generate(shell: &Rc<RefCell<Shell>>) {
     } else {
         toast(shell, &format!("{total} conflict-free schedules"));
     }
-    shell.borrow().state.borrow_mut().generated = schedules;
-    shell.borrow().state.borrow_mut().picked = 0;
+    shell.borrow().state.borrow_mut().browser = schedule_browser::Browser::generated(schedules);
     shell.borrow().state.borrow_mut().area = 5;
     select_area(shell, 5);
 }
@@ -3828,7 +3855,7 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                     note = "Make a schedule first".into();
                 }
                 state.nl = text.to_string();
-                state.generated.clear();
+                state.browser = schedule_browser::Browser::default();
             }
             if note.is_empty() {
                 "Preferences updated".into()
@@ -3846,14 +3873,12 @@ fn copy_crns(shell: &Rc<RefCell<Shell>>) {
     let text = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        state
-            .generated
-            .get(state.picked)
+        current_schedule(&state)
             .map(|g| schedule::copy_crns(&g.sections))
             .unwrap_or_default()
     };
     if text.is_empty() {
-        toast(shell, "Generate a schedule first");
+        toast(shell, "Choose sections or preview a schedule first");
         return;
     }
     shell.borrow().window.clipboard().set_text(&text);
@@ -3864,9 +3889,8 @@ fn export_ics(shell: &Rc<RefCell<Shell>>) {
     let exported = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let schedule = state.generated.get(state.picked);
-        let plan = current_plan_id(&state)
-            .and_then(|id| state.data.plans.iter().find(|p| p.id == id).cloned());
+        let schedule = current_schedule(&state);
+        let plan = current_plan(&state);
         match (schedule, plan) {
             (Some(schedule), Some(plan)) => {
                 let name = schedule::calendar_name(&plan.name, &state.index.catalog.term.name());
@@ -3882,7 +3906,7 @@ fn export_ics(shell: &Rc<RefCell<Shell>>) {
         }
     };
     let Some((export, name)) = exported else {
-        toast(shell, "Generate a schedule from a saved plan first");
+        toast(shell, "Choose sections or preview a schedule first");
         return;
     };
     if export.is_empty() {
@@ -3905,13 +3929,10 @@ fn export_png(shell: &Rc<RefCell<Shell>>) {
     let bytes = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        state
-            .generated
-            .get(state.picked)
-            .map(|schedule| schedule::week_png(&schedule.sections))
+        current_schedule(&state).map(|schedule| schedule::week_png(&schedule.sections))
     };
     let Some(bytes) = bytes else {
-        toast(shell, "Generate a schedule first");
+        toast(shell, "Choose sections or preview a schedule first");
         return;
     };
     save_bytes(shell, "week.png", &bytes, "Week image saved");
@@ -4346,6 +4367,7 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
         AppLink::Schedule { id } => {
             if let Some(id) = id.and_then(|s| Uuid::parse_str(&s).ok()) {
                 shell.borrow().state.borrow_mut().plan = Some(id);
+                shell.borrow().state.borrow_mut().browser = schedule_browser::Browser::default();
             }
             shell.borrow().state.borrow_mut().area = 5;
         }
@@ -4667,6 +4689,7 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data = imported;
+            state.browser = schedule_browser::Browser::default();
             persist(&mut state);
         }
         refresh(&shell);
@@ -4841,10 +4864,13 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
 }
 
 fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
-        state.stamp = stamp;
-    }
+    let _ = try_persist(state);
+}
+
+fn try_persist(state: &mut State) -> Result<(), String> {
+    let (data, stamp) = store::save_merging(&store::data_dir(), &state.data, &state.stamp)?;
+    state.data = data;
+    state.stamp = stamp;
     if state.data.preferences.folder_sync_enabled {
         if let Some(dir) = &state.data.preferences.folder_sync_path {
             let dir = PathBuf::from(dir);
@@ -4853,6 +4879,7 @@ fn persist(state: &mut State) {
             let _ = std::fs::write(dir.join("user.json"), text);
         }
     }
+    Ok(())
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -4929,6 +4956,9 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
+        if state.data.plans != data.plans {
+            state.browser = schedule_browser::Browser::default();
+        }
         state.data = data;
         state.stamp = stamp;
     }
@@ -5407,7 +5437,7 @@ fn update_prefs(shell: &Rc<RefCell<Shell>>, change: impl FnOnce(&mut SchedulePre
             plan.updated_at = now_secs();
             persist(&mut state);
         }
-        state.generated.clear();
+        state.browser = schedule_browser::Browser::default();
     }
     refresh(shell);
 }
@@ -5443,26 +5473,10 @@ fn up_next_summary(state: &State) -> String {
         now.month(),
         now.day_of_month()
     );
-    let sections = if let Some(schedule) = state.generated.get(state.picked) {
-        schedule.sections.clone()
-    } else {
-        let term = &state.index.catalog.term.code;
-        let plan = state
-            .plan
-            .and_then(|id| state.data.plans.iter().find(|p| p.id == id))
-            .or_else(|| state.data.plans.iter().find(|p| &p.term_code == term));
-        let Some(plan) = plan else {
-            return String::new();
-        };
-        plan.selected_crns
-            .iter()
-            .filter_map(|crn| state.index.section_crn(crn).cloned())
-            .collect()
-    };
-    if sections.is_empty() {
+    let Some(schedule) = current_schedule(state) else {
         return String::new();
-    }
-    let items = termorganize_core::upnext::occurrences(&sections, weekday, minutes, &iso);
+    };
+    let items = termorganize_core::upnext::occurrences(&schedule.sections, weekday, minutes, &iso);
     let summary = termorganize_core::upnext::summary(&items);
     if summary == "No more classes today" {
         String::new()
@@ -5549,7 +5563,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
     }
     match state.area {
         5 => {
-            if let Some(schedule) = state.generated.get(state.picked) {
+            if let Some(schedule) = current_schedule(&state) {
                 lines.push(schedule::copy_crns(&schedule.sections));
                 for reason in &schedule.reasons {
                     lines.push(reason.text.clone());
