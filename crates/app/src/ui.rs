@@ -32,7 +32,9 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 mod gap;
+mod new_plan;
 pub(crate) use gap::index_for_code;
+use new_plan::new_degree;
 
 const AREAS: &[(&str, &str)] = &[
     ("system-search-symbolic", "Search"),
@@ -2721,7 +2723,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     main.set_margin_end(18);
     if snap.id.is_none() {
         main.append(&dim_label(
-            "Import a degree audit “View Plan” PDF, or start an empty plan and add semesters.",
+            "Import a degree audit “View Plan” PDF or create a plan with courses from your schedules.",
         ));
         paned.set_end_child(Some(&main));
         return paned.upcast();
@@ -2745,6 +2747,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     }
     main.append(&tools);
     let plan_title = gtk::Label::new(Some(&snap.title));
+    plan_title.set_widget_name("degree-plan-title");
     plan_title.add_css_class("title-1");
     plan_title.set_xalign(0.0);
     plan_title.set_wrap(true);
@@ -3564,26 +3567,6 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
     toast(shell, "New schedule");
 }
 
-fn new_degree(shell: &Rc<RefCell<Shell>>) {
-    let name = {
-        let shell = shell.borrow();
-        let state = shell.state.borrow();
-        format!("Degree plan {}", state.data.degree_plans.len() + 1)
-    };
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        let id = state.data.add_degree_plan(DegreePlan {
-            name,
-            ..DegreePlan::default()
-        });
-        state.degree = Some(id);
-        state.area = 6;
-        persist(&mut state);
-    }
-    select_area(shell, 6);
-}
-
 fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     add_pinned_course(shell, key, None);
 }
@@ -3750,7 +3733,7 @@ fn remove_degree_course(shell: &Rc<RefCell<Shell>>, id: Uuid) {
         for term in &mut plan.terms {
             term.courses.retain(|course| course.id != id);
         }
-        plan.updated_at = Some(now_secs().to_string());
+        plan.mark_updated(now_secs());
         persist(&mut state);
     }
     refresh(shell);
@@ -4845,6 +4828,10 @@ fn persist(state: &mut State) {
         state.data = data;
         state.stamp = stamp;
     }
+    save_to_folder(state);
+}
+
+fn save_to_folder(state: &State) {
     if state.data.preferences.folder_sync_enabled {
         if let Some(dir) = &state.data.preferences.folder_sync_path {
             let dir = PathBuf::from(dir);

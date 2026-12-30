@@ -1,4 +1,4 @@
-//! JSON user data under the XDG data directory, with one primary schedule and degree plan.
+//! JSON user data under the XDG data directory, with one primary schedule per term and one primary degree plan.
 //!
 //! The Flatpak app writes under `~/.var/app/org.termorganize.TermOrganize/data/termorganize`
 //! because that is `$XDG_DATA_HOME/termorganize` inside the sandbox. A native or AppImage
@@ -482,16 +482,7 @@ impl Drop for UserLock {
 }
 
 pub fn keep_one_primary(data: &mut UserData) {
-    let mut seen = false;
-    for plan in &mut data.plans {
-        if plan.is_primary {
-            if seen {
-                plan.is_primary = false;
-            } else {
-                seen = true;
-            }
-        }
-    }
+    crate::sync::ensure_one_primary_plans(&mut data.plans);
     let mut seen = false;
     for plan in &mut data.degree_plans {
         if plan.is_primary {

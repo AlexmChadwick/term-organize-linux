@@ -131,15 +131,18 @@ pub fn strip_watch_checks(item: &mut WatchItem) {
     item.last_waitlist_remaining = 0;
 }
 
+/// My Schedule belongs to a term. Keep the first primary in each term.
+/// Older saves kept one primary across all terms, so a term without one gets its first schedule.
 pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
-    let mut seen = false;
+    let mut terms = HashSet::new();
     for plan in plans.iter_mut() {
-        if plan.is_primary {
-            if seen {
-                plan.is_primary = false;
-            } else {
-                seen = true;
-            }
+        if plan.is_primary && !terms.insert(plan.term_code.clone()) {
+            plan.is_primary = false;
+        }
+    }
+    for plan in plans {
+        if terms.insert(plan.term_code.clone()) {
+            plan.is_primary = true;
         }
     }
 }
@@ -1528,7 +1531,19 @@ pub fn iso8601_to_unix(text: &str) -> Option<f64> {
         .trim_end_matches("Z")
         .parse()
         .ok()?;
-    Some((days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) as f64)
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month as u32, day as u32) {
+        return None;
+    }
+    Some((days * 86_400 + hour * 3600 + minute * 60 + second) as f64)
 }
 
 fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {

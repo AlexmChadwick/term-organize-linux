@@ -62,6 +62,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 
 | Swift | Linux | Status |
 | --- | --- | --- |
+| New Degree Plan with a live preview (`MacNewDegreePlanSheet.swift`, `MacDegreePlanPreview.swift`) | `ui/new_plan.rs` starts from the primary plan, falls back to the most recently updated plan, and offers other plans or an empty start. The name and program are editable. The preview shows completed totals, semester credits and courses. Create saves a distinct plan with its own requirements, substitutions and equivalences. Cancel writes nothing. Linux leaves student and PDF fields on the original import. | ported |
+| Include courses from My Schedule (`DegreePlanAutofill.newDegreePlanDraft`) | `planlogic::new_degree_plan_draft_at` adds primary schedules through each term's last day in New York. Local catalogs supply titles, credits and unambiguous section choices. Linux also lets a pin fill an unassigned planned row. The store keeps a primary schedule per term. Covered by `crates/core/tests/new_degree_plan.rs` and the GTK preview and save test under Xvfb. | ported |
 | PDF import of a View Plan export | `pdftotext -layout`, then `degree_format::parse` | ported |
 | Edit semesters and courses, checks, totals | Add semester, add a code, drag between semesters, duplicate and prerequisite checks, credit totals, offering line on each course | ported |
 | Export PDF in the same layout | `degree_format::pdf` (A4, Helvetica, 115-dash rule, hour labels) | ported |

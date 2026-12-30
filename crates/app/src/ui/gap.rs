@@ -1615,7 +1615,7 @@ fn apply_drop(shell: &Rc<RefCell<Shell>>, payload: &str, term_id: Uuid, position
         } else {
             return false;
         }
-        plan.updated_at = Some(now_secs().to_string());
+        plan.mark_updated(now_secs());
         persist(&mut state);
         true
     };
@@ -1644,7 +1644,7 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
             return;
         };
         reorder::apply(suggestion, plan);
-        plan.updated_at = Some(now_secs().to_string());
+        plan.mark_updated(now_secs());
         persist(&mut state);
     }
     toast(shell, &suggestion.title);
@@ -1802,7 +1802,7 @@ fn answer_petition(shell: &Rc<RefCell<Shell>>, id: Uuid, choice: CourseNumberCho
             return;
         };
         plan.set_course_numbers(limit, id);
-        plan.updated_at = Some(now_secs().to_string());
+        plan.mark_updated(now_secs());
         persist(&mut state);
     }
     refresh(shell);
@@ -2779,7 +2779,7 @@ fn declare_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
                 counts_as: counts_as.clone(),
                 note: String::new(),
             });
-            plan.updated_at = Some(now_secs().to_string());
+            plan.mark_updated(now_secs());
             persist(&mut state);
         }
     }

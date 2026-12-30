@@ -315,6 +315,11 @@ pub fn shown_degree_plan_id(selected: Option<Uuid>, plans: &[DegreePlan]) -> Opt
 }
 
 impl DegreePlan {
+    /// Records an edit in the ISO 8601 form every plan writer uses.
+    pub fn mark_updated(&mut self, now: f64) {
+        self.updated_at = Some(crate::sync::unix_to_iso8601(now));
+    }
+
     pub fn completed_credits(&self) -> f64 {
         canonical_credits(self.completed.iter().map(|c| c.credits).sum())
     }
