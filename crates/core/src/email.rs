@@ -46,9 +46,9 @@ pub fn addresses_in(text: &str) -> Vec<&str> {
     spans_to_addresses(text, email_spans(text, false))
 }
 
-/// Addresses in free text. One period right after an address is sentence
+/// Addresses in free text. One period or colon right after an address is
 /// punctuation, not part of the address, so it is left out of the candidate
-/// before strict validation. A second period stays and fails validation.
+/// before strict validation. A second one stays and fails validation.
 pub fn prose_addresses_in(text: &str) -> Vec<&str> {
     spans_to_addresses(text, email_spans(text, true))
 }
@@ -117,7 +117,7 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut changed = false;
-    for (start, end) in spans {
+    for (start, mut end) in spans {
         let Some(address) = text.get(start..end) else {
             continue;
         };
@@ -131,6 +131,10 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
             // Trimming elsewhere could join fragments like "x@neu .edu".
             if text[end..].starts_with([',', '.', ';', ':']) {
                 out.truncate(out.trim_end_matches(' ').len());
+                // A second mark after a kept address would make it invalid.
+                if out.ends_with(['.', ':']) && text[end..].starts_with(['.', ':']) {
+                    end += 1;
+                }
             }
             if let Some(domain) = domain_of(address) {
                 *scan.removed_by_domain.entry(domain).or_default() += 1;
@@ -202,7 +206,7 @@ fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
         offset += chunk.len();
         let token = chunk.trim_end_matches(is_domain_delimiter);
         let token = if prose {
-            token.strip_suffix('.').unwrap_or(token)
+            token.strip_suffix(['.', ':']).unwrap_or(token)
         } else {
             token
         };

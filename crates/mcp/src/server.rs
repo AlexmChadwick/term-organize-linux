@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use termorganize_core::email::redact_json_emails;
 
-pub const INSTRUCTIONS: &str = "Unofficial Northeastern course planner. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox. Reads the bundled Fall 2026 and Spring 2027 catalogs only. Can read and update degree plans stored in the local Term Organize user file. Does not use the network, does not log in, and does not return student name or student ID.";
+pub const INSTRUCTIONS: &str = "Unofficial Northeastern course planner. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox. Reads the bundled Fall 2026 and Spring 2027 catalogs only. Can read and update degree plans stored in the local Term Organize user file. Does not use the network, does not log in, and does not return the stored student name or student ID fields.";
 
 const WRITE_TOOLS: &[&str] = &[
     "create_plan",
@@ -211,7 +211,7 @@ impl TermOrganize {
     }
 
     #[tool(
-        description = "One saved degree plan, its sections, and validation. Omits student name and student ID.",
+        description = "One saved degree plan, its sections, and validation. Omits the stored student name and student ID fields.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
