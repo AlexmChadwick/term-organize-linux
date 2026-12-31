@@ -39,7 +39,11 @@ pub(super) fn summary(plan: &DegreePlan, saved: Option<&Loaded>) -> String {
         } else if !r.concentrations().is_empty() {
             text.push_str(" · Choose a concentration to include its requirements");
         }
-        if has_selection(plan) && *source != Source::Catalog {
+        if *source == Source::Legacy && plan.catalog_year.is_none() {
+            text.push_str(
+                " · Year not confirmed. Open Load requirements to choose your catalog year.",
+            );
+        } else if has_selection(plan) && *source != Source::Catalog {
             text.push_str(
                 " · Year not confirmed. Open Load requirements to download the selected year.",
             );
@@ -115,14 +119,14 @@ fn save_selection(
     program_setup::configure(plan, rules, concentration);
     plan.updated_at = Some(now_secs().to_string());
 
-    // Retire the old per-plan copy when turning checks off. Without a year
-    // or path, a legacy file would otherwise re-enable checks at startup.
+    // Both Save and Turn Off supersede the per-plan copy. Otherwise a later
+    // sync that clears the selection could bring the old checks back.
     let legacy = legacy_path(dir, id);
     let retired = legacy.with_extension(format!("{}.old", Uuid::new_v4()));
-    let retiring = rules.is_none() && legacy.is_file();
+    let retiring = legacy.is_file();
     if retiring {
         std::fs::rename(&legacy, &retired)
-            .map_err(|e| format!("Could not turn off checks: {e}"))?;
+            .map_err(|e| format!("Could not set aside the old requirements file: {e}"))?;
     }
     let result = store::save_merging(dir, &data, stamp);
     if retiring {
@@ -835,6 +839,58 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn saving_catalog_rules_retires_the_old_audit_before_a_synced_turn_off() {
+        let dir = std::env::temp_dir().join(format!("replace-{}", Uuid::new_v4()));
+        let mut data = UserData::default();
+        let id = data.add_degree_plan(DegreePlan::default());
+        store::save_user(&dir, &data).unwrap();
+        let (data, stamp) = store::load_stamped(&dir);
+        let path = legacy_path(&dir, id);
+        let old = file_rules(2026, "Imported program", "/undergraduate/example/");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let repo = ProgramCatalog::new(&dir, now_secs()).with_fetcher(|url| {
+            Ok(url
+                .ends_with("/undergraduate/example/")
+                .then(|| PAGE.into()))
+        });
+        let rules = repo
+            .requirements(
+                &CatalogEditions::estimated(2026, 3),
+                CatalogYear::new(2024),
+                &CatalogProgram {
+                    title: "Example, BS".into(),
+                    path: "undergraduate/example/".into(),
+                },
+            )
+            .unwrap();
+
+        let user = dir.join("user.json");
+        let original = fs::read(&user).unwrap();
+        fs::write(&user, b"{").unwrap();
+        assert!(save_selection(&dir, &data, &stamp, id, Some(&rules), None).is_err());
+        assert_eq!(
+            saved_for(&dir, &repo, &data.degree_plans[0]),
+            Some(legacy(old))
+        );
+        fs::write(&user, original).unwrap();
+
+        save_selection(&dir, &data, &stamp, id, Some(&rules), None).unwrap();
+        assert!(!path.exists());
+        let mut saved = store::load_user(&dir);
+        let plan = &mut saved.degree_plans[0];
+        assert_eq!(
+            saved_for(&dir, &repo, plan).unwrap().source,
+            Source::Catalog
+        );
+        // Another device clears the selection without running save_selection here.
+        program_setup::configure(plan, None, None);
+        assert!(saved_for(&dir, &repo, plan).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn wait_for(condition: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !condition() {
@@ -937,7 +993,7 @@ mod tests {
         let plan = data.degree_plans.iter().find(|p| p.id == id).unwrap();
         // The old per-plan copy, stamped with the year the previous release
         // hardcoded for every download.
-        let old = file_rules(2026, "Example, BS (Boston)", "undergraduate/example/");
+        let old = file_rules(2026, "Imported program", "/undergraduate/example/");
         let path = legacy_path(&dir, id);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
@@ -947,7 +1003,22 @@ mod tests {
         // vanishing, and its year is labeled as not confirmed.
         assert_eq!(saved_for(&dir, &repo, plan), Some(legacy(old.clone())));
         let text = summary(plan, Some(&legacy(old.clone())));
-        assert!(text.contains("Year not confirmed"), "{text}");
+        assert!(
+            text.contains(
+                "Year not confirmed. Open Load requirements to download the selected year."
+            ),
+            "{text}"
+        );
+        let mut unselected = plan.clone();
+        program_setup::configure(&mut unselected, None, None);
+        let found = saved_for(&dir, &repo, &unselected).unwrap();
+        let text = summary(&unselected, Some(&found));
+        assert!(
+            text.contains(
+                "Year not confirmed. Open Load requirements to choose your catalog year."
+            ),
+            "{text}"
+        );
         // The old stamp proves nothing even when it equals the selected year.
         let mut same_year = plan.clone();
         same_year.catalog_year = Some(2026);
