@@ -379,17 +379,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                     let mut state = shell_ref.state.borrow_mut();
                     state.index.with_course_refresh(&key, update).map(|index| {
                         let saved = catalog::save_cached(&index.catalog);
-                        state.index = index;
-                        if live {
-                            state.attribute_lookups.remove(&key);
-                            state.degree_work = DegreeWork::default();
-                            // The canceled reader cannot fill its pending entries.
-                            for plan in state.offering.values_mut() {
-                                plan.courses.retain(|_, batch| batch.checked_keys.is_some());
-                            }
-                        }
-                        state.generated.clear();
-                        state.picked = 0;
+                        install_course_refresh(&mut state, &key, index, live);
                         saved
                     })
                 };
@@ -421,6 +411,25 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
         }
         glib::ControlFlow::Break
     });
+}
+
+pub(super) fn install_course_refresh(
+    state: &mut State,
+    key: &CourseKey,
+    index: CatalogIndex,
+    live: bool,
+) {
+    state.index = index;
+    if live {
+        state.attribute_lookups.remove(key);
+        state.degree_work = DegreeWork::default();
+        // The canceled reader cannot fill its pending entries.
+        for plan in state.offering.values_mut() {
+            plan.courses.retain(|_, batch| batch.checked_keys.is_some());
+        }
+    }
+    state.generated.clear();
+    state.picked = 0;
 }
 
 pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
@@ -1530,13 +1539,13 @@ impl OlderTermsRequest {
         state: &mut State,
         history: OfferingHistory,
         notes: HashMap<CourseKey, CourseInfo>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         // A catalog replacement invalidates even requests for the same plan and keys.
         if self.token.strong_count() == 0
             || !active_plan(state)
                 .is_some_and(|plan| plan.id == self.plan_id && plan_keys(plan) == self.keys)
         {
-            return false;
+            return Err("");
         }
         state
             .offering
@@ -1545,7 +1554,7 @@ impl OlderTermsRequest {
             .record(history);
         state.retry_unresolved(&self.retry);
         state.course_notes.extend(notes);
-        true
+        Ok(())
     }
 }
 
@@ -1605,12 +1614,14 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
         Ok((request, history, notes)) => {
             let checked = history.checked_terms.len();
             let found = notes.len();
-            {
+            let result = {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
-                if !request.apply(&mut state, history, notes) {
-                    return glib::ControlFlow::Break;
-                }
+                request.apply(&mut state, history, notes)
+            };
+            if let Err(message) = result {
+                toast(&shell, message);
+                return glib::ControlFlow::Break;
             }
             toast(
                 &shell,
