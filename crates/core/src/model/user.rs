@@ -1,7 +1,7 @@
 use super::degree::{CourseEquivalence, DegreePlan, RequirementSubstitution};
 use super::preferences::SchedulePreferences;
 use super::section::{CourseKey, CourseSection, DaySet};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
@@ -279,7 +279,7 @@ impl SchedulePlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub struct WatchItem {
     pub term_code: String,
     pub crn: String,
@@ -310,6 +310,26 @@ pub struct WatchItem {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_notified_at: Option<f64>,
+}
+
+impl Serialize for WatchItem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        // Windows stores raw seats and the queue apart. Linux stores open seats,
+        // which are 0 while anyone is waiting.
+        let waiting = value["lastWaitlistCount"].as_i64().unwrap_or(0) > 0;
+        let mut item = Self::deserialize(value).map_err(D::Error::custom)?;
+        if waiting {
+            item.last_seats_remaining = 0;
+        }
+        Ok(item)
+    }
 }
 
 impl WatchItem {

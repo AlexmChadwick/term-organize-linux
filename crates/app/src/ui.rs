@@ -4580,7 +4580,9 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             .clone()
             .unwrap_or_default(),
     );
-    path_row.connect_changed({
+    // Saving writes to the folder, so wait until the whole path is entered.
+    path_row.set_show_apply_button(true);
+    path_row.connect_apply({
         let shell = shell.clone();
         move |row| {
             let text = row.text().trim().to_string();

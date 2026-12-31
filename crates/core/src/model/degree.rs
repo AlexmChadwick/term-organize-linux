@@ -2,7 +2,8 @@
 
 use super::program::CourseRange;
 use super::section::CourseKey;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use uuid::Uuid;
 
 fn new_id() -> Uuid {
@@ -101,8 +102,13 @@ pub struct DegreePlanCourse {
     #[serde(default)]
     pub credits: f64,
     /// Section stored on this row. It is a label, not an editor, and a second
-    /// copy of the course is allowed with or without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// copy of the course is allowed with or without one. Windows calls it
+    /// `selectedCrn`.
+    #[serde(
+        default,
+        alias = "selectedCrn",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub crn: Option<String>,
 }
 
@@ -181,7 +187,7 @@ pub struct DegreePlan {
     pub program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub student_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "studentID", skip_serializing_if = "Option::is_none")]
     pub student_id: Option<String>,
     #[serde(default)]
     pub completed: Vec<DegreePlanCourse>,
@@ -203,7 +209,11 @@ pub struct DegreePlan {
     pub catalog_program_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_program_title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "concentrationID",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub concentration_id: Option<String>,
     #[serde(default)]
     pub substitutions: Vec<RequirementSubstitution>,
@@ -358,12 +368,51 @@ pub struct CountedCourse {
     pub row: Option<Uuid>,
 }
 
+/// Rewrites a Windows enum value in the form Linux writes. Windows puts the value
+/// under `_0` with any other fields beside it, and gives a case without a value an
+/// empty object. A value already in the Linux form is unchanged.
+fn plain_enum(value: Value, unit_cases: &[&str]) -> Value {
+    let Value::Object(mut cases) = value else {
+        return value;
+    };
+    for (name, payload) in &mut cases {
+        let Value::Object(fields) = payload else {
+            continue;
+        };
+        if fields.is_empty() && unit_cases.contains(&name.as_str()) {
+            return Value::String(name.clone());
+        }
+        if let Some(mut inner) = fields.remove("_0") {
+            if let Value::Object(inner) = &mut inner {
+                inner.append(fields);
+            }
+            *payload = inner;
+        }
+    }
+    Value::Object(cases)
+}
+
+// `remote = "Self"` keeps the derived code as inherent functions, so the trait
+// implementations below can accept the Windows form first.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub enum SubstitutionChange {
     CountCourse(CountedCourse),
     Replace(RequirementReplacement),
     Waive,
+}
+
+impl Serialize for SubstitutionChange {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SubstitutionChange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = plain_enum(Value::deserialize(deserializer)?, &["waive"]);
+        Self::deserialize(value).map_err(D::Error::custom)
+    }
 }
 
 impl SubstitutionChange {
@@ -469,11 +518,27 @@ fn format_hours(value: f64) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub enum CourseNumberLimit {
     SameAsRequirement,
     AnyNumber,
     AtLeast(i32),
+}
+
+impl Serialize for CourseNumberLimit {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CourseNumberLimit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = plain_enum(
+            Value::deserialize(deserializer)?,
+            &["sameAsRequirement", "anyNumber"],
+        );
+        Self::deserialize(value).map_err(D::Error::custom)
+    }
 }
 
 impl CourseNumberLimit {
@@ -500,6 +565,37 @@ pub fn apply_number_limit(range: &CourseRange, limit: Option<&CourseNumberLimit>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substitution_changes_read_linux_forms_and_reject_unreadable_values() {
+        for change in [
+            SubstitutionChange::count_row(CourseKey::parse("CS 2500").unwrap(), Uuid::new_v4()),
+            SubstitutionChange::Waive,
+            SubstitutionChange::Replace(RequirementReplacement {
+                count: Some(1),
+                hours: None,
+                like_rule_id: None,
+                like_rule_title: None,
+                courses: vec![],
+                course_numbers: Some(CourseNumberLimit::AtLeast(3000)),
+            }),
+        ] {
+            let text = serde_json::to_string(&change).unwrap();
+            assert!(!text.contains("_0"));
+            assert_eq!(
+                serde_json::from_str::<SubstitutionChange>(&text).unwrap(),
+                change
+            );
+        }
+        // An unreadable replacement must not become an empty one.
+        for text in [
+            r#"{"replace":{"_0":null}}"#,
+            r#"{"countCourse":{}}"#,
+            r#"{"other":{}}"#,
+        ] {
+            assert!(serde_json::from_str::<SubstitutionChange>(text).is_err());
+        }
+    }
 
     #[test]
     fn shown_plan_falls_back_to_the_first_saved_plan() {
