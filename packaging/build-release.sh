@@ -45,6 +45,7 @@ PY
 
 echo "Fetching crates for ${tag}"
 cargo fetch --locked
+packaging/third-party-licenses.py --check
 
 src=$(mktemp -d)
 repo=$(mktemp -d)
@@ -52,7 +53,7 @@ build=$(mktemp -d)
 trap 'rm -rf "$src" "$repo" "$build"' EXIT
 
 echo "Vendoring crates into a clean tree"
-rsync -a Cargo.toml Cargo.lock LICENSE NOTICE.md crates data packaging "$src/"
+rsync -a Cargo.toml Cargo.lock LICENSE NOTICE.md THIRD-PARTY-LICENSES.txt crates data packaging "$src/"
 test -f "$src/crates/core/vendor/lzfse/src/lzfse_decode.c"
 (
   cd "$src"

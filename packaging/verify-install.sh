@@ -52,6 +52,7 @@ done
 
 cmp LICENSE "$data/LICENSE.txt"
 cmp NOTICE.md "$data/NOTICE.md"
+cmp THIRD-PARTY-LICENSES.txt "$data/THIRD-PARTY-LICENSES.txt"
 cmp crates/core/vendor/lzfse/LICENSE "$data/LICENSE-LZFSE.txt"
 require_text "$notice" "$data/NOTICE.md"
 for catalog in data/catalog/term-*.catalog; do

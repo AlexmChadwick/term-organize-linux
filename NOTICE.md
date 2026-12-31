@@ -113,7 +113,8 @@ The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library 
 `crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
 (`crates/core/vendor/lzfse/LICENSE`). Both packages include the full Apple notice in
 `share/termorganize/LICENSE-LZFSE.txt`. HTTP uses the `ureq` crate. Neither is covered by the
-SearchNEU grant. The Rust dependencies and their versions are listed in `Cargo.lock`.
+SearchNEU grant. Both packages include the Rust crate names, versions, copyright
+notices and full license texts in `share/termorganize/THIRD-PARTY-LICENSES.txt`.
 
 The Flatpak includes `pdftotext` from [Poppler](https://poppler.freedesktop.org/).
 Its author list and GPL texts are in `share/licenses/poppler`. The Flatpak manifest
