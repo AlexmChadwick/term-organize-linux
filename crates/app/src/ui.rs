@@ -3140,14 +3140,18 @@ fn audit_snapshot(
         attributes.nupaths.insert(key, paths);
     }
     let audit = DegreeAudit::run(plan, requirements, equivalences, &attributes);
-    let excluded = audit
-        .note_checks
-        .iter()
-        .any(|note| !note.counts && matches!(note.kind, NoteKind::Nupath));
-    let summary = if excluded {
-        "checked requirements met · NUpath unknown and excluded"
-    } else {
-        "requirements met"
+    let mut excluded = audit.note_checks.iter().filter(|note| !note.counts);
+    let nupath = excluded
+        .clone()
+        .any(|note| matches!(note.kind, NoteKind::Nupath));
+    let coop = excluded.any(|note| matches!(note.kind, NoteKind::Coop));
+    let summary = match (nupath, coop) {
+        (true, true) => {
+            "checked requirements met · NUpath and co-op alternative unknown and excluded"
+        }
+        (true, false) => "checked requirements met · NUpath unknown and excluded",
+        (false, true) => "checked requirements met · co-op alternative unknown and excluded",
+        (false, false) => "requirements met",
     };
     let mut lines = vec![format!(
         "{}/{} {summary} · {:.0} completed hours, {:.0} planned",
@@ -3203,8 +3207,8 @@ fn audit_snapshot(
         lines,
         questions: petition::questions(plan, requirements, equivalences, Some(&audit)),
         misses,
-        retry: if excluded && attributes.loading.is_empty() {
-            attributes.unresolved
+        retry: if attributes.loading.is_empty() {
+            audit.retry_nupaths
         } else {
             HashSet::new()
         },

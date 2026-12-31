@@ -1700,6 +1700,51 @@ fn withoutACoopAnExperienceCourseCounts() {
 }
 
 #[test]
+fn coop_retry_only_includes_unresolved_courses_that_could_count() {
+    let requirements = program_parser::requirements_from_html(
+        NOTES_PAGE,
+        CatalogYear::new(2024),
+        nupath_program(),
+    )
+    .unwrap();
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 4535", 4.0, ""), course("CS 4100", 0.0, "")],
+        ..DegreePlan::default()
+    };
+    let mut attributes = attributes_of(&[("CS 4535", vec![])], &[]);
+    attributes.unresolved.insert(key("CS 4100"));
+    let check = |plan: &DegreePlan, attributes: &DegreeCourseAttributes, expected, retry| {
+        let audit = run_attr(plan, &requirements, attributes);
+        let coop = audit
+            .note_checks
+            .iter()
+            .find(|check| matches!(check.kind, NoteKind::Coop))
+            .unwrap();
+        assert_eq!(coop.status, expected);
+        assert_eq!(coop.counts, expected != AuditStatus::Unknown);
+        assert_eq!(audit.retry_nupaths, retry);
+    };
+    check(&plan, &attributes, AuditStatus::Missing, HashSet::new());
+
+    plan.completed.push(course("CS 4200", 4.0, ""));
+    attributes.unresolved.insert(key("CS 4200"));
+    check(
+        &plan,
+        &attributes,
+        AuditStatus::Unknown,
+        HashSet::from([key("CS 4200")]),
+    );
+
+    attributes
+        .nupaths
+        .insert(key("CS 4535"), HashSet::from([NuPath::Ex]));
+    check(&plan, &attributes, AuditStatus::Complete, HashSet::new());
+    attributes.nupaths.insert(key("CS 4535"), HashSet::new());
+    plan.completed.push(course("COOP 3946", 0.0, ""));
+    check(&plan, &attributes, AuditStatus::Complete, HashSet::new());
+}
+
+#[test]
 fn withdrawn_experience_course_cannot_satisfy_the_coop_note_or_nupath() {
     let requirements = nupath_requirements(None);
     let attributes = attributes_of(&[("CS 4535", vec![NuPath::Ex])], &[]);

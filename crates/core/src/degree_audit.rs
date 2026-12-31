@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuditStatus {
+    Unknown = -1,
     Missing = 0,
     Partial = 1,
     Planned = 2,
@@ -200,6 +201,8 @@ pub struct DegreeAudit {
     pub placements: HashMap<uuid::Uuid, String>,
     pub needs_concentration: bool,
     pub note_checks: Vec<NoteCheck>,
+    /// Failed or missing lookups that could resolve an excluded check.
+    pub retry_nupaths: HashSet<CourseKey>,
     pub attributes: DegreeCourseAttributes,
 }
 
@@ -672,6 +675,20 @@ impl AuditEngine {
                 placements.insert(sub.id, rule_id.clone());
             }
         }
+        let note_checks = self.note_checks();
+        let retry_nupaths = if !self.attributes.unresolved.is_empty()
+            && note_checks.iter().any(|check| {
+                !check.counts && matches!(check.kind, NoteKind::Nupath | NoteKind::Coop)
+            }) {
+            self.pool
+                .values()
+                .filter(|course| course.credits > 0.0 && self.nupaths_of(course).is_none())
+                .flat_map(|course| self.equivalences.group_of(&course.key))
+                .filter(|key| self.attributes.unresolved.contains(key))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         DegreeAudit {
             requirements: self.requirements.clone(),
             sections: results,
@@ -691,7 +708,8 @@ impl AuditEngine {
             unmatched_substitutions: self.unmatched.clone(),
             placements,
             needs_concentration: self.concentrations_nonempty && !concentration_chosen,
-            note_checks: self.note_checks(),
+            note_checks,
+            retry_nupaths,
             attributes: self.attributes.clone(),
         }
     }
@@ -1638,15 +1656,20 @@ impl AuditEngine {
         };
         if coops.is_empty() {
             if let Some(path) = nupath::satisfied_through_coop(note) {
-                let mut courses: Vec<CourseUse> = self
+                let mut unknown = false;
+                let substitute = self
                     .pool
                     .values()
                     .filter(|u| u.credits > 0.0)
-                    .filter(|u| self.nupaths_of(u).is_some_and(|p| p.contains(&path)))
-                    .cloned()
-                    .collect();
-                courses.sort_by_key(|u| (if u.is_completed() { 0 } else { 1 }, u.order));
-                if let Some(course) = courses.first() {
+                    .filter(|u| match self.nupaths_of(u) {
+                        Some(paths) => paths.contains(&path),
+                        None => {
+                            unknown = true;
+                            false
+                        }
+                    })
+                    .min_by_key(|u| (!u.is_completed(), u.order));
+                if let Some(course) = substitute {
                     status = if course.is_completed() {
                         AuditStatus::Complete
                     } else {
@@ -1662,6 +1685,12 @@ impl AuditEngine {
                         course.key,
                         path.short()
                     );
+                } else if unknown && !self.attributes.is_empty() {
+                    status = AuditStatus::Unknown;
+                    detail = format!(
+                        "Missing NUpath data for a possible {} substitute",
+                        path.short()
+                    );
                 }
             }
         }
@@ -1672,7 +1701,7 @@ impl AuditEngine {
             status,
             detail,
             items: vec![],
-            counts: true,
+            counts: status != AuditStatus::Unknown,
         }
     }
 

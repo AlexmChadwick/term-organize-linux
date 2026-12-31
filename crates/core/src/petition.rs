@@ -444,6 +444,7 @@ impl DegreeAudit {
 
 pub fn status_label(status: AuditStatus) -> &'static str {
     match status {
+        AuditStatus::Unknown => "Unknown",
         AuditStatus::Missing => "Missing",
         AuditStatus::Partial => "Partial",
         AuditStatus::Planned => "Planned",
