@@ -1,5 +1,4 @@
-//! Local folder sync standing in for iCloud. Last write wins. A remote delete is kept
-//! unless the value was edited locally since. One primary plan. Device-only fields stay put.
+//! Sync records and device-specific fields. Folder connections and checkpoints live in store.rs.
 
 use crate::model::*;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
@@ -134,14 +133,10 @@ pub fn strip_watch_checks(item: &mut WatchItem) {
 }
 
 pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
-    let mut seen = false;
-    for plan in plans.iter_mut() {
-        if plan.is_primary {
-            if seen {
-                plan.is_primary = false;
-            } else {
-                seen = true;
-            }
+    let mut terms = HashSet::new();
+    for plan in plans {
+        if plan.is_primary && !terms.insert(plan.term_code.as_str()) {
+            plan.is_primary = false;
         }
     }
 }

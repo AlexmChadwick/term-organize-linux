@@ -1,4 +1,4 @@
-//! JSON user data under the XDG data directory, with one primary schedule and degree plan.
+//! JSON user data with one primary schedule per term and one primary degree plan.
 //!
 //! The Flatpak app writes under `~/.var/app/org.termorganize.TermOrganize/data/termorganize`
 //! because that is `$XDG_DATA_HOME/termorganize` inside the sandbox. A native or AppImage
@@ -212,17 +212,16 @@ pub fn load_user(dir: &Path) -> UserData {
 /// is not JSON, or has a newer `version` than this build understands is an
 /// error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
-    let path = dir.join("user.json");
-    let text = match std::fs::read_to_string(&path) {
+    // The error can be returned to an MCP client. Only name the file.
+    let name = Path::new("user.json");
+    let text = match fs::read_to_string(dir.join(name)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(UserData::default());
         }
-        Err(error) => {
-            return Err(format!("{} could not be read ({error})", path.display()));
-        }
+        Err(error) => return Err(format!("user.json could not be read ({})", error.kind())),
     };
-    parse_user_text(&path, &text)
+    parse_user_text(name, &text)
 }
 
 fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
@@ -549,46 +548,54 @@ fn link_backup(backup: &Path, saved: &Path) -> io::Result<()> {
     fs::hard_link(backup, saved)
 }
 
+/// Prepare rollback before rotating either file, while a copy can still fail safely.
+fn stage_rollback(dir: &Path, backup: &Path) -> io::Result<Option<StagedFile>> {
+    let path = dir.join(format!(".user.json.bak.{}.rollback", uuid::Uuid::new_v4()));
+    let Err(error) = link_backup(backup, &path) else {
+        return Ok(Some(StagedFile { path }));
+    };
+    match error.kind() {
+        io::ErrorKind::NotFound => Ok(None),
+        // Some filesystems reject hard links with EPERM instead of EOPNOTSUPP.
+        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied => {
+            match fs::symlink_metadata(backup) {
+                Ok(meta) if meta.is_file() => {
+                    StagedFile::write(dir, "user.json.bak", &fs::read(backup)?).map(Some)
+                }
+                Ok(_) => Err(error),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        _ => Err(error),
+    }
+}
+
 fn publish_with_backup(
     dir: &Path,
     staged: StagedFile,
     previous: &[u8],
 ) -> Result<Published, String> {
     let backup = dir.join("user.json.bak");
-    let saved = dir.join(format!(".user.json.bak.{}.rollback", uuid::Uuid::new_v4()));
     let replacement =
         StagedFile::write(dir, "user.json.bak", previous).map_err(|error| error.to_string())?;
-    // Keep the previous backup inode until the primary rename succeeds.
-    // A failed rename must not need space to rewrite the recovery copy.
-    let had_backup = match link_backup(&backup, &saved) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.to_string()),
-    };
-    let rotated = match replacement.publish(dir, "user.json.bak") {
-        Ok(rotated) => rotated,
-        Err(error) => {
-            if had_backup {
-                let _ = fs::remove_file(saved);
-            }
-            return Err(error.to_string());
-        }
-    };
+    let saved = stage_rollback(dir, &backup).map_err(|e| e.to_string())?;
+    let rotated = replacement
+        .publish(dir, "user.json.bak")
+        .map_err(|e| e.to_string())?;
     let result = rotated
         .confirm()
         .and_then(|()| staged.publish(dir, "user.json").map_err(|e| e.to_string()));
     if let Err(error) = result {
-        let restore = if had_backup {
-            fs::rename(&saved, &backup)
+        let restore = if let Some(mut saved) = saved {
+            // Leave the recovery file in place if even the restore rename fails.
+            fs::rename(std::mem::take(&mut saved.path), &backup)
         } else {
             fs::remove_file(&backup)
         };
         restore.map_err(|e| format!("{error}. Could not restore the backup ({e})"))?;
         Published::flush(dir, "user.json.bak").confirm()?;
         return Err(error);
-    }
-    if had_backup {
-        let _ = fs::remove_file(saved);
     }
     result
 }
@@ -728,16 +735,7 @@ impl UserLock {
 }
 
 pub fn keep_one_primary(data: &mut UserData) {
-    let mut seen = false;
-    for plan in &mut data.plans {
-        if plan.is_primary {
-            if seen {
-                plan.is_primary = false;
-            } else {
-                seen = true;
-            }
-        }
-    }
+    crate::sync::ensure_one_primary_plans(&mut data.plans);
     let mut seen = false;
     for plan in &mut data.degree_plans {
         if plan.is_primary {
@@ -968,7 +966,6 @@ fn location(dir: &Path) -> Option<((u64, u64), PathBuf)> {
 
 impl LockedFolder {
     fn open(local_dir: &Path, dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
         let others = local_storage_dirs();
         // Reject a reserved directory before creating it.
         if let Some(wanted) = location(dir) {
@@ -979,6 +976,7 @@ impl LockedFolder {
                 return Err(SEPARATE_FOLDER_REQUIRED.into());
             }
         }
+        fs::create_dir_all(local_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         // Check the opened directory too, in case the path changed meanwhile.
         let local = fs::metadata(local_dir).map_err(|e| e.to_string())?;
@@ -2967,6 +2965,7 @@ mod tests {
         save_user(&dir, &data).unwrap();
         let first = fs::read(&primary).unwrap();
         data.search_history.push("second".into());
+        UNSUPPORTED_BACKUP_LINK.set(true);
         save_user(&dir, &data).unwrap();
         let second = fs::read(&primary).unwrap();
         assert_eq!(fs::read(&backup).unwrap(), first);

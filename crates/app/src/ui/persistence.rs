@@ -91,7 +91,7 @@ pub(super) enum FolderChange<'a> {
     Apply(&'a str),
 }
 
-const FOLDER_CLEARED: &str = "Folder sync is off. Apply a folder path to turn it back on.";
+const FOLDER_CLEARED: &str = "Folder sync is off.";
 
 fn stage_folder_change(
     dir: &Path,
@@ -494,9 +494,11 @@ mod tests {
             .downcast::<gtk::Button>()
             .unwrap();
         let saved = || store::load_user_checked(dir).unwrap().watchlist;
-        toggle.set_active(true);
-        spring.notify_on_waitlist = true;
-        assert_eq!(saved(), [fall.clone(), spring]);
+        for active in [true, false] {
+            toggle.set_active(active);
+            spring.notify_on_waitlist = active;
+            assert_eq!(saved(), [fall.clone(), spring.clone()]);
+        }
         remove.emit_clicked();
         assert_eq!(saved(), [fall]);
     }

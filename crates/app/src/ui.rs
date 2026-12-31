@@ -2995,12 +2995,20 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .watchlist
             .iter()
             .map(|w| {
-                let missing = state.missing_watch.contains(&w.id());
+                let id = w.id();
+                let missing = state.missing_watch.contains(&id);
+                let term = state
+                    .term_codes
+                    .iter()
+                    .position(|code| code == &w.term_code)
+                    .and_then(|index| state.term_labels.get(index))
+                    .unwrap_or(&w.term_code);
                 (
+                    id,
                     w.crn.clone(),
                     w.course_key.clone(),
                     format!("{} · {}", w.course_key, w.course_title),
-                    watchlist::row_line(w, missing, now),
+                    format!("{term} · {}", watchlist::row_line(w, missing, now)),
                     w.notify_on_waitlist,
                 )
             })
@@ -3030,10 +3038,10 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     list.set_activate_on_single_click(false);
     let watched: Rc<Vec<(String, CourseKey)>> = Rc::new(
         rows.iter()
-            .map(|(crn, key, _, _, _)| (crn.clone(), key.clone()))
+            .map(|(id, _, key, ..)| (id.clone(), key.clone()))
             .collect(),
     );
-    for (crn, key, title, seats, wait) in rows {
+    for (id, crn, key, title, seats, wait) in rows {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(8);
         row.set_margin_bottom(8);
@@ -3052,16 +3060,16 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let toggle = gtk::CheckButton::with_label("Waitlist");
         toggle.set_active(wait);
         let shell_t = shell.clone();
-        let crn_t = crn.clone();
+        let toggle_id = id.clone();
         toggle.connect_toggled(move |b| {
-            if !set_waitlist(&shell_t, &crn_t, b.is_active()) {
+            if !set_waitlist(&shell_t, &toggle_id, b.is_active()) {
                 b.set_active(!b.is_active());
             }
         });
         let remove = gtk::Button::with_label("Remove");
         let shell_r = shell.clone();
-        let crn_r = crn.clone();
-        remove.connect_clicked(move |_| remove_watch(&shell_r, &crn_r));
+        let remove_id = id.clone();
+        remove.connect_clicked(move |_| remove_watch(&shell_r, &remove_id));
         row.append(&toggle);
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
@@ -3076,12 +3084,11 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 }),
                 menu_action("Copy CRN", {
                     let shell = shell.clone();
-                    let crn = crn.clone();
                     move || copy_text(&shell, &crn, "CRN copied")
                 }),
                 menu_action("Remove", {
                     let shell = shell.clone();
-                    move || remove_watch(&shell, &crn)
+                    move || remove_watch(&shell, &id)
                 }),
             ],
         );
@@ -3099,8 +3106,8 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     attach_delete_key(&list, {
         let shell = shell.clone();
         Rc::new(move |index| {
-            if let Some((crn, _)) = watched.get(index as usize) {
-                remove_watch(&shell, crn);
+            if let Some((id, _)) = watched.get(index as usize) {
+                remove_watch(&shell, id);
             }
         })
     });
@@ -4391,10 +4398,10 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
     }
 }
 
-fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) -> bool {
+fn set_waitlist(shell: &Rc<RefCell<Shell>>, id: &str, on: bool) -> bool {
     let shell = shell.borrow();
     let mut state = shell.state.borrow_mut();
-    if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
+    if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.id() == id) {
         if item.notify_on_waitlist != on {
             item.notify_on_waitlist = on;
             return persist(&mut state);
@@ -4403,11 +4410,11 @@ fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) -> bool {
     true
 }
 
-fn remove_watch(shell: &Rc<RefCell<Shell>>, crn: &str) {
+fn remove_watch(shell: &Rc<RefCell<Shell>>, id: &str) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data.watchlist.retain(|w| w.crn != crn);
+        state.data.watchlist.retain(|w| w.id() != id);
         persist(&mut state);
     }
     refresh(shell);
