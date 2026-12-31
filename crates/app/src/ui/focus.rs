@@ -122,6 +122,7 @@ pub(super) struct Focus {
     name: String,
     selection: Option<Selection>,
     course: Option<String>,
+    section: Option<String>,
     item: Option<String>,
     // A deleted row should leave focus on a neighbor, never on another
     // Remove button. Plan lists already select their new current plan.
@@ -140,8 +141,12 @@ impl Focus {
         }
         let mut target = None;
         let mut row = None;
+        let mut in_section_details = false;
         while &widget != content {
             let name = widget.widget_name();
+            if name == "section-details" {
+                in_section_details = true;
+            }
             if target.is_none() && (name.starts_with("to-focus-") || widget.is::<gtk::ListView>()) {
                 target = Some((name.to_string(), widget.clone()));
             }
@@ -158,16 +163,24 @@ impl Focus {
             .dynamic_cast_ref::<gtk::Editable>()
             .map(|entry| Selection::new(entry.position(), entry.selection_bounds()));
         let item = target.downcast_ref::<gtk::ListView>().and_then(selected_id);
-        let course = if name == "section-results" {
-            find_named(content, "course-results")
-                .and_then(|list| list.downcast::<gtk::ListView>().ok())
-                .and_then(|list| selected_id(&list))
+        let selected = |name: &str| {
+            let list = find_named(content, name).and_downcast::<gtk::ListView>()?;
+            selected_id(&list)
+        };
+        let course = if in_section_details || name == "section-results" {
+            selected("course-results")
+        } else {
+            None
+        };
+        let section = if in_section_details {
+            selected("section-results")
         } else {
             None
         };
         Some(Self {
             name,
             course,
+            section,
             item,
             selection,
             row,
@@ -179,10 +192,13 @@ impl Focus {
     }
 
     fn restore_or(self, page: &gtk::Widget, fallback: &str) {
-        // Restoring the course recreates its section list. Resolve the section
-        // only after that change, and never reuse an index for a different CRN.
+        // Selecting the course builds its section list. Selecting the CRN
+        // creates the Copy and Watch buttons we can then focus.
         if let Some(id) = self.course {
             restore_item(page, "course-results", &id);
+        }
+        if let Some(id) = self.section {
+            restore_item(page, "section-results", &id);
         }
         if let Some(id) = self.item {
             if let Some(view) = restore_item(page, &self.name, &id) {

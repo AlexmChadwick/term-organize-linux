@@ -78,7 +78,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | Seat alerts every 15 minutes while open | In-app timer (`seat_check_minutes`, default 15) and `notify-send`. Queries Banner for watched sections, then compares against the previous seat check | ported |
 | Background refresh | Portal `org.freedesktop.portal.Background.RequestBackground` on startup, and `packaging/termorganize-seat-watch.timer` running `termorganize --seat-watch`. Not a direct BackgroundTasks clone | substituted |
-| Free rooms timeline | Cairo bars from 7:00 AM to 10:00 PM (`rooms::Moment::FIRST_CLASS` through `LAST_CLASS`). Each keyboard-accessible room row gives exact free intervals, classes and times. Green is free and gray is occupied. High contrast uses gaps and solid blocks. Day, date, and building search stay | ported |
+| Free rooms timeline | Bars run from 7:00 AM to 10:00 PM with unlabeled hourly ticks. Swift labels hours and classes on the bar. Linux lists course codes, class times and free intervals below each bar in a keyboard-accessible row. Green shows free time and gray shows classes. High contrast uses gaps and solid blocks. | partial |
 | Professors | `professors.rs` and a professor page | ported |
 | Menu-bar Up Next | Header subtitle via `upnext.rs` when a generated or selected schedule has meetings today | substituted |
 | Spotlight | `termorganize --search` and `search_provider.rs` (`org.gnome.Shell.SearchProvider2`) | substituted |

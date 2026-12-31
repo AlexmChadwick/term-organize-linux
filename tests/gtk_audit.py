@@ -3,6 +3,7 @@ import json
 import os
 from contextlib import ExitStack
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,10 +36,18 @@ def spoke_room_times(room, speech):
     False
     >>> spoke_room_times(free, [free])
     False
+    >>> status = "Example 100 at 7:00 AM, Free until 9:00 AM. " + occupied
+    >>> spoke_room_times(status, [status])
+    False
     >>> spoke_room_times(room, ["SPEECH OUTPUT: '" + room + ".'"])
     True
     """
-    return any("Room availability" in line or "Free 7:00" in line for line in speech)
+    interval = r"\d{1,2}:\d{2} [AP]M to \d{1,2}:\d{2} [AP]M"
+    if not re.search(rf"\bFree {interval}", room):
+        return False
+    if not re.search(rf"\b[A-Z]+ \d\w* {interval}", room):
+        return False
+    return any(room in line for line in speech)
 
 
 def fixture():
@@ -93,7 +102,7 @@ AREAS = (
     ("Subjects", "list item: ", "push button: Sort by Code"),
     ("Saved", "list item: CS 3000", "Main menu"),
     ("Professors", "entry: Search professors", "list item: "),
-    ("Rooms", "entry: Search buildings", "Free"),
+    ("Rooms", "entry: Search buildings", "list item: "),
     ("Schedules", "push button: New schedule", "list item: Example"),
     ("Degrees", "push button: New degree plan", "push button: Import PDF"),
     ("Watchlist", "push button: Check seats", "CRN 12345"),
@@ -249,9 +258,8 @@ def audit(executable, folder):
         assert "exceeds AdwApplicationWindow" not in line and "Gtk-CRITICAL" not in line, line
     lines = log.read_text(errors="replace").splitlines()
     speech = [line.split(" {")[0] for line in lines if "SPEECH OUTPUT" in line]
-    for line in speech:
-        print(line[:220])
     assert spoke_room_times(room, speech), f"Orca did not announce intervals for {room!r}"
+    print("Orca spoke the focused room:", room)
 
 
 if __name__ == "__main__":

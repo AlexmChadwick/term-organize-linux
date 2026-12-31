@@ -70,6 +70,7 @@ struct State {
     degree: Option<Uuid>,
     generated: Vec<GeneratedSchedule>,
     picked: usize,
+    meeting_times_expanded: bool,
     nl: String,
     room_day: i32,
     room_query: String,
@@ -264,6 +265,7 @@ fn build_shell(
         degree: None,
         generated: vec![],
         picked: 0,
+        meeting_times_expanded: false,
         nl: String::new(),
         room_day: 3,
         room_query: String::new(),
@@ -2061,6 +2063,7 @@ fn professor_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         move |button| {
             if let Some(detail) = button.root().and_downcast::<adw::Window>() {
                 detail.close();
+                navigate(&shell, 3);
                 shell.borrow().window.present();
                 return;
             }
@@ -2197,7 +2200,13 @@ fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
 
 fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let (day, query, date, bars, marker) = room_bars(shell);
-    let root = page_column("Free rooms", "Each bar runs from 7:00 AM to 10:00 PM with hourly ticks. A vertical line marks the current time today. Use the arrow keys to browse rooms.");
+    let root = page_column(
+        "Free rooms",
+        "Green shows free time, gray shows classes, and past free time is dimmed. \
+         In high contrast, gaps show free time and solid blocks show classes. \
+         Bars run from 7:00 AM to 10:00 PM. A vertical line marks the current time today. \
+         Use the arrow keys to browse rooms.",
+    );
     let controls = wrapping_box();
     let (days, date_entry) = room_date_controls(day, &date);
     days.connect_selected_notify({
@@ -2607,10 +2616,15 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let week = accessibility::week_label(&snapshot.blocks);
     if !snapshot.blocks.is_empty() {
         // A complete, selectable alternative for short or narrow blocks.
+        let state = shell.borrow().state.clone();
         let times = gtk::Expander::builder()
             .label("Meeting times")
+            .expanded(state.borrow().meeting_times_expanded)
             .child(&selectable(&week))
             .build();
+        times.connect_expanded_notify(move |times| {
+            state.borrow_mut().meeting_times_expanded = times.is_expanded();
+        });
         focus::mark(&times, "meeting-times");
         main.append(&times);
     }
