@@ -284,7 +284,7 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         let mut state = shell_ref.state.borrow_mut();
         state.data.preferences.selected_term_code = Some(code.clone());
         planlogic::clamp_saved_credits(&mut state.data, &code, &index.catalog.courses);
-        state.index = index;
+        state.index = Arc::new(index);
         state.plan = current_plan_id(&state);
         state.generated.clear();
         state.course = None;
@@ -302,27 +302,38 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
     refresh(shell);
 }
 
-fn course_index<'a>(
-    active: &'a CatalogIndex,
-    term: &str,
-) -> Option<std::borrow::Cow<'a, CatalogIndex>> {
+fn course_index(active: &Arc<CatalogIndex>, term: &str) -> Option<Arc<CatalogIndex>> {
     if active.catalog.term.code == term {
-        Some(std::borrow::Cow::Borrowed(active))
+        Some(active.clone())
     } else {
-        index_for_code(term).map(std::borrow::Cow::Owned)
+        index_for_code(term).map(Arc::new)
     }
 }
 
-pub(super) fn load_live_course(
+fn window_index(shell: &Rc<RefCell<Shell>>, term: &str) -> Option<Arc<CatalogIndex>> {
+    let index = course_index(&shell.borrow().state.borrow().index, term);
+    if index.is_none() {
+        toast(shell, &format!("Download term {term} to open this course."));
+    }
+    index
+}
+
+pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
+    if let Some(index) = window_index(shell, term) {
+        request_course(shell, &index, key, true);
+    }
+}
+
+pub(super) fn request_course(
     shell: &Rc<RefCell<Shell>>,
-    term: &str,
+    index: &CatalogIndex,
     key: &CourseKey,
     live: bool,
 ) {
+    let term = &index.catalog.term.code;
     let token = format!("{term}|{key}");
     let mut catalog = {
         let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
         if shell_ref.course_loading.borrow().contains(&token) {
             if live {
                 toast(
@@ -332,13 +343,6 @@ pub(super) fn load_live_course(
             }
             return;
         }
-        let Some(index) = course_index(&state.index, term) else {
-            toast(
-                shell,
-                &format!("Download term {term} to refresh this course."),
-            );
-            return;
-        };
         if !live {
             if shell_ref.details_attempted.borrow().contains(&token) {
                 return;
@@ -437,16 +441,15 @@ fn install_course_refresh(
         course_index(&state.index, term)?.with_course_refresh(key, update)?
     };
     let course = index.course(key)?;
-    let sections = index.sections_for(key);
     let saved = catalog::save_cached(&index.catalog);
     replace_course_window(shell, term, key, || {
-        listed_course_page(shell, term, course, &sections, false)
+        listed_course_page(shell, &index, course, false)
     });
     if shell.borrow().state.borrow().index.catalog.term.code == term {
         {
             let shell_ref = shell.borrow();
             let mut state = shell_ref.state.borrow_mut();
-            state.index = index;
+            state.index = Arc::new(index);
             state.generated.clear();
             state.picked = 0;
         }
@@ -456,16 +459,13 @@ fn install_course_refresh(
 }
 
 pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    remember_recent(shell, key);
-    let term = shell
-        .borrow()
-        .state
-        .borrow()
-        .index
-        .catalog
-        .term
-        .code
-        .clone();
+    let index = shell.borrow().state.borrow().index.clone();
+    open_course_in(shell, &index, key);
+}
+
+fn open_course_in(shell: &Rc<RefCell<Shell>>, index: &CatalogIndex, key: &CourseKey) {
+    let term = index.catalog.term.code.clone();
+    remember_recent(shell, &term, key);
     {
         let shell_ref = shell.borrow();
         let token = format!("{term}|{key}");
@@ -475,22 +475,20 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         // Opening the course again retries a lookup that failed.
         shell_ref.lookups.borrow_mut().forget_failed(&term, key);
     }
-    let clamp = course_window_frame(&course_page(shell, key, false));
-    let title = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state
-            .index
-            .course(key)
-            .map(|course| format!("{} · {}", course.code(), course.title))
-            .or_else(|| {
-                state
-                    .course_notes
-                    .get(key)
-                    .map(|info| format!("{} · {}", info.key, info.title))
-            })
-            .unwrap_or_else(|| key.to_string())
-    };
+    let clamp = course_window_frame(&course_page(shell, index, key, false));
+    let title = index
+        .course(key)
+        .map(|course| format!("{} · {}", course.code(), course.title))
+        .or_else(|| {
+            let shell_ref = shell.borrow();
+            let state = shell_ref.state.borrow();
+            state
+                .course_notes
+                .get(key)
+                .filter(|_| state.index.catalog.term.code == term)
+                .map(|info| format!("{} · {}", info.key, info.title))
+        })
+        .unwrap_or_else(|| key.to_string());
     let window = adw::Window::builder()
         .title(format!("{title} · {term}"))
         .default_width(760)
@@ -596,17 +594,12 @@ fn catalog_link_button(key: &CourseKey, term_code: &str) -> gtk::Button {
 
 pub fn missing_course_page(
     shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
     key: &CourseKey,
     preview: bool,
 ) -> gtk::Widget {
-    let (term_code, term_name) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.catalog.term.name(),
-        )
-    };
+    let term_code = index.catalog.term.code.clone();
+    let term_name = index.catalog.term.name();
     let known = shell
         .borrow()
         .lookups
@@ -615,7 +608,7 @@ pub fn missing_course_page(
         .cloned();
     match known {
         Some(course_page::PageState::Found(page)) => {
-            return render_missing_course(shell, key, &page.info, Some(&page), preview);
+            return render_missing_course(shell, index, key, &page.info, Some(&page), preview);
         }
         Some(course_page::PageState::Failed(message)) => {
             let (heading, body) = course_page::failed_copy(key, &term_name, &message);
@@ -629,20 +622,16 @@ pub fn missing_course_page(
                 let key = key.clone();
                 let term_code = term_code.clone();
                 move |_| {
-                    if shell.borrow().state.borrow().index.catalog.term.code != term_code {
-                        toast(
-                            &shell,
-                            &format!("Select term {term_code} to retry this lookup."),
-                        );
+                    let Some(index) = window_index(&shell, &term_code) else {
                         return;
-                    }
+                    };
                     shell
                         .borrow()
                         .lookups
                         .borrow_mut()
                         .forget_failed(&term_code, &key);
                     replace_course_window(&shell, &term_code, &key, || {
-                        course_page(&shell, &key, false)
+                        course_page(&shell, &index, &key, false)
                     });
                 }
             });
@@ -662,19 +651,24 @@ pub fn missing_course_page(
         Some(course_page::PageState::Loading) => return loading_page(key, preview),
         None => {}
     }
-    if let Some(info) = shell.borrow().state.borrow().course_notes.get(key).cloned() {
-        return render_missing_course(shell, key, &info, None, preview);
+    let active = shell.borrow().state.borrow().index.catalog.term.code == term_code;
+    if active {
+        if let Some(info) = shell.borrow().state.borrow().course_notes.get(key).cloned() {
+            return render_missing_course(shell, index, key, &info, None, preview);
+        }
     }
-    if let Some(info) = find_local_course(shell, key) {
-        shell
-            .borrow()
-            .state
-            .borrow_mut()
-            .course_notes
-            .insert(key.clone(), info.clone());
-        return render_missing_course(shell, key, &info, None, preview);
+    if let Some(info) = find_local_course(&term_code, key) {
+        if active {
+            shell
+                .borrow()
+                .state
+                .borrow_mut()
+                .course_notes
+                .insert(key.clone(), info.clone());
+        }
+        return render_missing_course(shell, index, key, &info, None, preview);
     }
-    start_banner_lookup(shell, key);
+    start_banner_lookup(shell, index, key);
     loading_page(key, preview)
 }
 
@@ -690,12 +684,7 @@ fn loading_page(key: &CourseKey, preview: bool) -> gtk::Widget {
     page_frame(&root, preview)
 }
 
-fn find_local_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) -> Option<CourseInfo> {
-    let current_code = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state.index.catalog.term.code.clone()
-    };
+fn find_local_course(current_code: &str, key: &CourseKey) -> Option<CourseInfo> {
     for code in archive::bundled_term_codes() {
         if code == current_code {
             continue;
@@ -737,22 +726,15 @@ fn poll_lookup(rx: &std::sync::mpsc::Receiver<LookupResult>) -> Option<LookupRes
     }
 }
 
-fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    let (term, subjects) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.catalog.subjects.clone(),
-        )
-    };
-    let Some(ticket) = shell.borrow().lookups.borrow_mut().begin(&term, key) else {
+fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, index: &CatalogIndex, key: &CourseKey) {
+    let term = &index.catalog.term.code;
+    let Some(ticket) = shell.borrow().lookups.borrow_mut().begin(term, key) else {
         return;
     };
     let (tx, rx) = std::sync::mpsc::channel();
     shell.borrow().lookup_queue.push(LookupJob {
         ticket: ticket.clone(),
-        subjects,
+        subjects: index.catalog.subjects.clone(),
         reply: tx,
     });
 
@@ -764,7 +746,7 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         let key = ticket.key().clone();
         let (applied, was_found) = {
             let shell_ref = shell.borrow();
-            let current_term = shell_ref.state.borrow().index.catalog.term.code.clone();
+            let active = shell_ref.state.borrow().index.catalog.term.code == ticket.term();
             let name = course_window_name(ticket.term(), &key);
             let window_open = shell_ref
                 .windows
@@ -775,13 +757,13 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 Ok(Some(page)) => Some(page.info.clone()),
                 _ => None,
             };
-            let was_found = found.is_some();
+            let was_found = active && found.is_some();
             let applied =
                 shell_ref
                     .lookups
                     .borrow_mut()
-                    .finish(&ticket, &current_term, window_open, result);
-            if applied == course_page::Applied::Stored {
+                    .finish(&ticket, ticket.term(), window_open, result);
+            if active && applied == course_page::Applied::Stored {
                 if let Some(info) = found {
                     shell_ref
                         .state
@@ -793,9 +775,11 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             (applied, was_found)
         };
         if applied == course_page::Applied::Stored {
-            replace_course_window(&shell, ticket.term(), &key, || {
-                course_page(&shell, &key, false)
-            });
+            if let Some(index) = window_index(&shell, ticket.term()) {
+                replace_course_window(&shell, ticket.term(), &key, || {
+                    course_page(&shell, &index, &key, false)
+                });
+            }
             if was_found {
                 refresh(&shell);
             }
@@ -830,6 +814,7 @@ fn extra_section<T>(
 
 fn render_missing_course(
     shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
     key: &CourseKey,
     info: &CourseInfo,
     extras: Option<&course_page::MissingCoursePage>,
@@ -838,22 +823,15 @@ fn render_missing_course(
     let root = page_root();
 
     let bar = wrapping_box();
-    let (term_code, term_name) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.catalog.term.name(),
-        )
-    };
-
-    bar.append(&save_course_button(shell, &term_code, key));
-    bar.append(&catalog_link_button(key, &term_code));
+    let term_code = index.catalog.term.code.as_str();
+    let term_name = index.catalog.term.name();
+    bar.append(&save_course_button(shell, term_code, key));
+    bar.append(&catalog_link_button(key, term_code));
     root.append(&bar);
 
     root.append(&page_title(&format!("{}  {}", key, info.title)));
 
-    let availability = info.availability_label(&term_code, &term_name);
+    let availability = info.availability_label(term_code, &term_name);
     let subtitle = if let Some(credits) = info.credits_label() {
         format!("{credits} · {availability}")
     } else {
@@ -876,11 +854,11 @@ fn render_missing_course(
 
     if let Some(prereq) = &info.prerequisites {
         root.append(&heading_label("Prerequisites"));
-        root.append(&requisite_block(shell, prereq, "Prerequisites"));
+        root.append(&requisite_block(shell, index, prereq, "Prerequisites"));
     }
     if let Some(coreq) = &info.corequisites {
         root.append(&heading_label("Corequisites"));
-        root.append(&requisite_block(shell, coreq, "Corequisites"));
+        root.append(&requisite_block(shell, index, coreq, "Corequisites"));
     }
 
     if let Some(page) = extras {
@@ -902,21 +880,16 @@ fn render_missing_course(
         }
     }
 
-    let dependents: Vec<CourseKey> = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state
-            .index
-            .courses
-            .iter()
-            .filter(|c| {
-                c.prereqs
-                    .as_ref()
-                    .is_some_and(|r| r.referenced_courses().contains(key))
-            })
-            .map(|c| c.key())
-            .collect()
-    };
+    let dependents: Vec<CourseKey> = index
+        .courses
+        .iter()
+        .filter(|c| {
+            c.prereqs
+                .as_ref()
+                .is_some_and(|r| r.referenced_courses().contains(key))
+        })
+        .map(|c| c.key())
+        .collect();
     if !dependents.is_empty() {
         root.append(&heading_label("Leads to"));
         root.append(&selectable(
@@ -976,33 +949,28 @@ pub fn attach_named_course_drag(widget: &impl IsA<gtk::Widget>) {
 
 pub fn requisite_block(
     shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
     requisite: &Requisite,
     title: &str,
 ) -> gtk::Widget {
-    let (offered, completed, equivalences) = {
+    let (completed, equivalences) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let offered: HashSet<CourseKey> = state
-            .index
-            .courses
-            .iter()
-            .map(|course| course.key())
-            .collect();
         let plan = state.data.primary_degree_plan();
         let completed: HashSet<CourseKey> = plan
             .map(|plan| plan.completed_keys().into_iter().collect())
             .unwrap_or_default();
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
+        let equivalences = CourseEquivalences::from_cross_listed(index).merging(
             &CourseEquivalences::from_declarations(
                 plan.map(|plan| plan.course_equivalences.as_slice())
                     .unwrap_or(&[]),
             ),
         );
-        (offered, completed, equivalences)
+        (completed, equivalences)
     };
     let Some(layout) = RequisiteLayout::build(
         requisite,
-        |key| offered.contains(key),
+        |key| index.course(key).is_some(),
         |key| {
             if completed.contains(key) {
                 return (true, None);
@@ -1017,20 +985,31 @@ pub fn requisite_block(
         return dim_label("None listed").upcast();
     };
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    box_.append(&draw_layout(shell, &layout));
+    let open: OpenRequisite = Rc::new({
+        let shell = shell.clone();
+        let term = index.catalog.term.code.clone();
+        move |key| {
+            if let Some(index) = window_index(&shell, &term) {
+                open_course_in(&shell, &index, key);
+            }
+        }
+    });
+    box_.append(&draw_layout(&open, &layout));
     box_.append(&dim_label(&layout.spoken_description(title)));
     box_.upcast()
 }
 
-fn draw_layout(shell: &Rc<RefCell<Shell>>, layout: &RequisiteLayout) -> gtk::Widget {
+type OpenRequisite = Rc<dyn Fn(&CourseKey)>;
+
+fn draw_layout(open: &OpenRequisite, layout: &RequisiteLayout) -> gtk::Widget {
     match layout {
-        RequisiteLayout::Item(item) => chip(shell, item),
-        RequisiteLayout::Group(group) => chip_row(shell, &group.items, group.kind),
+        RequisiteLayout::Item(item) => chip(open, item),
+        RequisiteLayout::Group(group) => chip_row(open, &group.items, group.kind),
         RequisiteLayout::Checklist(list) => {
             let box_ = gtk::Box::new(gtk::Orientation::Vertical, 4);
             box_.append(&dim_label("All of these"));
             for part in &list.parts {
-                box_.append(&draw_part(shell, part));
+                box_.append(&draw_part(open, part));
             }
             box_.upcast()
         }
@@ -1044,7 +1023,7 @@ fn draw_layout(shell: &Rc<RefCell<Shell>>, layout: &RequisiteLayout) -> gtk::Wid
                 let branch = gtk::Box::new(gtk::Orientation::Vertical, 4);
                 branch.add_css_class("card");
                 branch.add_css_class("req-branch");
-                branch.append(&draw_path(shell, &path.content));
+                branch.append(&draw_path(open, &path.content));
                 box_.append(&branch);
             }
             box_.upcast()
@@ -1052,25 +1031,25 @@ fn draw_layout(shell: &Rc<RefCell<Shell>>, layout: &RequisiteLayout) -> gtk::Wid
     }
 }
 
-fn draw_path(shell: &Rc<RefCell<Shell>>, content: &PathContent) -> gtk::Widget {
+fn draw_path(open: &OpenRequisite, content: &PathContent) -> gtk::Widget {
     match content {
-        PathContent::Item(item) => chip(shell, item),
-        PathContent::Group(group) => chip_row(shell, &group.items, group.kind),
+        PathContent::Item(item) => chip(open, item),
+        PathContent::Group(group) => chip_row(open, &group.items, group.kind),
         PathContent::Checklist(list) => {
-            draw_layout(shell, &RequisiteLayout::Checklist(list.clone()))
+            draw_layout(open, &RequisiteLayout::Checklist(list.clone()))
         }
     }
 }
 
-fn draw_part(shell: &Rc<RefCell<Shell>>, part: &RequisitePart) -> gtk::Widget {
+fn draw_part(open: &OpenRequisite, part: &RequisitePart) -> gtk::Widget {
     match part {
-        RequisitePart::Item(item) => chip(shell, item),
-        RequisitePart::Group(group) => chip_row(shell, &group.items, group.kind),
-        RequisitePart::Expression(node) => draw_layout(shell, &RequisiteLayout::from_node(node)),
+        RequisitePart::Item(item) => chip(open, item),
+        RequisitePart::Group(group) => chip_row(open, &group.items, group.kind),
+        RequisitePart::Expression(node) => draw_layout(open, &RequisiteLayout::from_node(node)),
     }
 }
 
-fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind) -> gtk::Widget {
+fn chip_row(open: &OpenRequisite, items: &[RequisiteItem], kind: GroupKind) -> gtk::Widget {
     let row = gtk::FlowBox::new();
     row.set_selection_mode(gtk::SelectionMode::None);
     row.set_column_spacing(6);
@@ -1084,12 +1063,12 @@ fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind
         if index > 0 {
             row.insert(&dim_label(word), -1);
         }
-        row.insert(&chip(shell, item), -1);
+        row.insert(&chip(open, item), -1);
     }
     row.upcast()
 }
 
-fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
+fn chip(open: &OpenRequisite, item: &RequisiteItem) -> gtk::Widget {
     let text = match &item.kind {
         ItemKind::Course(key) => {
             if let Some(via) = &item.via {
@@ -1116,8 +1095,8 @@ fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
     }
     if let Some(key) = item.course_key().cloned() {
         button.connect_clicked({
-            let shell = shell.clone();
-            move |_| open_course_window(&shell, &key)
+            let open = open.clone();
+            move |_| open(&key)
         });
     }
     button.upcast()
@@ -2917,6 +2896,54 @@ mod tests {
         std::fs::remove_file(wrong).unwrap();
     }
 
+    fn fall_requisites_use_the_window_catalog(shell: &Rc<RefCell<Shell>>, window: &adw::Window) {
+        let widgets = descendants(window.upcast_ref());
+        let chip = |text: &str| {
+            widgets
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+                .find(|button| {
+                    button.has_css_class("req-chip") && button.label().as_deref() == Some(text)
+                })
+                .unwrap()
+        };
+        assert!(!chip("CS 2000").has_css_class("req-grey"));
+        assert!(chip("CS 2999").has_css_class("req-grey"));
+        assert!(chip("CS 2100 via DS 2100").has_css_class("suggested-action"));
+        for spoken in [
+            "Prerequisites: one of CS 2000 or CS 2999.",
+            "Corequisites: CS 2100 (completed via DS 2100).",
+        ] {
+            assert!(
+                widgets
+                    .iter()
+                    .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+                    .any(|label| label.text().as_str() == spoken),
+                "{spoken}"
+            );
+        }
+        let plan = schedule_snapshot(shell).plan;
+        for (label, code) in [("CS 2000", "CS 2000"), ("CS 2100 via DS 2100", "CS 2100")] {
+            chip(label).emit_clicked();
+            let key = CourseKey::parse(code).unwrap();
+            let opened = shell.borrow().windows.borrow().last().unwrap().clone();
+            assert_eq!(
+                opened.widget_name().as_str(),
+                course_window_name("202710", &key)
+            );
+            assert!(find_named(opened.upcast_ref(), "watch-section").is_some());
+            let saved = store::load();
+            assert_eq!(saved.recents[0].term_code, "202710");
+            assert_eq!(saved.recents[0].key, key);
+            assert_eq!(
+                shell.borrow().state.borrow().index.catalog.term.code,
+                "202730"
+            );
+            assert_eq!(schedule_snapshot(shell).plan, plan);
+            opened.close();
+        }
+    }
+
     #[test]
     fn course_windows_keep_their_term_through_refresh_and_close() {
         // GTK owns the process main context. Isolate it and the two test
@@ -2951,9 +2978,36 @@ mod tests {
         use crate::ui::watch_tests::index;
         let (a, b) = ("202710", "202730");
         let key = CourseKey::parse("CS 3000").unwrap();
-        catalog::save_cached(&index(a, 1).catalog).unwrap();
+        let mut fall = index(a, 1).catalog;
+        for (subject, number, crn) in [
+            ("CS", "2000", "2"),
+            ("CS", "2100", "3"),
+            ("DS", "2100", "4"),
+        ] {
+            let mut course = fall.courses[0].clone();
+            course.subject = subject.into();
+            course.number = number.into();
+            fall.courses.push(course);
+            let mut section = fall.sections[0].clone();
+            section.crn = crn.into();
+            section.subject = subject.into();
+            section.number = number.into();
+            if crn == "3" {
+                section.cross_list_crns.push("4".into());
+            }
+            fall.sections.push(section);
+        }
+        catalog::save_cached(&fall).unwrap();
         catalog::save_cached(&index(b, 2).catalog).unwrap();
         let mut data = UserData::default();
+        data.add_degree_plan(DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(
+                CourseKey::parse("DS 2100").unwrap(),
+                "Example",
+                4.,
+            )],
+            ..DegreePlan::default()
+        });
         let plan_b = data.create_plan("Spring", b);
         let plan_a = data.create_plan("Fall", a);
         data.preferences.selected_term_code = Some(a.into());
@@ -3010,6 +3064,11 @@ mod tests {
             assert!(course_index(&state.index, "209910").is_none());
         }
         let mut refreshed = index(a, 4).catalog;
+        refreshed.courses[0].prereqs = Some(Requisite::Or(vec![
+            Requisite::Course(CourseKey::parse("CS 2999").unwrap()),
+            Requisite::Course(CourseKey::parse("CS 2000").unwrap()),
+        ]));
+        refreshed.courses[0].coreqs = Some(Requisite::Course(CourseKey::parse("CS 2100").unwrap()));
         refreshed.courses[0].min_credits = 1.;
         refreshed.courses[0].max_credits = 3.;
         refreshed.courses[0].credit_hours = Some(2.);
@@ -3017,6 +3076,7 @@ mod tests {
             .unwrap()
             .unwrap();
         watch_both([4, 3]);
+        fall_requisites_use_the_window_catalog(&shell, &windows[0]);
         assert_eq!(shell.borrow().state.borrow().index.catalog.term.code, b);
         assert_eq!(shell.borrow().state.borrow().plan, Some(plan_b.id));
         for action in ["save-course", "add-to-schedule"] {

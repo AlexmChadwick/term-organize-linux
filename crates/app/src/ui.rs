@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use termorganize_core::banner::{self, BannerClient};
 use termorganize_core::course_info::CourseInfo;
@@ -46,7 +47,7 @@ const AREAS: &[(&str, &str)] = &[
 ];
 
 struct State {
-    index: CatalogIndex,
+    index: Arc<CatalogIndex>,
     data: UserData,
     area: i32,
     query: String,
@@ -216,7 +217,7 @@ fn install_actions(app: &adw::Application) {
 
 fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -> State {
     State {
-        index,
+        index: Arc::new(index),
         settled: data.clone(),
         load_error: None,
         on_save_error: None,
@@ -1004,7 +1005,10 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 preview.remove(&child);
             }
             match key {
-                Some(key) => preview.append(&course_page(&shell, &key, true)),
+                Some(key) => {
+                    let index = shell.borrow().state.borrow().index.clone();
+                    preview.append(&course_page(&shell, &index, &key, true));
+                }
                 None => preview.append(&dim_label("Select a course.")),
             }
         }
@@ -1315,32 +1319,33 @@ fn track_list_selection<T: Clone + 'static>(
     emit();
 }
 
-fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gtk::Widget {
-    let (term, course, sections) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.course(key).cloned(),
-            state.index.sections_for(key),
-        )
-    };
-    let Some(course) = course else {
-        return gap::missing_course_page(shell, key, preview);
+fn course_page(
+    shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
+    key: &CourseKey,
+    preview: bool,
+) -> gtk::Widget {
+    let Some(course) = index.course(key) else {
+        return gap::missing_course_page(shell, index, key, preview);
     };
     if !preview {
-        gap::load_live_course(shell, &term, key, false);
+        gap::request_course(shell, index, key, false);
     }
-    listed_course_page(shell, &term, &course, &sections, preview)
+    listed_course_page(shell, index, course, preview)
 }
 
 fn listed_course_page(
     shell: &Rc<RefCell<Shell>>,
-    term: &str,
+    index: &CatalogIndex,
     course: &Course,
-    sections: &[CourseSection],
     preview: bool,
 ) -> gtk::Widget {
+    let term = index.catalog.term.code.as_str();
+    let sections = index
+        .sections_by_course
+        .get(&course.key())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     root.set_margin_top(18);
     root.set_margin_start(18);
@@ -1353,7 +1358,7 @@ fn listed_course_page(
         let shell = shell.clone();
         let key = course.key();
         let term = term.to_owned();
-        move |_| gap::load_live_course(&shell, &term, &key, true)
+        move |_| gap::load_live_course(&shell, &term, &key)
     });
     let add = gtk::Button::with_label("Add to schedule");
     add.set_widget_name("add-to-schedule");
@@ -1396,11 +1401,11 @@ fn listed_course_page(
     }
     if let Some(prereq) = &course.prereqs {
         root.append(&heading_label("Prerequisites"));
-        root.append(&gap::requisite_block(shell, prereq, "Prerequisites"));
+        root.append(&gap::requisite_block(shell, index, prereq, "Prerequisites"));
     }
     if let Some(coreq) = &course.coreqs {
         root.append(&heading_label("Corequisites"));
-        root.append(&gap::requisite_block(shell, coreq, "Corequisites"));
+        root.append(&gap::requisite_block(shell, index, coreq, "Corequisites"));
     }
     if !course.postreqs.is_empty() {
         root.append(&heading_label("Leads to"));
@@ -4346,13 +4351,12 @@ fn save_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
     toast(shell, "Saved");
 }
 
-fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+fn remember_recent(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
     let shell = shell.borrow();
     let mut state = shell.state.borrow_mut();
     if state.load_error.is_some() {
         return;
     }
-    let term = state.index.catalog.term.code.clone();
     state
         .data
         .recents
@@ -4360,7 +4364,7 @@ fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     state.data.recents.insert(
         0,
         RecentCourse {
-            term_code: term,
+            term_code: term.into(),
             key: key.clone(),
             viewed_at: now_secs(),
         },
@@ -6122,7 +6126,7 @@ mod watch_tests {
         );
         assert_eq!(saved.degree_plans, original.degree_plans);
         let requested = saved.watchlist.clone();
-        let mut restarted = initial_state(state.index, saved, stamp);
+        let mut restarted = initial_state(Arc::unwrap_or_clone(state.index), saved, stamp);
         assert!(commit_seat_check(&dir, &mut restarted, &requested, &result)
             .unwrap()
             .is_empty());
