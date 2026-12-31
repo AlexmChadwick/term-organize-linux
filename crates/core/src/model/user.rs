@@ -1,16 +1,44 @@
 use super::degree::{CourseEquivalence, DegreePlan, RequirementSubstitution};
 use super::preferences::SchedulePreferences;
 use super::section::{CourseKey, CourseSection, DaySet};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
+
+// Linux writes Unix seconds. Windows version 1 exports use ISO 8601 strings,
+// including fractions of a second and optional watch timestamps.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Timestamp {
+    Seconds(f64),
+    Iso(chrono::DateTime<chrono::Utc>),
+}
+
+impl Timestamp {
+    fn seconds(self) -> f64 {
+        match self {
+            Self::Seconds(value) => value,
+            Self::Iso(date) => {
+                date.timestamp() as f64 + f64::from(date.timestamp_subsec_nanos()) / 1e9
+            }
+        }
+    }
+}
+
+fn timestamp<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    Timestamp::deserialize(input).map(Timestamp::seconds)
+}
+
+fn optional_timestamp<'de, D: Deserializer<'de>>(input: D) -> Result<Option<f64>, D::Error> {
+    Ok(Option::<Timestamp>::deserialize(input)?.map(Timestamp::seconds))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCourse {
     pub term_code: String,
     pub key: CourseKey,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     pub saved_at: f64,
 }
 
@@ -19,7 +47,7 @@ pub struct SavedCourse {
 pub struct RecentCourse {
     pub term_code: String,
     pub key: CourseKey,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     pub viewed_at: f64,
 }
 
@@ -103,7 +131,7 @@ pub const PALETTE_COUNT: usize = 10;
 #[serde(rename_all = "camelCase")]
 pub struct PlanCourse {
     /// Row identity within a schedule. Missing ids load as nil and are assigned by `SchedulePlan`.
-    #[serde(default = "Uuid::nil")]
+    #[serde(default = "Uuid::nil", alias = "rowId")]
     pub id: Uuid,
     pub key: CourseKey,
     #[serde(default = "yes")]
@@ -177,7 +205,7 @@ struct SchedulePlanData {
     term_code: String,
     #[serde(default)]
     courses: Vec<PlanCourse>,
-    #[serde(default)]
+    #[serde(default, alias = "selectedCRNs")]
     selected_crns: Vec<String>,
     #[serde(default)]
     filters: ScheduleFilters,
@@ -187,9 +215,9 @@ struct SchedulePlanData {
     favorite_combinations: Vec<Vec<String>>,
     #[serde(default)]
     is_primary: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     created_at: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     updated_at: f64,
 }
 
@@ -260,7 +288,7 @@ pub struct WatchItem {
     pub course_title: String,
     #[serde(default)]
     pub section_label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     pub added_at: f64,
     #[serde(default)]
     pub last_seats_remaining: i32,
@@ -268,11 +296,19 @@ pub struct WatchItem {
     pub last_waitlist_remaining: i32,
     #[serde(default)]
     pub seat_capacity: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_checked_at: Option<f64>,
     #[serde(default)]
     pub notify_on_waitlist: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_notified_at: Option<f64>,
 }
 

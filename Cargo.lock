@@ -1459,6 +1459,7 @@ name = "termorganize-core"
 version = "1.1.0"
 dependencies = [
  "cc",
+ "chrono",
  "flate2",
  "icu_casemap",
  "icu_collator",

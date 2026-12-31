@@ -89,7 +89,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | `termorganize://` and `neuclasssearch://` | `links.rs`, opened from the command line and the `.desktop` MimeType | ported |
 | PDF Open With | `MimeType=application/pdf` and a path argument | ported |
-| User data JSON, export and import | `store.rs` accepts empty lists and recovers readable entries from mixed lists. It rejects a backup that contains entries but has none it can read. Restore resets folder settings and export consent | ported |
+| User data JSON, export and import | `store.rs` accepts empty lists and recovers readable entries within each list. If a nonempty list has no readable entries, it names the list and rejects the backup or folder copy. Saved courses, recents, schedules and watches accept Unix seconds and Windows version 1 ISO 8601 timestamps. Restore resets folder settings and export consent | ported |
 | iCloud / CloudKit merge | `store.rs` loads a newer valid folder copy on startup. A copy that fails to load at startup or before a write pauses writes to that folder. `sync.rs` preserves device preferences and local PDF metadata for matching plan IDs. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
 | Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |

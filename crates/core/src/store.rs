@@ -166,7 +166,7 @@ enum UserSource<'a> {
     Folder,
 }
 
-// Check the whole document before recovering individual entries from its lists.
+// External replacements must recover at least one entry from each nonempty list.
 fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String> {
     let source = match input {
         UserSource::Local(path) => path.display().to_string(),
@@ -180,23 +180,26 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
     };
     let version = UserData::checked_version(object.get("version"))
         .map_err(|reason| format!("{source} is invalid ({reason})"))?;
+    let external = !matches!(input, UserSource::Local(_));
+    let mut data = UserData::from_object_lossy(object, version);
     let mut has_collection = false;
-    let mut supplied = 0;
-    for key in [
-        "saved",
-        "recents",
-        "plans",
-        "watchlist",
-        "searchHistory",
-        "degreePlans",
-        "dismissedEquivalences",
+    for (key, recovered) in [
+        ("saved", data.saved.len()),
+        ("recents", data.recents.len()),
+        ("plans", data.plans.len()),
+        ("watchlist", data.watchlist.len()),
+        ("searchHistory", data.search_history.len()),
+        ("degreePlans", data.degree_plans.len()),
+        ("dismissedEquivalences", data.dismissed_equivalences.len()),
     ] {
         if let Some(items) = object.get(key) {
             let Some(items) = items.as_array() else {
                 return Err(format!("{source} is invalid ({key} must be an array)"));
             };
             has_collection = true;
-            supplied += items.len();
+            if external && !items.is_empty() && recovered == 0 {
+                return Err(format!("{source} is invalid ({key} has no readable items)"));
+            }
         }
     }
     for key in ["preferences", "planRevisions"] {
@@ -206,22 +209,8 @@ fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String
     }
     // Older local files can contain just settings. An external replacement
     // must identify at least one data collection, even for an empty backup.
-    if !has_collection && !matches!(input, UserSource::Local(_)) {
+    if !has_collection && external {
         return Err(format!("{source} has no Term Organize data collections"));
-    }
-    let mut data = UserData::from_object_lossy(object, version);
-    // An intentionally empty backup can clear the device. A failed recovery cannot.
-    if supplied > 0 && !matches!(input, UserSource::Local(_)) {
-        let recovered = data.saved.len()
-            + data.recents.len()
-            + data.plans.len()
-            + data.watchlist.len()
-            + data.search_history.len()
-            + data.degree_plans.len()
-            + data.dismissed_equivalences.len();
-        if recovered == 0 {
-            return Err(format!("{source} has no readable items"));
-        }
     }
     keep_one_primary(&mut data);
     Ok(data)
@@ -1324,7 +1313,6 @@ mod tests {
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some(folder.display().to_string());
         let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
-        let original = fs::read(dir.join("user.json")).unwrap();
         fs::write(
             &remote,
             r#"{
@@ -1368,15 +1356,28 @@ mod tests {
             assert_eq!(watch.last_checked_at, Some(1_767_225_606.5));
             assert_eq!(watch.last_notified_at, Some(1_767_225_607.0));
         };
+        let restore_dir = dir.join("restore");
+        let (_, restore_stamp) = save_merging(&restore_dir, &local, &FileStamp::empty()).unwrap();
+        let original = fs::read(restore_dir.join("user.json")).unwrap();
+        let (restored, _) = restore_backup(&restore_dir, &remote, &restore_stamp).unwrap();
+        check(&restored);
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(
+            fs::read(restore_dir.join("user.json.bak")).unwrap(),
+            original
+        );
+        assert_eq!(load_user_checked(&restore_dir).unwrap(), restored);
+
         let mut sync = FolderSync::default();
         sync.pull(&dir, &mut local).unwrap();
         check(&local);
         assert!(local.preferences.folder_sync_enabled);
-        let (restored, _) = restore_backup(&dir, &remote, &stamp).unwrap();
-        check(&restored);
-        assert!(!restored.preferences.folder_sync_enabled);
-        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), original);
-        assert_eq!(load_user_checked(&dir).unwrap(), restored);
+        local.preferences.show_weekends = true;
+        sync.save(&dir, &local, &stamp).unwrap();
+        let shared = fs::read_to_string(&remote).unwrap();
+        let reloaded = import_json(&shared).unwrap();
+        assert!(reloaded.preferences.show_weekends);
+        check(&reloaded);
         fs::remove_dir_all(dir).unwrap();
     }
 
