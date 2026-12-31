@@ -220,18 +220,19 @@ pub fn save_merging(
     local: &UserData,
     stamp: &FileStamp,
 ) -> Result<(UserData, FileStamp), String> {
-    let (saved, ()) = update_merging(dir, local, stamp, |_| ())?;
+    let (saved, _) = update_merging(dir, local, stamp, |_| Some(()))?;
     Ok((saved.baseline.clone(), saved))
 }
 
 /// Apply a change to the latest merged data under the user lock. The closure
-/// may run again on a write retry. Only the successful attempt's result escapes.
+/// may run again on a write retry. Returning `None` skips the write and
+/// returns the current disk stamp without touching the backup or mtime.
 pub(crate) fn update_merging<T>(
     dir: &Path,
     local: &UserData,
     stamp: &FileStamp,
-    update: impl Fn(&mut UserData) -> T,
-) -> Result<(FileStamp, T), String> {
+    update: impl Fn(&mut UserData) -> Option<T>,
+) -> Result<(FileStamp, Option<T>), String> {
     let _lock = UserLock::acquire(dir)?;
     save_merging_locked(dir, local, stamp, update)
 }
@@ -271,7 +272,7 @@ pub fn fold_external(
             },
         )));
     }
-    let (saved, ()) = save_merging_locked(dir, memory, stamp, |_| ())?;
+    let (saved, _) = save_merging_locked(dir, memory, stamp, |_| Some(()))?;
     Ok(Some((saved.baseline.clone(), saved)))
 }
 
@@ -279,8 +280,8 @@ fn save_merging_locked<T>(
     dir: &Path,
     local: &UserData,
     stamp: &FileStamp,
-    update: impl Fn(&mut UserData) -> T,
-) -> Result<(FileStamp, T), String> {
+    update: impl Fn(&mut UserData) -> Option<T>,
+) -> Result<(FileStamp, Option<T>), String> {
     let mut last_error = String::from("could not read user.json");
     for _ in 0..3 {
         let disk = match inspect(dir) {
@@ -301,7 +302,16 @@ fn save_merging_locked<T>(
         } else {
             local.clone()
         };
-        let result = update(&mut data);
+        let Some(result) = update(&mut data) else {
+            return Ok((
+                FileStamp {
+                    baseline: previous,
+                    hash: disk.hash,
+                    mtime: disk.mtime,
+                },
+                None,
+            ));
+        };
         keep_one_primary(&mut data);
         bump_plan_revisions(&mut data, &previous);
         let bytes = match commit_user(dir, &data) {
@@ -317,7 +327,7 @@ fn save_merging_locked<T>(
                 hash: sha256_hex(&bytes),
                 mtime: file_mtime(&dir.join("user.json")),
             },
-            result,
+            Some(result),
         ));
     }
     Err(last_error)

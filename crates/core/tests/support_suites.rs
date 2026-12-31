@@ -118,6 +118,7 @@ fn watch_item(crn: &str, added_at: f64) -> WatchItem {
         last_seats_remaining: 0,
         last_waitlist_remaining: 2,
         last_waitlist_count: None,
+        waitlist_room_unknown: false,
         seat_capacity: 40,
         last_checked_at: Some(DATE),
         is_missing: false,
@@ -268,6 +269,7 @@ fn shell_watch(
         last_seats_remaining: seats,
         last_waitlist_remaining: waitlist,
         last_waitlist_count: None,
+        waitlist_room_unknown: false,
         seat_capacity: capacity,
         last_checked_at: None,
         is_missing: false,
@@ -606,6 +608,7 @@ fn watch_item_seat_checks_are_device_only() {
     let mut checked = item.clone();
     checked.last_seats_remaining = 3;
     checked.last_waitlist_remaining = 0;
+    checked.waitlist_room_unknown = true;
     checked.seat_capacity = 45;
     checked.last_checked_at = Some(DATE + 600.0);
     checked.last_notified_at = Some(DATE + 600.0);
@@ -631,6 +634,7 @@ fn watch_item_seat_checks_are_device_only() {
     };
     assert!(merged.notify_on_waitlist);
     assert_eq!(merged.last_seats_remaining, 3);
+    assert!(merged.waitlist_room_unknown);
     assert_eq!(merged.seat_capacity, 45);
     assert_eq!(merged.last_checked_at, Some(DATE + 600.0));
     assert_eq!(merged.last_notified_at, Some(DATE + 600.0));

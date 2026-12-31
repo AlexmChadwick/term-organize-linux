@@ -2390,13 +2390,14 @@ mod tests {
 
     #[test]
     fn count_only_check_holds_seats_without_resetting_waitlist_room() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut watch = present_watch();
         watch.notify_on_waitlist = true;
         watch.last_waitlist_remaining = 7;
         let complete = r#""waitCapacity":10,"waitCount":3,"waitAvailable":7"#;
         for (time, fields, room) in [
             (2., complete, Some(7)),
-            (3., r#""waitCount":3"#, None),
+            (3., r#""waitCount":10"#, None),
             (4., complete, Some(7)),
         ] {
             let body = format!(
@@ -2413,7 +2414,24 @@ mod tests {
             assert_eq!(watch.last_notified_at, Some(0.5));
             assert_eq!(watch.last_seats_remaining, 0);
             assert_eq!(watch.last_waitlist_remaining, 7);
+            let expected = if room.is_some() {
+                "Full · 7 waitlist spots open · just now"
+            } else {
+                "Full · just now"
+            };
+            assert_eq!(watchlist::row_line(&watch, time), expected);
+            let saved = UserData {
+                watchlist: vec![watch],
+                ..UserData::default()
+            };
+            crate::store::save_user(&dir, &saved).unwrap();
+            watch = crate::store::load_user_checked(&dir)
+                .unwrap()
+                .watchlist
+                .remove(0);
+            assert_eq!(watchlist::row_line(&watch, time), expected);
         }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2468,6 +2486,71 @@ mod tests {
         let (errors, outcome) = check(&present_watch(), "", 2.);
         assert!(errors.is_empty());
         assert_eq!(outcome.alerts.len(), 1);
+    }
+
+    #[test]
+    fn incomplete_then_absent_counts_keep_a_queue_until_explicit_clearance() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        for incomplete in [
+            r#","waitCapacity":10"#,
+            r#","waitCapacity":10,"waitCount":0,"waitAvailable":7"#,
+        ] {
+            let mut catalog: TermCatalog = serde_json::from_value(serde_json::json!({
+                "version":1,"term":{"code":"202710","bannerDescription":"Fall"},
+                "courses":[{"subject":"CS","number":"3000","title":"Example"}],
+                "sections":[],"subjects":[],"attributes":[],"campuses":[]
+            }))
+            .unwrap();
+            let body = |fields: &str| {
+                format!(
+                    r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2{fields}}}]}}"#
+                )
+            };
+            let refresh = |catalog: &mut TermCatalog, fields: &str, time| {
+                let rows =
+                    course_sections(&serde_json::from_str(&body(fields)).unwrap(), &key).unwrap();
+                assert!(catalog::apply_course_refresh(catalog, &key, &rows, time));
+            };
+            refresh(
+                &mut catalog,
+                r#","waitCapacity":10,"waitCount":3,"waitAvailable":7"#,
+                1.,
+            );
+            refresh(&mut catalog, incomplete, 2.);
+            let items = [WatchItem {
+                term_code: catalog.term.code.clone(),
+                ..WatchItem::seed(&catalog.sections[0])
+            }];
+            refresh(&mut catalog, "", 3.);
+            let section = &catalog.sections[0];
+            assert_eq!(
+                (
+                    section.seats_remaining,
+                    section.waitlist_capacity,
+                    section.waitlist_count,
+                    section.waitlist_remaining
+                ),
+                (2, 10, 3, 7)
+            );
+            assert!(!section.is_open());
+            let check = |fields: &str| {
+                watchlist::fetch(&items, "202710", &catalog.sections, |_, _| {
+                    parse_live_seats(&body(fields), "CS", "3000")
+                })
+            };
+            let absent = check("");
+            assert_eq!(absent.errors.len(), 1);
+            let unchanged = absent.compare(&items, 4.);
+            assert!(unchanged.alerts.is_empty());
+            assert_eq!(unchanged.items, items);
+            let clear = r#","waitCount":0"#;
+            let cleared = check(clear).compare(&items, 5.);
+            assert_eq!(cleared.alerts.len(), 1);
+            assert_eq!(cleared.alerts[0].kind, watchlist::AlertKind::Seats);
+            assert!(check(clear).compare(&cleared.items, 6.).alerts.is_empty());
+            refresh(&mut catalog, clear, 7.);
+            assert_eq!(catalog.sections[0].open_seats(), 2);
+        }
     }
 
     #[test]

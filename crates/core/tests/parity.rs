@@ -1118,6 +1118,7 @@ fn watchlist_links_sync_and_disclaimer() {
         last_seats_remaining: 0,
         last_waitlist_remaining: 0,
         last_waitlist_count: None,
+        waitlist_room_unknown: false,
         seat_capacity: 40,
         last_checked_at: None,
         is_missing: false,

@@ -4941,8 +4941,12 @@ fn commit_seat_check(
 ) -> Result<Vec<watchlist::WatchlistAlert>, String> {
     let alerts = result.commit(dir, watched, now_secs(), &mut state.data, &mut state.stamp)?;
     state.settled = state.data.clone();
-    sync_folder(&state.data);
-    Ok(alerts)
+    if let Some(alerts) = alerts {
+        sync_folder(&state.data);
+        Ok(alerts)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 impl State {
@@ -5959,6 +5963,95 @@ mod watch_tests {
             assert!(!dir.join("user.json.bak").exists());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skipped_checks_leave_a_newer_folder_plan_and_both_file_times_alone() {
+        use std::fs;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        let local = dir.join("user.json");
+        let remote = folder.join("user.json");
+        let catalog = index("202710", 2);
+        let section = &catalog.catalog.sections[0];
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        let first = WatchItem {
+            term_code: "202710".into(),
+            last_waitlist_count: Some(3),
+            last_waitlist_remaining: 7,
+            last_seats_remaining: 0,
+            ..WatchItem::seed(section)
+        };
+        data.watchlist = vec![
+            first.clone(),
+            WatchItem {
+                crn: "2".into(),
+                ..first
+            },
+        ];
+        store::save_user(&dir, &data).unwrap();
+        data.create_plan("Newer folder plan", "202710");
+        sync_folder(&data);
+        for (path, seconds) in [(&local, 100), (&remote, 200)] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        let snapshot = || {
+            [&local, &remote].map(|path| {
+                (
+                    fs::read(path).unwrap(),
+                    fs::metadata(path).unwrap().modified().unwrap(),
+                )
+            })
+        };
+        let before = snapshot();
+        let (mut timer, mut stamp) = store::load_stamped_checked(&dir).unwrap();
+        let requested = timer.watchlist.clone();
+        let omitted = |item: &WatchItem| banner::LiveSeat {
+            crn: item.crn.clone(),
+            waitlist_count: None,
+            waitlist_remaining: None,
+            ..banner::LiveSeat::from(section)
+        };
+        let failed = watchlist::fetch(&requested, "", &[], |_, _| {
+            Ok(requested.iter().map(omitted).collect())
+        });
+        assert_eq!(failed.errors.len(), 2);
+        failed
+            .commit(&dir, &requested, 1., &mut timer, &mut stamp)
+            .unwrap();
+        assert_eq!(snapshot(), before);
+        let mut desktop = initial_state(catalog.clone(), timer, stamp);
+        commit_seat_check(&dir, &mut desktop, &requested, &failed).unwrap();
+        assert_eq!(snapshot(), before);
+        assert!(!dir.join("user.json.bak").exists());
+
+        desktop.data =
+            store::import_folder_json(&fs::read_to_string(&remote).unwrap(), &desktop.data);
+        // A missing section in the same response is a valid observation.
+        let mixed = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![omitted(&requested[0])]));
+        assert_eq!(mixed.errors.len(), 1);
+        commit_seat_check(&dir, &mut desktop, &requested, &mixed).unwrap();
+        for path in [&dir, &folder] {
+            let saved = store::load_user_checked(path).unwrap();
+            assert_eq!(saved.plans[0].name, "Newer folder plan");
+            assert_eq!(saved.watchlist[0], requested[0]);
+            assert!(saved.watchlist[1].is_missing);
+        }
+
+        // An otherwise valid result that lost a race must not commit again.
+        let after = snapshot();
+        commit_seat_check(&dir, &mut desktop, &requested, &mixed).unwrap();
+        assert_eq!(snapshot(), after);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -131,6 +131,7 @@ pub fn strip_watch_checks(item: &mut WatchItem) {
     item.last_seats_remaining = 0;
     item.last_waitlist_remaining = 0;
     item.last_waitlist_count = None;
+    item.waitlist_room_unknown = false;
 }
 
 pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
@@ -653,6 +654,7 @@ fn tracked_form(item: &WatchItem) -> WatchItem {
     item.last_seats_remaining = 0;
     item.last_waitlist_remaining = 0;
     item.last_waitlist_count = None;
+    item.waitlist_room_unknown = false;
     item.seat_capacity = 0;
     item.last_checked_at = None;
     item.is_missing = false;
@@ -1198,6 +1200,7 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
                 item.last_seats_remaining = local.last_seats_remaining;
                 item.last_waitlist_remaining = local.last_waitlist_remaining;
                 item.last_waitlist_count = local.last_waitlist_count;
+                item.waitlist_room_unknown = local.waitlist_room_unknown;
                 item.is_missing = local.is_missing;
                 item.seat_capacity = local.seat_capacity;
                 item.last_checked_at = local.last_checked_at;

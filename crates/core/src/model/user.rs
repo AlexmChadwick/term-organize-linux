@@ -266,6 +266,10 @@ pub struct WatchItem {
     pub last_seats_remaining: i32,
     #[serde(default)]
     pub last_waitlist_remaining: i32,
+    /// The last check could not verify room. Keep the previous number for
+    /// alert comparisons only, including across restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waitlist_room_unknown: bool,
     /// People queued at the last check that reported a queue. Files saved
     /// before this was recorded have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +319,7 @@ impl WatchItem {
             added_at: 0.0,
             last_seats_remaining: section.open_seats(),
             last_waitlist_remaining: section.waitlist_remaining,
+            waitlist_room_unknown: false,
             last_waitlist_count: Some(section.waitlist_count),
             seat_capacity: section.seat_capacity,
             last_checked_at: None,

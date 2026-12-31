@@ -316,8 +316,8 @@ pub fn make_sections(
             // is ambiguous. Only advertise seats that are confirmed available.
             let (seats_remaining, waitlist_capacity, waitlist_count, waitlist_remaining) =
                 match (section.waitlist_counts(), queued) {
-                    // Losing every waitlist field does not clear a known queue.
-                    (Ok((None, _)), Some(p)) => (
+                    // Neither omitted nor invalid counts clear a known queue.
+                    (Ok((None, _)) | Err(_), Some(p)) => (
                         p.seats_remaining,
                         p.waitlist_capacity,
                         p.waitlist_count,

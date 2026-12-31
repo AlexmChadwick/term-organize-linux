@@ -86,6 +86,8 @@ pub struct Outcome {
     pub items: Vec<WatchItem>,
     pub alerts: Vec<WatchlistAlert>,
     pub missing_ids: Vec<String>,
+    /// At least one requested watch accepted a result, including a missing section.
+    pub applied: bool,
     /// Term codes for which fresh data was available, sorted.
     pub checked_term_codes: Vec<String>,
 }
@@ -105,7 +107,7 @@ impl WatchStatus {
             Self::Missing
         } else if item.last_seats_remaining > 0 {
             Self::Open
-        } else if item.last_waitlist_remaining > 0 {
+        } else if !item.waitlist_room_unknown && item.last_waitlist_remaining > 0 {
             Self::Waitlist
         } else {
             Self::Full
@@ -199,7 +201,7 @@ impl Refresh {
     }
 
     /// Fetch first, then decide transitions under the same lock as the write.
-    /// Missing status is saved with the check, so every reader sees the same result.
+    /// `None` means nothing applied to the current watches and no file was written.
     pub fn commit(
         &self,
         dir: &Path,
@@ -207,14 +209,21 @@ impl Refresh {
         checked_at: f64,
         data: &mut UserData,
         stamp: &mut FileStamp,
-    ) -> Result<Vec<WatchlistAlert>, String> {
+    ) -> Result<Option<Vec<WatchlistAlert>>, String> {
         let (saved, alerts) = store::update_merging(dir, data, stamp, |current| {
             let outcome = apply(&current.watchlist, requested, &self.live, checked_at);
+            if !outcome.applied {
+                return None;
+            }
             current.watchlist = outcome.items;
-            outcome.alerts
+            Some(outcome.alerts)
         })?;
-        *data = saved.baseline.clone();
-        *stamp = saved;
+        // A skipped check can adopt another writer's check when the caller
+        // has no pending edits of its own (such as a newer folder import).
+        if alerts.is_some() || data == &stamp.baseline {
+            *data = saved.baseline.clone();
+            *stamp = saved;
+        }
         Ok(alerts)
     }
 }
@@ -304,6 +313,7 @@ pub fn apply(
     let mut next = Vec::new();
     let mut alerts = Vec::new();
     let mut missing = Vec::new();
+    let mut applied = false;
     let mut checked_term_codes: Vec<String> = live.keys().cloned().collect();
     checked_term_codes.sort();
     for item in items {
@@ -319,6 +329,7 @@ pub fn apply(
             let mut kept = item.clone();
             kept.last_checked_at = Some(checked_at);
             kept.is_missing = true;
+            applied = true;
             missing.push(kept.id());
             next.push(kept);
             continue;
@@ -327,6 +338,7 @@ pub fn apply(
             next.push(item.clone());
             continue;
         }
+        applied = true;
         let seats = section.open_seats();
         let wait = section.waitlist_remaining;
         let seat_alert = item.last_seats_remaining <= 0 && seats > 0;
@@ -359,6 +371,7 @@ pub fn apply(
         }
         let mut updated = item.clone();
         updated.last_seats_remaining = seats;
+        updated.waitlist_room_unknown = wait.is_none();
         if let Some(room) = wait {
             updated.last_waitlist_remaining = room;
         }
@@ -377,6 +390,7 @@ pub fn apply(
         items: next,
         alerts,
         missing_ids: missing,
+        applied,
         checked_term_codes,
     }
 }
@@ -399,6 +413,7 @@ mod tests {
             last_seats_remaining: seats,
             last_waitlist_remaining: 0,
             last_waitlist_count: None,
+            waitlist_room_unknown: false,
             seat_capacity: capacity,
             last_checked_at: checked,
             is_missing: false,
@@ -473,6 +488,7 @@ mod tests {
 
         let alerts = result
             .commit(&dir, &requested, 3., &mut timer, &mut timer_stamp)
+            .unwrap()
             .unwrap();
         assert!(alerts.is_empty());
         assert_eq!(timer.watchlist.len(), 2);
@@ -552,7 +568,7 @@ mod tests {
             let alerts = result
                 .commit(&dir, &requested, time, &mut data, &mut stamp)
                 .unwrap();
-            (data, alerts)
+            (data, alerts.unwrap_or_default())
         };
         let ((first, mut alerts), (second, other)) = std::thread::scope(|scope| {
             let a = scope.spawn(|| reader(2.));
@@ -667,6 +683,7 @@ mod tests {
         let live = HashMap::from([("202710".to_string(), vec![])]);
         let outcome = apply(&current, &requested, &live, 3.);
         assert_eq!(outcome.items, current);
+        assert!(!outcome.applied);
     }
 
     #[test]
