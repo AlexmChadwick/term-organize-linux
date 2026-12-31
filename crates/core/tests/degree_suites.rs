@@ -3586,6 +3586,24 @@ fn formatsLikeTheAudit() {
 }
 
 #[test]
+fn legacy_export_flag_cannot_include_student_details_in_text_or_pdf() {
+    let source = Some("/home/fixture/audit.pdf");
+    let plan = degree_format::parse(SAMPLE_EXPORT, source).unwrap().plan;
+    let name = plan.student_name.as_deref().unwrap();
+    let id = plan.student_id.as_deref().unwrap();
+    for flag in [false, true] {
+        let text = degree_format::text(&plan, 0, flag);
+        let pdf = degree_format::pdf_text(&degree_format::pdf(&plan, 0, flag));
+        for export in [text, pdf] {
+            assert!(export.contains(&plan.name));
+            assert!(!export.contains(name));
+            assert!(!export.contains(id));
+            assert!(!export.contains("audit.pdf"));
+        }
+    }
+}
+
+#[test]
 fn pdfRoundTrip() {
     let original = degree_format::parse(SAMPLE_EXPORT, None).unwrap().plan;
     let pdf = degree_format::pdf(&original, degree_format::now_unix(), true);
@@ -3593,7 +3611,8 @@ fn pdfRoundTrip() {
     let parsed = degree_format::parse(&text, None).unwrap().plan;
     assert_eq!(parsed.name, original.name);
     assert_eq!(parsed.program, original.program);
-    assert_eq!(parsed.student_name, original.student_name);
+    assert_eq!(parsed.student_name, None);
+    assert_eq!(parsed.student_id, None);
     assert_eq!(
         parsed
             .completed

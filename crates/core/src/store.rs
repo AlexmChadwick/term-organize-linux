@@ -150,43 +150,28 @@ pub fn load_user(dir: &Path) -> UserData {
 /// is not JSON, or has a newer `version` than this build understands is an
 /// error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
-    let path = dir.join("user.json");
-    let text = match std::fs::read_to_string(&path) {
+    // Plan tools return these errors to MCP clients. Keep the local directory private.
+    let text = match std::fs::read_to_string(dir.join("user.json")) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(UserData::default());
         }
-        Err(error) => {
-            return Err(format!("{} could not be read ({error})", path.display()));
-        }
+        Err(error) => return Err(format!("user.json could not be read ({error})")),
     };
-    parse_user_text(&path, &text)
-}
-
-fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("user.json is malformed JSON ({error})"))?;
     let Some(object) = value.as_object() else {
-        return Err(format!(
-            "{} is malformed JSON (expected an object)",
-            path.display()
-        ));
+        return Err("user.json is malformed JSON (expected an object)".into());
     };
     if let Some(version) = object.get("version") {
         let Some(version) = version.as_i64() else {
-            return Err(format!(
-                "{} is malformed JSON (version is not an integer)",
-                path.display()
-            ));
+            return Err("user.json is malformed JSON (version is not an integer)".into());
         };
         if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(format!(
-                "{} has unknown newer version {version}",
-                path.display()
-            ));
+            return Err(format!("user.json has unknown newer version {version}"));
         }
     }
-    let mut data = UserData::from_json_lossy(text);
+    let mut data = UserData::from_json_lossy(&text);
     keep_one_primary(&mut data);
     Ok(data)
 }

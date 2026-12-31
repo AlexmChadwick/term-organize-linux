@@ -92,7 +92,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | User data JSON, export and import | `store.rs`. Exports omit student fields, the imported filename and sync path | ported |
 | iCloud / CloudKit merge | The app checks for a newer folder copy on launch and keeps its local folder path, color scheme and seat interval. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
-| Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |
+| Tests | The Swift suites are covered in `crates/core/tests/`. The Linux merge tests run without a CloudKit container or code signature. CI runs the live lookups separately on release PRs | ported |
 
 ## Not carried over
 

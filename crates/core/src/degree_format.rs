@@ -257,24 +257,14 @@ pub fn printed_line(unix: i64) -> String {
     format!("Printed:  {}", format_ny(unix))
 }
 
-pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<String> {
-    let mut lines = vec![printed_line(unix)];
-    if include_student {
-        lines.push(format!(
-            "Student:  {}",
-            plan.student_name.as_deref().unwrap_or("")
-        ));
-        lines.push(format!(
-            "StudentID:  {}",
-            plan.student_id.as_deref().unwrap_or("")
-        ));
-    }
-    lines.push(format!("Degree Audit Plan Name:\t{}", plan.name));
-    lines.push(format!(
-        "Program:\t\t{}",
-        plan.program.as_deref().unwrap_or("")
-    ));
-    lines
+/// Retain the legacy flag for callers, but always omit student identity fields.
+pub fn header_lines(plan: &DegreePlan, unix: i64, _include_student: bool) -> Vec<String> {
+    let program = plan.program.as_deref().unwrap_or("");
+    vec![
+        printed_line(unix),
+        format!("Degree Audit Plan Name:\t{}", plan.name),
+        format!("Program:\t\t{program}"),
+    ]
 }
 
 pub fn body_lines(plan: &DegreePlan) -> Vec<(i32, String)> {

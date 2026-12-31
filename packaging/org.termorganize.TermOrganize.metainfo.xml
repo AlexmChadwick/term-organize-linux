@@ -20,11 +20,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Filter courses and check section times and available seats</caption>
-      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/AlexmChadwick/term-organize-linux/b154e109019dac0abaa256245052928c93530b3f/docs/screenshots/search.png</image>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/AlexmChadwick/term-organize-linux/056d6dbe8de1d24660a840d0eb7ce49096b18ace/docs/screenshots/search.png</image>
     </screenshot>
     <screenshot>
       <caption>Browse the courses offered in each subject</caption>
-      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/AlexmChadwick/term-organize-linux/b154e109019dac0abaa256245052928c93530b3f/docs/screenshots/subjects.png</image>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/AlexmChadwick/term-organize-linux/056d6dbe8de1d24660a840d0eb7ce49096b18ace/docs/screenshots/subjects.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1"/>
