@@ -153,24 +153,15 @@ impl Shell {
     }
 
     pub(super) fn persist(&self, state: &mut State) -> bool {
-        let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp)
+        let Ok((data, stamp)) = store::save_merging(&self.user_dir, &state.data, &state.stamp)
         else {
             self.error("Could not save changes. Check the local data folder and try again.");
             return false;
         };
         state.data = data;
         state.stamp = stamp;
-        if state.data.preferences.folder_sync_enabled {
-            if let Some(dir) = &state.data.preferences.folder_sync_path {
-                let dir = PathBuf::from(dir);
-                let text = store::export_json(&state.data, false);
-                if std::fs::create_dir_all(&dir)
-                    .and_then(|_| std::fs::write(dir.join("user.json"), text))
-                    .is_err()
-                {
-                    self.error("Saved locally. Could not write to the sync folder.");
-                }
-            }
+        if let Err(message) = state.folder_sync.push(&state.data) {
+            self.error(message);
         }
         true
     }
@@ -223,32 +214,6 @@ fn cancelled(error: &glib::Error) -> bool {
         || error.matches(gio::IOErrorEnum::Cancelled)
 }
 
-// A failed decode must never replace the user's current plans with defaults.
-pub(super) fn parse_backup(text: &str) -> Option<UserData> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let object = value.as_object()?;
-    if ![
-        "preferences",
-        "plans",
-        "degreePlans",
-        "watchlist",
-        "saved",
-        "recents",
-        "searchHistory",
-    ]
-    .iter()
-    .any(|key| object.contains_key(*key))
-    {
-        return None;
-    }
-    let mut data: UserData = serde_json::from_value(value).ok()?;
-    if data.version > USER_FILE_VERSION {
-        return None;
-    }
-    store::keep_one_primary(&mut data);
-    Some(data)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,9 +263,24 @@ mod tests {
             r#"{"plans":[{}]}"#,
             r#"{"version":999,"plans":[]}"#,
         ] {
-            assert!(parse_backup(bad).is_none(), "{bad}");
+            assert!(store::import_json(bad).is_none(), "{bad}");
         }
         let data = UserData::default();
-        assert_eq!(parse_backup(&store::export_json(&data, false)), Some(data));
+        let backup = store::export_json(&data, false);
+        assert_eq!(store::import_json(&backup), Some(data));
+        let full: serde_json::Value = serde_json::from_str(&backup).unwrap();
+        for key in full.as_object().unwrap().keys() {
+            let mut partial = full.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            assert!(store::import_json(&partial.to_string()).is_none(), "{key}");
+        }
+        let mut invalid = full;
+        for version in ["0", "-1", "2", "4294967297", "1.5", r#""1""#] {
+            invalid["version"] = serde_json::from_str(version).unwrap();
+            assert!(store::import_json(&invalid.to_string()).is_none());
+        }
+        invalid["version"] = USER_FILE_VERSION.into();
+        invalid["plans"] = serde_json::json!([{}]);
+        assert!(store::import_json(&invalid.to_string()).is_none());
     }
 }

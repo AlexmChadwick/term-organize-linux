@@ -12,9 +12,9 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist are stored locally. You can export a copy or enable folder sync. A degree-audit PDF and its filename can contain a student name and ID. The app keeps the student fields and source filename in your local plan. Folder sync always omits all three. JSON exports omit them unless you enable "Include student name and ID in exports". The local MCP server does not return the student name or ID.
 
-Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements uses `catalog.northeastern.edu` for relative paths. If you enter a full HTTP or HTTPS URL, the app requests that address.
 
 ## What it does
 
@@ -62,9 +62,13 @@ Shortcuts:
 
 Use the arrow keys to browse subjects, professors, courses, sections and rooms. Tab leaves these lists. After removing the last saved course, **Find courses to save** takes you back to Search.
 
-Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove the limit. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
+Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove its limit. For schedule credits, one value sets an exact target. Clear both the minimum and maximum and press Enter to remove the credit target. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
-In Preferences, press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type.
+In Preferences, **Import data** replaces your plans and other data from a complete version 1 JSON backup. It keeps your local student export setting, sync switch and sync folder path. After a successful import, focus returns to **Import data**. Generate a new schedule before copying CRNs or exporting a calendar.
+
+Press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type. If the local save fails, fix the write problem and press Enter again to retry the same path.
+
+With folder sync enabled, the app loads a newer valid `user.json` from that folder at launch. If the file is unreadable, incomplete or unsupported, the app warns you and pauses writes to that folder. Local saves continue. Let the transfer finish, repair the file or move it aside, then restart Term Organize. Only a copy newer than your local file loads automatically.
 
 ## Build, test, and run
 
