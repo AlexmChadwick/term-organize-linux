@@ -281,13 +281,8 @@ fn picker(title: &str) -> (gtk::Box, gtk::DropDown) {
     )));
     // GTK's default item never wraps or ellipsizes, so a long program title
     // would set the minimum width of the whole dialog.
-    choices.set_factory(Some(&title_factory(|label| {
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    })));
-    choices.set_list_factory(Some(&title_factory(|label| {
-        label.set_wrap(true);
-        label.set_max_width_chars(60);
-    })));
+    choices.set_factory(Some(&title_factory(None)));
+    choices.set_list_factory(Some(&title_factory(Some(&choices))));
     label.set_mnemonic_widget(Some(&choices));
     choices.update_property(&[gtk::accessible::Property::Label(title)]);
     group.append(&label);
@@ -302,28 +297,84 @@ fn item_text(item: &gtk::ListItem) -> String {
         .unwrap_or_default()
 }
 
-/// Show each choice in a label with the full title in a tooltip.
-fn title_factory(style: fn(&gtk::Label)) -> gtk::SignalListItemFactory {
+/// The closed button ellipsizes its title. In the popup, wrap the title and
+/// mark the committed selection even when keyboard focus moves to another row.
+fn title_factory(popup: Option<&gtk::DropDown>) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
+    let in_list = popup.is_some();
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let label = gtk::Label::new(None);
         label.set_xalign(0.0);
-        style(&label);
-        item.set_child(Some(&label));
+        label.set_hexpand(true);
+        row.append(&label);
+        if in_list {
+            label.set_wrap(true);
+            label.set_max_width_chars(60);
+            let check = gtk::Image::from_icon_name("object-select-symbolic");
+            check.set_accessible_role(gtk::AccessibleRole::Presentation);
+            row.append(&check);
+        } else {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        }
+        item.set_child(Some(&row));
     });
     factory.connect_bind(|_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+        if let Some(label) = item
+            .child()
+            .and_then(|row| row.first_child())
+            .and_downcast::<gtk::Label>()
+        {
             let text = item_text(item);
             label.set_text(&text);
             label.set_tooltip_text(Some(&text));
         }
     });
+
+    let Some(choices) = popup else {
+        return factory;
+    };
+    // Search can reorder and recycle rows. Compare the bound object itself,
+    // and keep each notification handler only for the lifetime of its binding.
+    let handlers = Rc::new(RefCell::new(HashMap::new()));
+    factory.connect_bind(glib::clone!(
+        #[weak]
+        choices,
+        #[strong]
+        handlers,
+        move |_, object| {
+            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let Some(check) = item.child().and_then(|row| row.last_child()) else {
+                return;
+            };
+            let Some(value) = item.item() else {
+                return;
+            };
+            let update = move |dropdown: &gtk::DropDown| {
+                check.set_visible(dropdown.selected_item().as_ref() == Some(&value));
+            };
+            update(&choices);
+            let handler = choices.connect_selected_item_notify(update);
+            handlers.borrow_mut().insert(object.clone(), handler);
+        }
+    ));
+    factory.connect_unbind(glib::clone!(
+        #[weak]
+        choices,
+        move |_, object| {
+            if let Some(handler) = handlers.borrow_mut().remove(object) {
+                choices.disconnect(handler);
+            }
+        }
+    ));
     factory
 }
 
@@ -930,6 +981,60 @@ mod tests {
         None
     }
 
+    fn checkmarks(widget: &gtk::Widget) -> Vec<gtk::Image> {
+        let mut marks = Vec::new();
+        if let Some(image) = widget.downcast_ref::<gtk::Image>() {
+            if image.icon_name().as_deref() == Some("object-select-symbolic") {
+                marks.push(image.clone());
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(item) = child {
+            marks.extend(checkmarks(&item));
+            child = item.next_sibling();
+        }
+        marks
+    }
+
+    fn check_popup(choices: &gtk::DropDown, change_to: Option<u32>) {
+        wait_for(|| choices.is_mapped());
+        choices.emit_activate();
+        wait_for(|| {
+            checkmarks(choices.upcast_ref())
+                .iter()
+                .any(|m| m.is_mapped())
+        });
+        let marks = checkmarks(choices.upcast_ref());
+        assert_eq!(marks.len(), choices.model().unwrap().n_items() as usize);
+        let check_selection = || {
+            let selected = choices
+                .selected_item()
+                .and_downcast::<gtk::StringObject>()
+                .unwrap();
+            let mut checked = Vec::new();
+            for mark in &marks {
+                assert_eq!(mark.accessible_role(), gtk::AccessibleRole::Presentation);
+                if mark.get_visible() {
+                    let label = mark.prev_sibling().and_downcast::<gtk::Label>().unwrap();
+                    checked.push(label.text());
+                }
+            }
+            assert_eq!(checked, [selected.string()]);
+        };
+        check_selection();
+        if let Some(index) = change_to {
+            // The same bound rows must update while the popup is open.
+            choices.set_selected(index);
+            check_selection();
+        }
+        let popup = marks[0]
+            .ancestor(gtk::Popover::static_type())
+            .and_downcast::<gtk::Popover>()
+            .unwrap();
+        popup.popdown();
+        wait_for(|| !popup.is_mapped());
+    }
+
     fn file_rules(year: i32, title: &str, path: &str) -> ProgramRequirements {
         program_parser::requirements_from_html(
             PAGE,
@@ -1187,7 +1292,10 @@ mod tests {
             form.program.search_match_mode(),
             gtk::StringFilterMatchMode::Substring
         );
-        form.concentration.set_selected(1);
+        check_popup(&form.year, None);
+        check_popup(&form.program, None);
+        check_popup(&form.concentration, Some(1));
+        assert_eq!(form.concentration.selected(), 1);
         let dialog = window.visible_dialog().unwrap();
         find_button(dialog.upcast_ref(), "Cancel")
             .unwrap()
