@@ -84,13 +84,16 @@ flatpak-builder --show-manifest "packaging/$id.yml" >/dev/null
 
 For an offline metadata check add `--no-net` to `appstreamcli validate`. The version check verifies local PNG dimensions, captions and commit-pinned URL format. Download each source image from the [metainfo](../packaging/org.termorganize.TermOrganize.metainfo.xml) and compare its bytes with [Search](screenshots/search.png) and [Subjects](screenshots/subjects.png).
 
-Only when replacing screenshots, use the bundled catalog and the capture script's temporary profile. Inspect each PNG for personal data, legibility and the unofficial notice. Commit approved PNGs first, then pin the metainfo URLs to their full Git commit.
+Only when replacing screenshots, use the bundled catalog and the capture script's temporary profile. Inspect each PNG for personal data, legibility and the unofficial notice. The current images use Cairo for Search and GL for Subjects. Commit approved PNGs first, then pin the metainfo URLs to their full Git commit.
 
 ```bash
 cargo build --locked --release -p termorganize
 shots=$(mktemp -d /tmp/termorganize-screenshots.XXXXXXXX)
-dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" \
-  packaging/capture-screenshots.sh "$shots"
+for renderer in cairo gl; do
+  GSK_RENDERER="$renderer" LIBGL_ALWAYS_SOFTWARE=1 \
+    dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" \
+    packaging/capture-screenshots.sh "$shots/$renderer"
+done
 echo "Review the screenshots in $shots"
 ```
 

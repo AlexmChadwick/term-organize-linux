@@ -59,22 +59,6 @@ jobs:
           cargo test --locked -p termorganize-core --lib -- --ignored --test-threads=1
       - name: Release build
         run: cargo build --locked --release
-      - name: Capture store screenshots with a disposable profile
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
-        run: |
-          sudo apt-get install -y xdotool imagemagick
-          for renderer in gl cairo; do
-            GSK_RENDERER="$renderer" LIBGL_ALWAYS_SOFTWARE=1 \
-              dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" \
-              packaging/capture-screenshots.sh "$RUNNER_TEMP/screenshots/$renderer"
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
-        with:
-          name: store-screenshots
-          path: ${{ runner.temp }}/screenshots/*/*.png
-          retention-days: 1
-          if-no-files-found: error
       - name: Package layout, metadata, license texts, user services and reinstall
         run: |
           set -euo pipefail
