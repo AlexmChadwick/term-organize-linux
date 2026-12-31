@@ -88,9 +88,9 @@ the degree audit system.
 
 Linux processes PDFs locally. It uses `pdftotext` for import and writes PDFs in Rust.
 The local plan can contain an imported student name and ID. PDF and JSON exports
-omit those fields by default. If you enable folder sync, the app also writes
-degree plans to the folder you choose. The synced copy omits the student name
-and ID fields even when you include them in exports.
+and the optional folder sync copy omit those fields. The imported filename and
+the selected sync folder path also stay on the device. Plan names and other
+user-entered text remain in the shared data.
 
 ## Software in the original Apple app
 

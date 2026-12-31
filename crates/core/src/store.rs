@@ -507,29 +507,69 @@ pub fn keep_one_primary(data: &mut UserData) {
     }
 }
 
-pub fn export_json(data: &UserData, include_student: bool) -> String {
+/// The legacy inclusion flag is accepted for callers of the old API but can no
+/// longer opt an export into sharing student details.
+pub fn export_json(data: &UserData, _include_student: bool) -> String {
     let mut copy = data.clone();
-    if !include_student {
-        for plan in &mut copy.degree_plans {
-            plan.student_name = None;
-            plan.student_id = None;
-        }
+    copy.preferences.folder_sync_path = None;
+    copy.preferences.folder_sync_enabled = false;
+    for plan in &mut copy.degree_plans {
+        crate::sync::strip_device_fields(plan);
     }
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
 }
 
+/// Only write to an existing, selected directory. Recreating a missing portal
+/// mount could leave a copy inside the sandbox instead of the chosen folder.
+pub fn write_folder_copy(local_dir: &Path, data: &UserData) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
+    if !data.preferences.folder_sync_enabled {
+        return Ok(());
+    }
+    let dir = data
+        .preferences
+        .folder_sync_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Choose a sync folder"))?;
+    if dir.canonicalize()? == local_dir.canonicalize()? {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "Choose a separate folder",
+        ));
+    }
+
+    // Replace the previous copy only after writing the complete export.
+    let tmp = dir.join(format!(".termorganize-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file
+        .write_all(export_json(data, false).as_bytes())
+        .and_then(|_| file.sync_all())
+        .and_then(|_| std::fs::rename(&tmp, dir.join("user.json")));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
 pub fn import_json(text: &str) -> UserData {
     let mut data = UserData::from_json_lossy(text);
+    // Older exports can contain a write destination from a different device.
+    data.preferences.folder_sync_path = None;
+    data.preferences.folder_sync_enabled = false;
     keep_one_primary(&mut data);
     data
 }
 
-/// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores `student_name`/`student_id` from the local plan with the same id.
+/// Restore device-only fields from the matching local plan on a folder pull.
 pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
     let mut data = import_json(text);
     for plan in &mut data.degree_plans {
+        plan.imported_from = None;
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
+            plan.imported_from = mine.imported_from.clone();
             plan.student_name = mine.student_name.clone().or(plan.student_name.take());
             plan.student_id = mine.student_id.clone().or(plan.student_id.take());
         }
@@ -633,8 +673,94 @@ mod tests {
     }
 
     #[test]
+    fn exports_keep_folder_and_import_paths_on_this_device() {
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some("/home/fixture/Sync".into());
+        let mut plan = student_plan("Plan", Some(("Private name", "Private ID")));
+        plan.imported_from = Some("/home/fixture/audit.pdf".into());
+        data.degree_plans.push(plan);
+        let original = data.clone();
+
+        for legacy_setting in [false, true] {
+            let text = export_json(&data, legacy_setting);
+            assert!(!text.contains("folderSyncPath"));
+            assert!(!text.contains("importedFrom"));
+            assert!(!text.contains("/home/fixture"));
+            assert!(!text.contains("Private"));
+            let copy: UserData = serde_json::from_str(&text).unwrap();
+            assert!(!copy.preferences.folder_sync_enabled);
+            assert_eq!(copy.degree_plans[0].name, "Plan");
+        }
+        assert_eq!(data, original);
+    }
+
+    #[test]
+    fn old_preferences_cannot_reenable_student_exports() {
+        let data = UserData::from_json_lossy(r#"{"preferences":{"includeStudentInExport":true}}"#);
+        assert!(!serde_json::to_string(&data)
+            .unwrap()
+            .contains("includeStudentInExport"));
+    }
+
+    #[test]
+    fn importing_legacy_json_cannot_enable_folder_writes() {
+        let imported = import_json(
+            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/home/fixture"}}"#,
+        );
+        assert_eq!(imported.preferences.folder_sync_path, None);
+        assert!(!imported.preferences.folder_sync_enabled);
+    }
+
+    #[test]
+    fn sync_reports_unavailable_folders_and_failed_writes() {
+        let local = temp_dir("local");
+        let folder = temp_dir("sync");
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        assert!(write_folder_copy(&local, &data).is_err());
+        data.preferences.folder_sync_path = Some(local.to_str().unwrap().into());
+        assert!(write_folder_copy(&local, &data).is_err());
+        let blocked = folder.join("file");
+        fs::write(&blocked, b"keep").unwrap();
+        data.preferences.folder_sync_path = Some(blocked.to_str().unwrap().into());
+        assert!(write_folder_copy(&local, &data).is_err());
+        assert_eq!(fs::read(blocked).unwrap(), b"keep");
+
+        data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        fs::create_dir(folder.join("user.json")).unwrap();
+        assert!(write_folder_copy(&local, &data).is_err());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn sync_only_writes_a_redacted_copy_when_enabled() {
+        let local = temp_dir("profile");
+        let folder = temp_dir("copy");
+        let mut data = UserData::default();
+        data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        data.degree_plans
+            .push(student_plan("Plan", Some(("Private name", "Private ID"))));
+        let file = folder.join("user.json");
+        write_folder_copy(&local, &data).unwrap();
+        assert!(!file.exists());
+        data.preferences.folder_sync_enabled = true;
+        write_folder_copy(&local, &data).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("Private"));
+        assert!(!text.contains("folderSyncPath"));
+        assert!(!text.contains(folder.to_str().unwrap()));
+        assert_eq!(import_json(&text).degree_plans[0].name, "Plan");
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
     fn folder_import_keeps_local_student_info() {
-        let ada = student_plan("Ada plan", Some(("Ada", "001")));
+        let mut ada = student_plan("Ada plan", Some(("Ada", "001")));
+        ada.imported_from = Some("fixture.pdf".into());
         let bob = student_plan("Bob plan", Some(("Bob", "002")));
         let folder_only = student_plan("Folder only", None);
         let local = UserData {
@@ -654,6 +780,7 @@ mod tests {
         };
         assert_eq!(find(&ada.id).student_name.as_deref(), Some("Ada"));
         assert_eq!(find(&ada.id).student_id.as_deref(), Some("001"));
+        assert_eq!(find(&ada.id).imported_from.as_deref(), Some("fixture.pdf"));
         assert_eq!(find(&bob.id).student_name.as_deref(), Some("Bob"));
         assert_eq!(find(&bob.id).student_id.as_deref(), Some("002"));
         assert_eq!(find(&folder_only.id).student_name, None);
@@ -663,13 +790,12 @@ mod tests {
     #[test]
     fn folder_import_keeps_folder_student_info_when_local_has_none() {
         let mut plan = student_plan("Plan", Some(("Folder", "F-1")));
-        let folder = export_json(
-            &UserData {
-                degree_plans: vec![plan.clone()],
-                ..UserData::default()
-            },
-            true,
-        );
+        // Older copies could include these fields.
+        let folder = serde_json::to_string(&UserData {
+            degree_plans: vec![plan.clone()],
+            ..UserData::default()
+        })
+        .unwrap();
         plan.student_name = None;
         plan.student_id = None;
         let local = UserData {

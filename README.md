@@ -26,7 +26,17 @@ An instructor address is kept only when its domain is exactly `northeastern.edu`
 
 The app does not create an account or collect analytics or tracking data. It saves schedules, degree plans and the watchlist locally. If you enable folder sync, it also writes a copy to the folder you choose.
 
-The app processes degree-audit PDFs locally. It keeps any imported student name and ID fields in the local plan file and omits them from the synced copy. PDF and JSON exports omit those fields unless you turn on "Include student name and ID in exports". The local MCP server does not return them.
+The app processes degree-audit PDFs locally. Imported student name and ID fields stay in the local plan file. PDF and JSON exports, folder sync and MCP responses omit those fields. JSON exports and sync copies also omit the imported filename and sync folder path. Keep personal details out of plan names and other free text.
+
+### Folder sync
+
+In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy. The app checks for a newer copy at launch. A sync error means the folder copy was not updated.
+
+Flatpak uses the desktop folder picker. If the sandbox cannot write to the selected folder, grant access only to that folder, restart the app and select it again. For example, for an existing `TermOrganizeSync` folder in your home directory, run
+
+```bash
+flatpak override --user --filesystem="$HOME/TermOrganizeSync" io.github.alexmchadwick.term_organize_linux.TermOrganize
+```
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
@@ -63,7 +73,7 @@ Shortcuts:
 | Ctrl+N | New schedule |
 | Shift+Ctrl+N | New degree plan |
 | Ctrl+O | Import a degree-plan PDF |
-| Ctrl+E | Export the local user file as JSON |
+| Ctrl+E | Export a redacted JSON copy of the local user file |
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
 | Ctrl+, | Settings |

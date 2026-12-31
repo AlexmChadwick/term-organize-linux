@@ -3930,9 +3930,8 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let Some(plan) = state.data.degree_plans.iter().find(|p| p.id == id) else {
             return;
         };
-        let include = state.data.preferences.include_student_in_export;
         (
-            degree_format::pdf(plan, degree_format::now_unix(), include),
+            degree_format::pdf(plan, degree_format::now_unix(), false),
             format!("{}.pdf", plan.name),
         )
     };
@@ -3943,10 +3942,7 @@ fn export_user(shell: &Rc<RefCell<Shell>>) {
     let text = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        store::export_json(
-            &state.data,
-            state.data.preferences.include_student_in_export,
-        )
+        store::export_json(&state.data, false)
     };
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
@@ -4396,6 +4392,7 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
 
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
+    window.set_application(shell.borrow().window.application().as_ref());
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
     let page = adw::PreferencesPage::new();
@@ -4509,40 +4506,25 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
-    let include = adw::SwitchRow::new();
-    include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
-    include.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .include_student_in_export,
+    data_group.set_description(Some(
+        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync writes your current plans there.",
+    ));
+    let prefs = shell.borrow().state.borrow().data.preferences.clone();
+    let path_row = adw::ActionRow::new();
+    path_row.set_title("Choose sync folder");
+    path_row.set_use_markup(false);
+    path_row.set_subtitle(
+        prefs
+            .folder_sync_path
+            .as_deref()
+            .unwrap_or("No folder selected"),
     );
-    include.connect_active_notify({
-        let shell = shell.clone();
-        move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.include_student_in_export = row.is_active();
-            persist(&mut state);
-        }
-    });
-    data_group.add(&include);
+    path_row.set_activatable(true);
+    path_row.add_suffix(&gtk::Image::from_icon_name("folder-open-symbolic"));
     let sync_on = adw::SwitchRow::new();
     sync_on.set_title("Sync with a folder");
-    sync_on.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_enabled,
-    );
+    sync_on.set_sensitive(prefs.folder_sync_path.is_some());
+    sync_on.set_active(prefs.folder_sync_enabled && prefs.folder_sync_path.is_some());
     sync_on.connect_active_notify({
         let shell = shell.clone();
         move |row| {
@@ -4552,32 +4534,44 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             persist(&mut state);
         }
     });
-    data_group.add(&sync_on);
-    let path_row = adw::EntryRow::new();
-    path_row.set_title("Folder");
-    path_row.set_text(
-        &shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_path
-            .clone()
-            .unwrap_or_default(),
-    );
-    path_row.connect_changed({
+    path_row.connect_activated({
+        let window = window.downgrade();
         let shell = shell.clone();
+        let sync_on = sync_on.clone();
         move |row| {
-            let text = row.text().trim().to_string();
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_path =
-                if text.is_empty() { None } else { Some(text) };
-            persist(&mut state);
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose sync folder")
+                .accept_label("Select")
+                .build();
+            let row = row.clone();
+            let shell = shell.clone();
+            let sync_on = sync_on.clone();
+            dialog.select_folder(Some(&window), None::<&gio::Cancellable>, move |result| {
+                match selected_folder(result) {
+                    Ok(Some(path)) => {
+                        row.set_subtitle(&path);
+                        sync_on.set_sensitive(true);
+                        let shell = shell.borrow();
+                        let mut state = shell.state.borrow_mut();
+                        state.data.preferences.folder_sync_path = Some(path);
+                        state.data.preferences.folder_sync_enabled = sync_on.is_active();
+                        persist(&mut state);
+                    }
+                    Ok(None) => {}
+                    Err(message) => save_error(
+                        row.root().and_downcast::<gtk::Window>().as_ref(),
+                        "Could not select folder",
+                        message,
+                    ),
+                }
+            });
         }
     });
     data_group.add(&path_row);
+    data_group.add(&sync_on);
     let export = adw::ActionRow::new();
     export.set_title("Export data");
     export.set_activatable(true);
@@ -4843,19 +4837,55 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
     });
 }
 
-fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
-        state.stamp = stamp;
-    }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
+fn selected_folder(result: Result<gio::File, glib::Error>) -> Result<Option<String>, &'static str> {
+    match result {
+        Ok(file) => file
+            .path()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .map(Some)
+            .ok_or("Select a folder with a local path."),
+        Err(e)
+            if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) =>
+        {
+            Ok(None)
         }
+        Err(_) => Err("Check folder permissions and try again."),
     }
+}
+
+fn save_error(parent: Option<&gtk::Window>, heading: &str, message: &str) {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(message));
+    dialog.add_response("ok", "OK");
+    dialog.set_close_response("ok");
+    dialog.present(parent);
+}
+
+fn sync_folder(local: &std::path::Path, data: &UserData, parent: Option<&gtk::Window>) {
+    if store::write_folder_copy(local, data).is_err() {
+        save_error(
+            parent,
+            "Folder sync failed",
+            "Changes were saved locally. Choose a writable sync folder in Settings and check the available space.",
+        );
+    }
+}
+
+fn persist(state: &mut State) {
+    let parent = gio::Application::default()
+        .and_downcast::<gtk::Application>()
+        .and_then(|app| app.active_window());
+    let local = store::data_dir();
+    let Ok((data, stamp)) = store::save_merging(&local, &state.data, &state.stamp) else {
+        save_error(
+            parent.as_ref(),
+            "Could not save changes",
+            "Check your storage and permissions. Folder sync was skipped.",
+        );
+        return;
+    };
+    state.data = data;
+    state.stamp = stamp;
+    sync_folder(&local, &state.data, parent.as_ref());
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -5564,11 +5594,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
                 .degree
                 .and_then(|id| state.data.degree_plans.iter().find(|p| p.id == id))
             {
-                lines.push(degree_format::text(
-                    plan,
-                    degree_format::now_unix(),
-                    state.data.preferences.include_student_in_export,
-                ));
+                lines.push(degree_format::text(plan, degree_format::now_unix(), false));
             }
         }
         _ => {
@@ -5647,6 +5673,44 @@ fn background_commandline(command: &[String]) -> glib::Variant {
 #[cfg(test)]
 mod portal_tests {
     use super::*;
+
+    #[test]
+    fn folder_picker_accepts_portal_paths_and_preserves_selection_on_cancel() {
+        let path = "/run/user/1000/doc/fixture/Sync & plans";
+        assert_eq!(
+            selected_folder(Ok(gio::File::for_path(path)))
+                .unwrap()
+                .as_deref(),
+            Some(path)
+        );
+        let cancel = glib::Error::new(gtk::DialogError::Dismissed, "cancelled");
+        assert_eq!(selected_folder(Err(cancel)).unwrap(), None);
+        assert!(selected_folder(Ok(gio::File::for_uri("https://example.org/folder"))).is_err());
+        let failure = glib::Error::new(gtk::DialogError::Failed, "failed");
+        assert!(selected_folder(Err(failure)).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a display"]
+    fn failed_folder_write_presents_an_error() {
+        adw::init().unwrap();
+        let window = adw::Window::new();
+        window.present();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        std::fs::create_dir_all(folder.join("user.json")).unwrap();
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        sync_folder(&dir, &data, Some(window.upcast_ref()));
+        std::fs::remove_dir_all(dir).unwrap();
+        let alert = window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .unwrap();
+        assert_eq!(alert.heading().as_deref(), Some("Folder sync failed"));
+        window.close();
+    }
 
     #[test]
     fn background_commandline_is_an_array_of_strings() {

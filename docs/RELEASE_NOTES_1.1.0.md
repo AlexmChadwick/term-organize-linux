@@ -48,6 +48,16 @@ flatpak install --user ./TermOrganize-v1.1.0-x86_64.flatpak
 flatpak run io.github.alexmchadwick.term_organize_linux.TermOrganize
 ```
 
+### Folder sync
+
+Use **Settings > Choose sync folder** to select a dedicated folder through the desktop picker. Enabling **Sync with a folder** replaces `user.json` there with the current copy. If the app reports a sync failure, check permissions and free space. Flatpak has no general home access. If needed, grant only the chosen folder, restart the app and select it again. Replace the example folder with your own.
+
+```bash
+flatpak override --user --filesystem="$HOME/TermOrganizeSync" io.github.alexmchadwick.term_organize_linux.TermOrganize
+```
+
+PDF and JSON exports and the synced copy omit student name and ID fields. The imported filename and sync folder path stay local. Remove personal information from plan names and other free text before sharing.
+
 ## AppImage
 
 GTK and libadwaita are bundled. On Ubuntu 24.04, install `libfuse2t64` for mounting and `poppler-utils` for PDF import. To run without FUSE, use `--appimage-extract-and-run`.
