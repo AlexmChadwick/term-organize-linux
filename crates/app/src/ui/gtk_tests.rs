@@ -151,6 +151,54 @@ fn course_refresh_keeps_the_current_action_in_the_detail_window() {
     detail.window.destroy();
 }
 
+fn list_selection(root: &gtk::Widget, name: &str) -> gtk::SingleSelection {
+    find_named(root, name)
+        .and_downcast::<gtk::ListView>()
+        .unwrap()
+        .model()
+        .and_downcast::<gtk::SingleSelection>()
+        .unwrap()
+}
+
+#[gtk::test]
+#[ignore = "requires X11"]
+fn replacing_course_details_keeps_watch_on_the_second_section() {
+    let shell = test_shell(UserData::default());
+    let key = CourseKey::parse("TEST 2000").unwrap();
+    gap::open_course_window(&shell, &key);
+    let window = shell.borrow().windows.borrow()[0].window.clone();
+    activate(&window);
+    let root = window.upcast_ref();
+    list_selection(root, "section-results").set_selected(1);
+    let watch = || find_named(root, "to-focus-watch-section-22222").unwrap();
+    assert!(watch().grab_focus());
+
+    replace_course_window(&shell, &key);
+    assert_eq!(list_selection(root, "section-results").selected(), 1);
+    assert!(watch().has_focus());
+    window.close();
+    close_shell(&shell);
+}
+
+#[gtk::test]
+#[ignore = "requires X11"]
+fn refreshing_search_keeps_the_course_section_and_copy_button() {
+    let shell = test_shell(UserData::default());
+    select_area(&shell, 0);
+    let window = shell.borrow().window.clone();
+    let root = window.upcast_ref();
+    list_selection(root, "course-results").set_selected(1);
+    list_selection(root, "section-results").set_selected(1);
+    let copy = || find_named(root, "to-focus-copy-22222").unwrap();
+    assert!(copy().grab_focus());
+
+    refresh(&shell);
+    assert_eq!(list_selection(root, "course-results").selected(), 1);
+    assert_eq!(list_selection(root, "section-results").selected(), 1);
+    assert!(copy().has_focus());
+    close_shell(&shell);
+}
+
 fn assert_label(widget: &impl IsA<gtk::Accessible>, expected: &std::ffi::CStr) {
     // SAFETY: GTK's variadic test helper takes a C string for Label and
     // returns either null on a match or an owned diagnostic string.
@@ -186,6 +234,25 @@ fn free_rooms_names_the_day_menu_and_both_date_widgets() {
     assert_label(&button, c"Day, Friday");
     assert_label(&date, c"Date, YYYY-MM-DD");
     assert_label(&date.delegate().unwrap(), c"Date, YYYY-MM-DD");
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn rooms_explain_the_timeline_in_both_contrast_modes() {
+    let shell = test_shell(UserData::default());
+    let page = rooms_page(&shell);
+    let legend = page
+        .first_child()
+        .unwrap()
+        .next_sibling()
+        .and_downcast::<gtk::Label>()
+        .unwrap()
+        .text();
+    assert!(legend.contains("Green shows free time"));
+    assert!(legend.contains("gray shows classes"));
+    assert!(legend.contains("past free time is dimmed"));
+    assert!(legend.contains("In high contrast, gaps show free time and solid blocks show classes"));
+    close_shell(&shell);
 }
 
 #[gtk::test]
@@ -469,10 +536,22 @@ fn test_shell(initial: UserData) -> Rc<RefCell<Shell>> {
     let (data, stamp) = store::load_stamped(&dir);
     let catalog = serde_json::from_value(serde_json::json!({
         "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
-        "courses": [], "subjects": [], "attributes": [], "campuses": [],
+        "subjects": [], "attributes": [], "campuses": [],
+        "courses": [
+            {"subject": "TEST", "number": "1000", "title": "First"},
+            {"subject": "TEST", "number": "2000", "title": "Second"}
+        ],
         "sections": [{
             "crn": "12345", "subject": "TEST", "number": "1000",
             "instructors": [{"name": "Alpha"}, {"name": "Beta"}, {"name": "Gamma"}]
+        }, {
+            "crn": "11111", "subject": "TEST", "number": "2000",
+            "instructors": [], "restrictions": [],
+            "meetings": [{"days": 2, "start": 540, "end": 600}]
+        }, {
+            "crn": "22222", "subject": "TEST", "number": "2000",
+            "instructors": [], "restrictions": [],
+            "meetings": [{"days": 4, "start": 600, "end": 660}]
         }]
     }))
     .unwrap();
@@ -487,6 +566,48 @@ fn close_shell(shell: &Rc<RefCell<Shell>>) {
     let shell = shell.borrow();
     shell.window.destroy();
     std::fs::remove_dir_all(&shell.user_dir).unwrap();
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn meeting_times_stay_open_when_comparing_generated_schedules() {
+    let mut data = UserData::default();
+    let plan = data.create_plan("Compare", "202710");
+    let key = CourseKey::parse("TEST 2000").unwrap();
+    assert!(data.add_course(key.clone(), plan.id));
+    let shell = test_shell(data);
+    let state = shell.borrow().state.clone();
+    let sections = state.borrow().index.sections_for(&key);
+    state.borrow_mut().generated = sections
+        .chunks(1)
+        .map(|section| GeneratedSchedule::from_sections(section, &Default::default()))
+        .collect();
+    select_area(&shell, 5);
+    let window = shell.borrow().window.clone();
+    let times = || {
+        find_named(window.upcast_ref(), "to-focus-meeting-times")
+            .and_downcast::<gtk::Expander>()
+            .unwrap()
+    };
+    let pick = |index| {
+        let list = find_named(window.upcast_ref(), "to-list-generated")
+            .and_downcast::<gtk::ListBox>()
+            .unwrap();
+        list.select_row(list.row_at_index(index).as_ref());
+    };
+    assert!(!times().is_expanded());
+    times().set_expanded(true);
+    pick(1);
+    assert_eq!(state.borrow().picked, 1);
+    assert!(times().is_expanded());
+    assert!(has_label(
+        times().upcast_ref(),
+        "Week view. Tuesday, 10:00 AM to 11:00 AM, TEST 2000 22222."
+    ));
+    times().set_expanded(false);
+    pick(0);
+    assert!(!times().is_expanded());
+    close_shell(&shell);
 }
 
 #[gtk::test]
@@ -788,6 +909,25 @@ fn sync_folder_preference_rolls_back_until_local_save_succeeds() {
     assert_eq!(shell.borrow().state.borrow().data, initial);
     assert_eq!(store::load_user_checked(&dir).unwrap(), initial);
     window.destroy();
+    close_shell(&shell);
+}
+
+#[gtk::test]
+#[ignore = "requires X11"]
+fn all_professors_returns_to_the_directory_after_changing_areas() {
+    let shell = test_shell(UserData::default());
+    select_area(&shell, 3);
+    gap::open_professor_window(&shell, "Beta");
+    let detail = shell.borrow().windows.borrow()[0].window.clone();
+    activate(&detail);
+    let back = gtk::prelude::RootExt::focus(&detail)
+        .and_downcast::<gtk::Button>()
+        .unwrap();
+    assert_eq!(back.label().as_deref(), Some("All professors"));
+    navigate(&shell, 5);
+    back.emit_clicked();
+    assert_eq!(shell.borrow().state.borrow().area, 3);
+    assert!(find_named(shell.borrow().content.upcast_ref(), "to-list-professors").is_some());
     close_shell(&shell);
 }
 

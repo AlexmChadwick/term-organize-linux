@@ -29,15 +29,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Desktop and assistive tools
         run: |
-          sudo mkdir -p /workspace
-          sudo touch /workspace/.native-build.lock
-          sudo chown "$USER" /workspace/.native-build.lock
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev \
             xvfb xauth xdotool scrot openbox pulseaudio at-spi2-core orca accerciser \
             speech-dispatcher-espeak-ng python3-pyatspi dbus-x11
       - name: Check keyboard traversal and speech at large text
-        shell: flock /workspace/.native-build.lock bash -e {0}
         run: |
           # Check the test targets against Ubuntu 24.04 and its GTK 4.14 API.
           cargo check --locked --workspace --all-targets
@@ -54,6 +50,7 @@ jobs:
             openbox &
             gsettings set org.gnome.desktop.interface toolkit-accessibility true
             gsettings set org.gnome.desktop.interface font-name "Sans 18"
+            /usr/bin/python3 -m doctest tests/gtk_audit.py
             /usr/bin/python3 -u tests/gtk_audit.py "$CARGO_TARGET_DIR/debug/termorganize" /tmp/gtk-views
           '
       - name: Save the synthetic desktop for visual review
@@ -63,6 +60,3 @@ jobs:
           name: gtk-high-contrast
           path: /tmp/gtk-views/*.png
           retention-days: 1
-      - name: Clean
-        if: always()
-        run: flock /workspace/.native-build.lock cargo clean -p termorganize -p termorganize-core -p term-organize-mcp

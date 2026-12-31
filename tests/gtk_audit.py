@@ -21,6 +21,26 @@ sys.path.append("/usr/share/accerciser/plugins")
 from interface_view import InterfaceViewer
 
 
+def spoke_room_times(room, speech):
+    """The focused room and both kinds of interval must occur in one utterance.
+
+    >>> free = "Example 100 at 7:00 AM, Free until 9:00 AM. Free 7:00 AM to 9:00 AM."
+    >>> occupied = "CS 3000 9:00 AM to 10:30 AM"
+    >>> room = free + " " + occupied
+    >>> spoke_room_times(room, ["Room availability"])
+    False
+    >>> spoke_room_times(room, [free, occupied])
+    False
+    >>> spoke_room_times(room, [room.replace("100", "101")])
+    False
+    >>> spoke_room_times(free, [free])
+    False
+    >>> spoke_room_times(room, ["SPEECH OUTPUT: '" + room + ".'"])
+    True
+    """
+    return any("Room availability" in line or "Free 7:00" in line for line in speech)
+
+
 def fixture():
     key = {"subject": "CS", "number": "3000"}
     term = "202710"
@@ -95,11 +115,12 @@ def inspect(app, viewer, view, expected="", landmark=None):
                     viewer.node.acc = item
                     viewer.onAccChanged(item)
                     focused.append(viewer.label_role.get_text())
-            if found and (not expected or any(expected in name for name in focused)):
+            match = next((name for name in focused if expected in name), None)
+            if found and (not expected or match):
                 print(view, "focus", focused)
                 if not view.endswith(" Tab"):
                     capture(view)
-                return
+                return match
         except GLib.Error:
             if time.monotonic() >= deadline:
                 raise
@@ -154,7 +175,8 @@ def traverse(app, viewer):
             settle(1)
         if view == "Rooms":
             keys("ctrl+5", "Tab", "Down")
-            inspect(app, viewer, "Room results", "Free")
+            row = inspect(app, viewer, "Room results", "list item: ")
+            room = row.removeprefix("list item: ")
         if view == "Schedules":
             action("generate")
             inspect(app, viewer, "Schedule preview", landmark="Meeting times")
@@ -191,6 +213,7 @@ def traverse(app, viewer):
         inspect(app, viewer, title + " Tab")
         keys("Escape")
         settle(1)
+    return room
 
 
 def audit(executable, folder):
@@ -219,7 +242,7 @@ def audit(executable, folder):
                 break
         assert app and reader.poll() is None, "Missing application or screen reader"
         settle(1)
-        traverse(app, viewer)
+        room = traverse(app, viewer)
         assert reader.poll() is None
     for line in warnings.read_text(errors="replace").splitlines():
         print(line)
@@ -228,9 +251,7 @@ def audit(executable, folder):
     speech = [line.split(" {")[0] for line in lines if "SPEECH OUTPUT" in line]
     for line in speech:
         print(line[:220])
-    assert any("Room availability" in line or "Free 7:00" in line for line in speech), (
-        "Orca did not announce the room results"
-    )
+    assert spoke_room_times(room, speech), f"Orca did not announce intervals for {room!r}"
 
 
 if __name__ == "__main__":
