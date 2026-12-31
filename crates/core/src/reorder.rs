@@ -54,11 +54,23 @@ struct Candidate {
     rank: Rank,
 }
 
+/// A single check covers the same terms for all its courses. A plan can also
+/// have courses checked at different times, with different terms available.
+pub trait History {
+    fn for_course(&self, key: &CourseKey) -> &OfferingHistory;
+}
+
+impl History for OfferingHistory {
+    fn for_course(&self, _key: &CourseKey) -> &OfferingHistory {
+        self
+    }
+}
+
 pub fn suggestions(
     plan: &DegreePlan,
     term_id: Uuid,
     blocking: &[CourseKey],
-    history: &OfferingHistory,
+    history: &dyn History,
     prerequisites: impl Fn(&CourseKey) -> Option<Option<Requisite>>,
     equivalences: &CourseEquivalences,
     max_credits: f64,
@@ -206,7 +218,7 @@ fn check(
 struct Engine<'a> {
     plan: DegreePlan,
     origin: usize,
-    history: &'a OfferingHistory,
+    history: &'a dyn History,
     requirements: HashMap<CourseKey, Need>,
     equivalences: CourseEquivalences,
     max_credits: f64,
@@ -245,7 +257,7 @@ impl<'a> Engine<'a> {
     }
 
     fn uncertainty(&self, key: &CourseKey, season: PlanSeason) -> Option<i32> {
-        match self.history.is_likely_offered(key, season) {
+        match self.history.for_course(key).is_likely_offered(key, season) {
             Some(false) => None,
             Some(true) => Some(0),
             None => Some(1),
@@ -253,7 +265,7 @@ impl<'a> Engine<'a> {
     }
 
     fn offering_reason(&self, key: &CourseKey, season: PlanSeason, named: bool) -> String {
-        let text = self.history.summary_in(key, season);
+        let text = self.history.for_course(key).summary_in(key, season);
         if named {
             format!("{key}: {}", lower_first(&text))
         } else {

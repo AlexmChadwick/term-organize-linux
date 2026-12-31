@@ -13,7 +13,7 @@ use termorganize_core::outline::{
     GroupKind, ItemKind, PathContent, RequisiteItem, RequisiteLayout, RequisitePart,
 };
 use termorganize_core::petition::CourseNumberChoice;
-use termorganize_core::reorder;
+use termorganize_core::reorder::{self, History};
 use termorganize_core::suggestions;
 
 struct LocalTerms {
@@ -289,7 +289,7 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.index = index;
         state.generated.clear();
         state.course = None;
-        state.offering = OfferingHistory::empty();
+        state.offering.clear();
         state.course_notes.clear();
         state.attribute_lookups.clear();
         state.retry_attributes.clear();
@@ -383,6 +383,10 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                         if live {
                             state.attribute_lookups.remove(&key);
                             state.degree_work = DegreeWork::default();
+                            // The canceled reader cannot fill its pending entries.
+                            for plan in state.offering.values_mut() {
+                                plan.courses.retain(|_, batch| batch.checked_keys.is_some());
+                            }
                         }
                         state.generated.clear();
                         state.picked = 0;
@@ -1180,7 +1184,8 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
     let Some(plan) = active_plan(&state) else {
         return vec![];
     };
-    let history = &state.offering;
+    let empty = PlanHistory::default();
+    let history = state.offering.get(&plan.id).unwrap_or(&empty);
     let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
         &CourseEquivalences::from_declarations(&plan.course_equivalences),
     );
@@ -1190,11 +1195,11 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
         let mut blocking = Vec::new();
         for course in &term.courses {
             let detail = match &course.key {
-                Some(key) => history.summary(key),
+                Some(key) => history.for_course(key).summary(key),
                 None => String::new(),
             };
             if let Some(key) = &course.key {
-                if history.is_likely_offered(key, term.season) == Some(false) {
+                if history.for_course(key).is_likely_offered(key, term.season) == Some(false) {
                     blocking.push(key.clone());
                 }
             }
@@ -1264,6 +1269,47 @@ fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
     views
 }
 
+/// Each course points to the batch that checked it. Combining the terms and
+/// keys of unrelated batches would count unchecked terms as negative answers.
+#[derive(Default)]
+pub(super) struct PlanHistory {
+    courses: HashMap<CourseKey, Rc<OfferingHistory>>,
+    unknown: Rc<OfferingHistory>,
+}
+
+impl History for PlanHistory {
+    fn for_course(&self, key: &CourseKey) -> &OfferingHistory {
+        self.courses.get(key).unwrap_or(&self.unknown)
+    }
+}
+
+impl PlanHistory {
+    fn request(&mut self, mut keys: Vec<CourseKey>) -> Vec<CourseKey> {
+        keys.retain(|key| {
+            // Remember attempts even if no schedules are available.
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.courses.entry(key.clone())
+            {
+                entry.insert(self.unknown.clone());
+                true
+            } else {
+                false
+            }
+        });
+        keys
+    }
+
+    fn record(&mut self, history: OfferingHistory) {
+        let history = Rc::new(history);
+        for key in history.checked_keys.iter().flatten() {
+            // An older-term check may have finished before the local read.
+            if self.for_course(key).checked_terms.len() <= history.checked_terms.len() {
+                self.courses.insert(key.clone(), history.clone());
+            }
+        }
+    }
+}
+
 /// Degree lookups in flight for the open catalog. Replacing this value drops
 /// their replies and cancels any that are still waiting for Banner.
 #[derive(Default)]
@@ -1271,7 +1317,6 @@ pub(super) struct DegreeWork {
     token: Arc<()>,
     /// A worker is reading schedules. Courses added meanwhile wait for it.
     pub(super) reading: bool,
-    history_requested: bool,
     pub(super) requested: HashSet<CourseKey>,
 }
 
@@ -1298,7 +1343,7 @@ impl Default for DegreeSources {
 
 #[derive(Default)]
 struct DegreeReply {
-    history: Option<OfferingHistory>,
+    history: Option<(Uuid, OfferingHistory)>,
     answers: HashMap<CourseKey, AttributeLookup>,
     done: bool,
 }
@@ -1311,20 +1356,17 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
     if state.degree_work.reading {
         return;
     }
-    let history_keys =
-        if state.offering.checked_terms.is_empty() && !state.degree_work.history_requested {
-            active_degree_id(&state)
-                .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
-                .map(plan_keys)
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
+    let history_request = active_plan(&state)
+        .map(|plan| (plan.id, plan_keys(plan)))
+        .and_then(|(id, keys)| {
+            let unchecked = state.offering.entry(id).or_default().request(keys);
+            (!unchecked.is_empty()).then_some((id, unchecked))
+        });
     let keys: Vec<_> = loading
         .difference(&state.degree_work.requested)
         .cloned()
         .collect();
-    if history_keys.is_empty() && keys.is_empty() {
+    if history_request.is_none() && keys.is_empty() {
         return;
     }
     let retry: Vec<_> = keys
@@ -1333,7 +1375,6 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
         .cloned()
         .collect();
     state.degree_work.reading = true;
-    state.degree_work.history_requested |= !history_keys.is_empty();
     state.degree_work.requested.extend(keys.iter().cloned());
     let token = Arc::downgrade(&state.degree_work.token);
     let selected = state.index.clone();
@@ -1347,8 +1388,7 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
         let token = token.clone();
         move || {
             let indexes = read_indexes(&selected);
-            let history =
-                (!history_keys.is_empty()).then(|| local_history(&indexes, &history_keys));
+            let history = history_request.map(|(id, keys)| (id, local_history(&indexes, &keys)));
             let mut answers = repo.local_answers(&keys, &indexes);
             answers
                 .retain(|key, answer| *answer != AttributeLookup::NotFound || !retry.contains(key));
@@ -1406,11 +1446,10 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
             if std::mem::take(&mut reading) {
                 state.degree_work.reading = false;
             }
-            // A finished older-term check has more history than this.
-            if let Some(history) = reply.history {
-                if state.offering.checked_terms.is_empty() {
-                    state.offering = history;
-                    history_changed = true;
+            if let Some((id, history)) = reply.history {
+                if let Some(plan) = state.offering.get_mut(&id) {
+                    plan.record(history);
+                    history_changed = active_degree_id(&state) == Some(id);
                 }
             }
             let mut answers = reply.answers;
@@ -1499,7 +1538,11 @@ impl OlderTermsRequest {
         {
             return false;
         }
-        state.offering = history;
+        state
+            .offering
+            .entry(self.plan_id)
+            .or_default()
+            .record(history);
         state.retry_unresolved(&self.retry);
         state.course_notes.extend(notes);
         true
@@ -2985,6 +3028,39 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_batch_preserves_older_checks_only_for_the_courses_they_covered() {
+        let a = CourseKey::parse("CS 4535").unwrap();
+        let b = CourseKey::parse("CS 4700").unwrap();
+        let mut plan = PlanHistory::default();
+        assert_eq!(plan.request(vec![a.clone()]), [a.clone()]);
+        plan.record(OfferingHistory {
+            checked_terms: vec!["202710".into(), "202630".into()],
+            checked_keys: Some([a.clone()].into()),
+            offered: [(a.clone(), ["202630".into()].into())].into(),
+        });
+        // A slower local reply and a later edit must keep the spring answer.
+        plan.record(OfferingHistory {
+            checked_terms: vec!["202710".into()],
+            checked_keys: Some([a.clone()].into()),
+            ..OfferingHistory::empty()
+        });
+        assert_eq!(plan.request(vec![a.clone(), b.clone()]), [b.clone()]);
+        plan.record(OfferingHistory {
+            checked_terms: vec!["202710".into()],
+            checked_keys: Some([b.clone()].into()),
+            offered: [(b.clone(), ["202710".into()].into())].into(),
+        });
+        assert_eq!(plan.for_course(&a).summary(&a), "Last offered Spring 2026");
+        assert_eq!(plan.for_course(&b).summary(&b), "Last offered Fall 2026");
+        assert_eq!(
+            plan.for_course(&b)
+                .is_likely_offered(&b, PlanSeason::Spring),
+            None
+        );
+        assert!(plan.request(vec![a, b]).is_empty());
+    }
 
     #[test]
     fn lost_worker_reply_ends_loading_and_allows_retry() {

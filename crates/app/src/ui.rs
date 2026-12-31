@@ -17,7 +17,6 @@ use termorganize_core::links::AppLink;
 use termorganize_core::model::*;
 use termorganize_core::nl;
 use termorganize_core::nupath::{AttributeLookup, AttributeRepository};
-use termorganize_core::offering::OfferingHistory;
 use termorganize_core::petition::{self, DegreePetitionQuestion};
 use termorganize_core::planlogic::{self, PrereqStatus};
 use termorganize_core::professors;
@@ -67,7 +66,7 @@ struct State {
     room_date: String,
     requirements: HashMap<Uuid, ProgramRequirements>,
     catalog_path: String,
-    offering: OfferingHistory,
+    offering: HashMap<Uuid, gap::PlanHistory>,
     course_notes: HashMap<CourseKey, CourseInfo>,
     attribute_lookups: HashMap<CourseKey, AttributeLookup>,
     retry_attributes: HashSet<CourseKey>,
@@ -253,7 +252,7 @@ fn initial_state(
         room_date: "2026-09-16".into(),
         requirements: HashMap::new(),
         catalog_path: termorganize_core::banner::DEFAULT_CATALOG_PATH.into(),
-        offering: OfferingHistory::empty(),
+        offering: HashMap::new(),
         course_notes: HashMap::new(),
         attribute_lookups: HashMap::new(),
         retry_attributes: HashSet::new(),
@@ -4008,6 +4007,7 @@ fn delete_degree_plan_ui(shell: &Rc<RefCell<Shell>>, id: Uuid) {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         state.data.delete_degree_plan(id);
+        state.offering.remove(&id);
         if state.degree == Some(id) {
             state.degree = state.data.degree_plans.first().map(|plan| plan.id);
         }
@@ -5936,6 +5936,8 @@ mod degree_tests {
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Instant;
     use termorganize_core::nupath::AttributeSource;
+    use termorganize_core::offering::OfferingHistory;
+    use termorganize_core::reorder::History;
 
     fn practicum_index(term: &str, codes: &[&str]) -> CatalogIndex {
         course_index(term, "4535", codes)
@@ -6572,7 +6574,12 @@ mod degree_tests {
             page.answer(&key) == Some(AttributeLookup::Failed)
         });
         let request = gap::OlderTermsRequest::new(&page.state.borrow()).unwrap();
-        let old = page.state.borrow().offering.clone();
+        let old = {
+            let state = page.state.borrow();
+            state.offering[&state.data.degree_plans[0].id]
+                .for_course(local.key.as_ref().unwrap())
+                .clone()
+        };
         let stale = CourseInfo::new(key.clone(), "Old details", "202710", 0.0);
 
         gap::install_index(&page.shell, practicum_index("202730", &[]));
