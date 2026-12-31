@@ -1054,6 +1054,58 @@ mod tests {
         }
     }
 
+    fn archived_audit() -> ProgramRequirements {
+        file_rules(
+            2026,
+            "Imported program",
+            "archive/2023-2024/undergraduate/example/",
+        )
+    }
+
+    #[test]
+    fn archived_audit_preselects_its_program_over_an_audit_code_suggestion() {
+        let plan = DegreePlan {
+            program: Some("OTHER-MS".into()),
+            ..Default::default()
+        };
+        let previous = previous_program(&plan, Some(&legacy(archived_audit())));
+        let example = CatalogProgram {
+            title: "Example, BS".into(),
+            path: "undergraduate/example/".into(),
+        };
+        let other = CatalogProgram {
+            title: "Other, MS".into(),
+            path: "graduate/other/".into(),
+        };
+        let choices = ProgramChoices::new(
+            vec![example.clone(), other],
+            plan.program.as_deref(),
+            previous.as_ref(),
+        );
+        assert_eq!(choices.suggested, 1);
+        assert_eq!(choices.programs[choices.selected.unwrap()], example);
+    }
+
+    #[test]
+    fn archived_audit_matches_only_the_same_program_in_another_year() {
+        let dir = std::env::temp_dir().join(format!("archived-{}", Uuid::new_v4()));
+        let mut plan = DegreePlan {
+            catalog_year: Some(2024),
+            catalog_program_path: Some("undergraduate/example/".into()),
+            ..Default::default()
+        };
+        let old = archived_audit();
+        let path = legacy_path(&dir, plan.id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let repo = ProgramCatalog::new(&dir, now_secs());
+        let found = saved_for(&dir, &repo, &plan);
+        plan.catalog_program_path = Some("undergraduate/other/".into());
+        assert_eq!(saved_for(&dir, &repo, &plan), None);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(found, Some(legacy(old)));
+    }
+
     #[test]
     fn plan_program_matches_by_title_after_a_move_even_with_other_rules_loaded() {
         let plan = DegreePlan {
@@ -1390,11 +1442,18 @@ mod tests {
         let mut data = UserData::default();
         let id = data.add_degree_plan(DegreePlan {
             completed: vec![DegreePlanCourse::other("CS 1", "Example", 96.0)],
+            substitutions: vec![RequirementSubstitution {
+                id: Uuid::new_v4(),
+                rule_id: "example".into(),
+                rule_title: "Example".into(),
+                change: SubstitutionChange::Waive,
+                note: String::new(),
+                approved_on: None,
+                created_at: None,
+            }],
             ..Default::default()
         });
-        // Only an old per-plan file exists, stamped with the year the previous
-        // release hardcoded for every download.
-        let legacy = file_rules(2026, "Imported program", "/undergraduate/example/");
+        let legacy = archived_audit();
         let path = legacy_path(&dir, id);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -1441,14 +1500,15 @@ mod tests {
             repo.clone(),
             |_, _| -> Result<(), String> { Ok(()) },
         );
-        // The legacy file's year was never chosen, so the dialog preselects
-        // the year suggested by the 96 completed credits instead of 2026.
+        // The 96 completed credits determine the year. The archive path
+        // identifies the program even though the old file was stamped 2026.
         wait_for(|| !form.years.borrow().is_empty());
         assert_eq!(form.year(), CatalogYear::new(2022));
         assert_eq!(form.message.accessible_role(), gtk::AccessibleRole::Status);
         wait_for(|| form.save.is_sensitive());
         assert_eq!(form.program.selected(), 1);
         assert_eq!(form.programs.borrow()[0].path, "undergraduate/example/");
+        assert!(form.warning.is_visible());
 
         // A title far longer than the dialog design must not widen it.
         let index = form
