@@ -1484,6 +1484,19 @@ mod tests {
     }
 
     #[test]
+    fn address_cleanup_leaves_unrelated_domain_fragments_separate() {
+        let fields = private_fields(&[]);
+        let plans = [
+            "Plan x@neu .edu drop@outside.test",
+            "Plan x@bad .test drop@outside.test",
+        ];
+        assert_eq!(
+            plans.map(|text| plan_text(&fields, text)),
+            ["Plan x@neu .edu ", "Plan x@bad .test "]
+        );
+    }
+
+    #[test]
     fn address_cleanup_and_name_matching_cannot_undo_each_other() {
         let plans = named("Jane Doe");
         let fields = private_fields(&plans);
@@ -1491,7 +1504,6 @@ mod tests {
             ("Jane contact@outside.test Doe", "[redacted]"),
             ("Jane  Doe contact@outside.test", "[redacted] "),
             ("Jane Doe@outside.test", "[redacted]"),
-            ("Plan x@bad .test drop@outside.test", "Plan "),
         ] {
             assert_eq!(plan_text(&fields, stored), shown, "{stored}");
         }

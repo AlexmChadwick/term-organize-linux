@@ -350,6 +350,16 @@ mod tests {
     }
 
     #[test]
+    fn only_tidy_punctuation_at_removed_addresses() {
+        let mut value = serde_json::json!({
+            "note": "Keep . , ; : send drop@outside.test, then other@outside.test. Keep . , ; :"
+        });
+        let scan = redact_json_emails(&mut value);
+        assert_eq!(value["note"], "Keep . , ; : send, then. Keep . , ; :");
+        assert_eq!(scan.removed_by_domain.get("outside.test"), Some(&2));
+    }
+
+    #[test]
     fn quoted_locals_are_removed_as_one_address_without_exposing_inner_text() {
         let quoted = r#""test alias"@outside.test"#;
         let escaped = r#""a \"quoted\" alias, inner@neu.edu"@second.test"#;
