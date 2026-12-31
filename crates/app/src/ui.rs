@@ -230,7 +230,18 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             stamp = next;
         }
     }
-    pull_folder(&mut data);
+    let shell = build_shell(app, index, data, stamp, user_dir);
+    show_shell(app, shell, open, smoke);
+}
+
+fn build_shell(
+    app: &adw::Application,
+    index: CatalogIndex,
+    mut data: UserData,
+    mut stamp: store::FileStamp,
+    user_dir: PathBuf,
+) -> Rc<RefCell<Shell>> {
+    pull_folder(&mut data, stamp.mtime);
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -240,17 +251,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         }
     }
     apply_scheme(&data.preferences);
-    let shell = build_shell(app, index, data, stamp, user_dir);
-    show_shell(app, shell, open, smoke);
-}
 
-fn build_shell(
-    app: &adw::Application,
-    index: CatalogIndex,
-    data: UserData,
-    stamp: store::FileStamp,
-    user_dir: PathBuf,
-) -> Rc<RefCell<Shell>> {
     let term_name = index.catalog.term.name();
     let state = Rc::new(RefCell::new(State {
         index,
@@ -5201,7 +5202,7 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
     refresh(shell);
 }
 
-fn pull_folder(data: &mut UserData) {
+fn pull_folder(data: &mut UserData, local_time: Option<std::time::SystemTime>) {
     if !data.preferences.folder_sync_enabled {
         return;
     }
@@ -5209,9 +5210,7 @@ fn pull_folder(data: &mut UserData) {
         return;
     };
     let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
     let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
     if store::should_pull_folder(remote_time, local_time) {
         if let Ok(text) = std::fs::read_to_string(remote) {
             let imported = store::import_folder_json(&text, data);

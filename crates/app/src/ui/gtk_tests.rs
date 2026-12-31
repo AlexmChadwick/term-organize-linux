@@ -218,6 +218,77 @@ fn unrelated_json_leaves_populated_plans_and_file_untouched() {
     close_shell(&shell);
 }
 
+#[gtk::test]
+#[ignore = "requires a display"]
+fn import_discards_generated_sections_only_after_saving_the_new_plan() {
+    let mut local = UserData::default();
+    let old = local.create_plan("Original", "202710");
+    assert!(local.add_course(CourseKey::parse("TEST 1000").unwrap(), old.id));
+    let shell = test_shell(local);
+    let state = shell.borrow().state.clone();
+    let mut section = state.borrow().index.catalog.sections[0].clone();
+    let first = GeneratedSchedule::from_sections(&[section.clone()], &Default::default());
+    section.crn = "54321".into();
+    let second = GeneratedSchedule::from_sections(&[section], &Default::default());
+    state.borrow_mut().generated = vec![first, second];
+    state.borrow_mut().picked = 1;
+
+    let mut backup = UserData::default();
+    let new = backup.create_plan("Imported", "202710");
+    assert!(backup.add_course(CourseKey::parse("TEST 2000").unwrap(), new.id));
+    let obstacle = shell.borrow().user_dir.join("user.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    apply_backup(&shell, Some(backup.clone()));
+    let original = schedule_snapshot(&shell);
+    assert_eq!(original.plan.unwrap().id, old.id);
+    assert_eq!(original.generated.len(), 2);
+    assert_eq!(state.borrow().picked, 1);
+    assert_eq!(original.generated[1].crns, "54321");
+
+    std::fs::remove_dir(obstacle).unwrap();
+    apply_backup(&shell, Some(backup));
+    let imported = schedule_snapshot(&shell);
+    assert_eq!(imported.plan.unwrap().id, new.id);
+    let clipboard = shell.borrow().window.clipboard();
+    clipboard.set_text("Keep this text");
+    let before = clipboard.content().unwrap();
+    copy_crns(&shell);
+    assert!(imported.generated.is_empty());
+    assert_eq!(state.borrow().picked, 0);
+    assert_eq!(clipboard.content().as_ref(), Some(&before));
+    close_shell(&shell);
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn rejected_newer_folder_copy_survives_a_local_save() {
+    let folder = std::env::temp_dir().join(format!("termorganize-sync-{}", Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("user.json");
+    let mut future = serde_json::to_value(UserData::default()).unwrap();
+    future["version"] = (USER_FILE_VERSION + 1).into();
+    let bytes = serde_json::to_vec(&future).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    let mut local = UserData::default();
+    let plan = local.create_plan("Keep locally", "202710");
+    local.preferences.folder_sync_enabled = true;
+    local.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+    let shell = test_shell(local);
+    let warned = !shell.borrow().notices.borrow().is_empty();
+    remember_recent(&shell, &CourseKey::parse("TEST 1000").unwrap());
+    let saved = store::load_user_checked(&shell.borrow().user_dir).unwrap();
+    assert_eq!(saved.plans[0].id, plan.id);
+    assert_eq!(saved.recents.len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(warned, "expected a startup warning about the sync copy");
+    close_shell(&shell);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 fn preference(widget: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> {
     if let Some(row) = widget.downcast_ref::<adw::PreferencesRow>() {
         if row.title() == title {
@@ -232,6 +303,25 @@ fn preference(widget: &gtk::Widget, title: &str) -> Option<adw::PreferencesRow> 
         child = current.next_sibling();
     }
     None
+}
+
+#[gtk::test]
+#[ignore = "requires a display"]
+fn import_returns_focus_to_the_rebuilt_import_row() {
+    let shell = test_shell(UserData::default());
+    open_settings(&shell);
+    let window = shell.borrow().preferences.upgrade().unwrap();
+    activate(&window);
+    let row = |title| preference(window.visible_page().unwrap().upcast_ref(), title).unwrap();
+    assert!(row("Color scheme").has_focus());
+    let original = row("Import data");
+    assert!(original.grab_focus());
+    apply_backup(&shell, Some(UserData::default()));
+    let rebuilt = row("Import data");
+    assert_ne!(original, rebuilt);
+    assert!(rebuilt.has_focus());
+    window.destroy();
+    close_shell(&shell);
 }
 
 #[gtk::test]
