@@ -211,7 +211,11 @@ fn install_actions(app: &adw::Application) {
     app.set_menubar(Some(&menu));
 }
 
-fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
+fn present(
+    app: &adw::Application,
+    open: Option<String>,
+    smoke: bool,
+) -> Option<Rc<RefCell<Shell>>> {
     let Some(index) = load_index() else {
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -227,7 +231,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         label.set_margin_end(24);
         window.set_content(Some(&label));
         window.present();
-        return;
+        return None;
     };
     let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
     if data.preferences.selected_term_code.is_none() {
@@ -479,6 +483,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
         });
     }
+    Some(shell)
 }
 
 fn fill(widget: &impl IsA<gtk::Widget>) {
@@ -5694,16 +5699,8 @@ mod folder_sync_tests {
     use super::*;
 
     #[gtk::test]
-    #[ignore = "run under Xvfb in CI"]
-    fn startup_pause_stays_until_dismissed() {
-        adw::init().unwrap();
-        let toast = folder_paused_toast("The folder copy is invalid");
-        assert_eq!(toast.timeout(), 0);
-    }
-
-    #[gtk::test]
     #[ignore = "run under Xvfb with an empty TERMORGANIZE_DATA directory in CI"]
-    fn settings_shows_the_pause_for_the_selected_folder() {
+    fn startup_and_settings_show_the_pause_for_the_selected_folder() {
         adw::init().unwrap();
         let dir = PathBuf::from(std::env::var_os("TERMORGANIZE_DATA").unwrap());
         assert!(dir.read_dir().unwrap().next().is_none());
@@ -5727,7 +5724,11 @@ mod folder_sync_tests {
             .flags(gio::ApplicationFlags::NON_UNIQUE)
             .build();
         app.register(None::<&gio::Cancellable>).unwrap();
-        present(&app, None, true);
+        let shell = present(&app, None, true).unwrap();
+        let toast = shell.borrow().state.borrow().sync_toast.upgrade().unwrap();
+        assert_eq!(toast.timeout(), 0);
+        assert!(toast.title().unwrap().contains("newer version"));
+        drop(toast);
         let main = app.windows()[0]
             .clone()
             .downcast::<adw::ApplicationWindow>()
@@ -5746,17 +5747,26 @@ mod folder_sync_tests {
             .downcast::<adw::EntryRow>()
             .unwrap();
         let subtitle = || row.subtitle().unwrap_or_default();
+        let choose = |folder: &std::path::Path| {
+            path.set_text(&folder.display().to_string());
+            path.emit_by_name::<()>("apply", &[]);
+        };
         assert!(subtitle().contains("paused"));
         assert!(subtitle().contains("newer version"));
         row.set_active(false);
         assert!(!subtitle().contains("paused"));
-        path.set_text(&second.display().to_string());
+        choose(&second);
         row.set_active(true);
         assert!(subtitle().contains("plans"));
-        path.set_text(&first.display().to_string());
+        choose(&first);
         assert!(subtitle().contains("newer version"));
-        path.set_text(&dir.join("empty").display().to_string());
+        let empty = dir.join("empty");
+        path.set_text(&empty.display().to_string());
+        assert!(!empty.exists(), "typing wrote to an unapplied folder");
+        assert!(subtitle().contains("newer version"));
+        choose(&empty);
         assert!(!subtitle().contains("paused"));
+        assert!(empty.join("user.json").exists());
         settings.close();
         main.close();
     }
