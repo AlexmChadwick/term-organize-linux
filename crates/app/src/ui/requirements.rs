@@ -205,7 +205,7 @@ fn saved_for(dir: &std::path::Path, catalog: &ProgramCatalog, plan: &DegreePlan)
     if let Some(path) = path {
         let year = year.unwrap_or(rules.year);
         let wanted = program_setup::program_path(path, year)?;
-        if program_setup::program_path(&rules.program.path, year)? != wanted {
+        if program_setup::legacy_program_path(&rules.program.path)? != wanted {
             return None;
         }
     }
@@ -232,7 +232,7 @@ fn previous_program(plan: &DegreePlan, saved: Option<&Loaded>) -> Option<Catalog
         .rules;
     Some(CatalogProgram {
         title: rules.program.title.clone(),
-        path: program_setup::program_path(&rules.program.path, rules.year)?,
+        path: program_setup::legacy_program_path(&rules.program.path)?,
     })
 }
 

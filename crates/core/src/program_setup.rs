@@ -77,13 +77,25 @@ pub fn concentration<'a>(
 /// Retain the Linux path entry for programs missing from the index, scoped to the
 /// selected edition. Never treat an arbitrary file or URL as a catalog request.
 pub fn program_path(input: &str, year: CatalogYear) -> Option<String> {
+    validated_program_path(input, Some(year))
+}
+
+/// Older Linux downloads all carried the same year. Use the archive's own
+/// edition to strip its prefix without changing the plan's selected year.
+pub fn legacy_program_path(input: &str) -> Option<String> {
+    validated_program_path(input, None)
+}
+
+fn validated_program_path(input: &str, selected_year: Option<CatalogYear>) -> Option<String> {
     let input = input.trim();
     let path = input
         .strip_prefix(CatalogEditions::SITE)
         .unwrap_or(input)
         .trim_matches('/');
     let relative = if let Some(archived) = path.strip_prefix("archive/") {
-        archived.strip_prefix(&format!("{}/", year.slug()))?
+        let (edition, relative) = archived.split_once('/')?;
+        let year = selected_year.or_else(|| CatalogYear::parse(edition))?;
+        (edition == year.slug()).then_some(relative)?
     } else {
         path
     };
@@ -181,15 +193,22 @@ mod tests {
             "https://catalog.northeastern.edu/archive/2024-2025/undergraduate/example/",
         ] {
             assert_eq!(program_path(path, year).as_deref(), Some(expected));
+            assert_eq!(legacy_program_path(path).as_deref(), Some(expected));
         }
+        let archived = "archive/2023-2024/undergraduate/example/";
+        assert_eq!(program_path(archived, year), None);
+        assert_eq!(legacy_program_path(archived).as_deref(), Some(expected));
         for path in [
             "https://example.org/undergraduate/example/",
-            "archive/2023-2024/undergraduate/example/",
+            "https://example.org/archive/2023-2024/undergraduate/example/",
+            "archive/2023-2025/undergraduate/example/",
+            "archive/2023-2024/undergraduate/../invalid/",
             "undergraduate/../invalid/",
             "graduate/example/?data=1",
             "/tmp/file",
         ] {
             assert_eq!(program_path(path, year), None);
+            assert_eq!(legacy_program_path(path), None);
         }
     }
 
