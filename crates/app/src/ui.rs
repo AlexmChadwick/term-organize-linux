@@ -454,7 +454,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     }
     window.present();
     if let Some(error) = folder_error {
-        self::toast(&shell, &folder_paused_message(&error));
+        toast.add_toast(folder_paused_toast(&error));
     }
     if smoke {
         let app = app.clone();
@@ -4539,6 +4539,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     });
     data_group.add(&include);
     let sync_on = adw::SwitchRow::new();
+    sync_on.set_widget_name("folder-sync");
     sync_on.set_title("Sync with a folder");
     sync_on.set_active(
         shell
@@ -4560,6 +4561,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     });
     data_group.add(&sync_on);
     let path_row = adw::EntryRow::new();
+    path_row.set_widget_name("folder-sync-path");
     path_row.set_title("Folder");
     path_row.set_text(
         &shell
@@ -4887,10 +4889,14 @@ fn persist(state: &mut State) {
         state.stamp = stamp;
     }
     if let Some(error) = state.folder_sync.take_notice() {
-        let toast = adw::Toast::new(&folder_paused_message(&error));
+        let toast = folder_paused_toast(&error);
         toast.set_timeout(0);
         state.toasts.add_toast(toast);
     }
+}
+
+fn folder_paused_toast(error: &str) -> adw::Toast {
+    adw::Toast::new(&folder_paused_message(error))
 }
 
 fn folder_paused_message(error: &str) -> String {
@@ -5656,6 +5662,79 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod folder_sync_tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "run under Xvfb in CI"]
+    fn startup_pause_stays_until_dismissed() {
+        adw::init().unwrap();
+        let toast = folder_paused_toast("The folder copy is invalid");
+        assert_eq!(toast.timeout(), 0);
+    }
+
+    #[gtk::test]
+    #[ignore = "run under Xvfb with an empty TERMORGANIZE_DATA directory in CI"]
+    fn settings_shows_the_pause_for_the_selected_folder() {
+        adw::init().unwrap();
+        let dir = PathBuf::from(std::env::var_os("TERMORGANIZE_DATA").unwrap());
+        assert!(dir.read_dir().unwrap().next().is_none());
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("user.json"), r#"{"version":2,"plans":[]}"#).unwrap();
+        std::fs::write(
+            second.join("user.json"),
+            r#"{"plans":[null],"searchHistory":["CS"]}"#,
+        )
+        .unwrap();
+        let mut data = UserData::default();
+        data.preferences.has_completed_onboarding = true;
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(first.display().to_string());
+        store::save_user(&dir, &data).unwrap();
+
+        let app = adw::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        present(&app, None, true);
+        let main = app.windows()[0]
+            .clone()
+            .downcast::<adw::ApplicationWindow>()
+            .unwrap();
+        main.lookup_action("settings").unwrap().activate(None);
+        let settings = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|widget| widget.downcast::<adw::PreferencesWindow>().ok())
+            .unwrap();
+        let row = find_named(settings.upcast_ref(), "folder-sync")
+            .unwrap()
+            .downcast::<adw::SwitchRow>()
+            .unwrap();
+        let path = find_named(settings.upcast_ref(), "folder-sync-path")
+            .unwrap()
+            .downcast::<adw::EntryRow>()
+            .unwrap();
+        let subtitle = || row.subtitle().unwrap_or_default();
+        assert!(subtitle().contains("paused"));
+        assert!(subtitle().contains("newer version"));
+        row.set_active(false);
+        assert!(!subtitle().contains("paused"));
+        path.set_text(&second.display().to_string());
+        row.set_active(true);
+        assert!(subtitle().contains("plans"));
+        path.set_text(&first.display().to_string());
+        assert!(subtitle().contains("newer version"));
+        path.set_text(&dir.join("empty").display().to_string());
+        assert!(!subtitle().contains("paused"));
+        settings.close();
+        main.close();
+    }
 }
 
 #[cfg(test)]
