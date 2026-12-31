@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use termorganize_core::banner::{self, BannerClient};
 use termorganize_core::course_info::CourseInfo;
@@ -48,6 +49,8 @@ const AREAS: &[(&str, &str)] = &[
 
 struct State {
     index: CatalogIndex,
+    /// Replaced with the catalog, retained when only one course is refreshed.
+    catalog_token: Arc<()>,
     data: UserData,
     area: i32,
     query: String,
@@ -234,6 +237,7 @@ fn initial_state(
 ) -> State {
     State {
         index,
+        catalog_token: Arc::default(),
         data,
         area: 0,
         query: String::new(),
@@ -3117,7 +3121,7 @@ fn audit_snapshot(
     equivalences: &CourseEquivalences,
     lookups: &HashMap<CourseKey, AttributeLookup>,
 ) -> AuditSnap {
-    let keys = gap::plan_keys(plan).into_iter().collect();
+    let keys = gap::plan_keys(plan);
     let mut attributes = DegreeCourseAttributes::default();
     for key in equivalences.expand(&keys) {
         // Ask the repository even for open-term courses. A newer loaded term
@@ -5933,7 +5937,7 @@ fn background_commandline(command: &[String]) -> glib::Variant {
 mod degree_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Mutex};
     use std::time::Instant;
     use termorganize_core::nupath::AttributeSource;
     use termorganize_core::offering::OfferingHistory;

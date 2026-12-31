@@ -2,7 +2,7 @@
 //! petition questions, and the rest of the preferences survey.
 
 use super::*;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use termorganize_core::archive;
 use termorganize_core::catalog;
 use termorganize_core::course_info::{self, CourseInfoRepository};
@@ -287,6 +287,7 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.data.preferences.selected_term_code = Some(code.clone());
         planlogic::clamp_saved_credits(&mut state.data, &index.catalog.courses);
         state.index = index;
+        state.catalog_token = Arc::default();
         state.generated.clear();
         state.course = None;
         state.offering.clear();
@@ -1319,8 +1320,8 @@ impl PlanHistory {
     }
 }
 
-/// Degree lookups in flight for the open catalog. Replacing this value drops
-/// their replies and cancels any that are still waiting for Banner.
+/// Background schedule reads and attribute lookups. A live section refresh
+/// cancels these without invalidating an explicit check of older terms.
 #[derive(Default)]
 pub(super) struct DegreeWork {
     token: Arc<()>,
@@ -1366,7 +1367,7 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
         return;
     }
     let history_request = active_plan(&state)
-        .map(|plan| (plan.id, plan_keys(plan)))
+        .map(|plan| (plan.id, plan_keys(plan).into_iter().collect()))
         .and_then(|(id, keys)| {
             let unchecked = state.offering.entry(id).or_default().request(keys);
             (!unchecked.is_empty()).then_some((id, unchecked))
@@ -1487,20 +1488,12 @@ pub(super) fn load_degree_data(shell: &Rc<RefCell<Shell>>, loading: &HashSet<Cou
     });
 }
 
-pub(super) fn plan_keys(plan: &DegreePlan) -> Vec<CourseKey> {
-    let mut keys = Vec::new();
-    for course in plan
-        .completed
+pub(super) fn plan_keys(plan: &DegreePlan) -> HashSet<CourseKey> {
+    plan.completed
         .iter()
         .chain(plan.terms.iter().flat_map(|term| term.courses.iter()))
-    {
-        if let Some(key) = &course.key {
-            if !keys.contains(key) {
-                keys.push(key.clone());
-            }
-        }
-    }
-    keys
+        .filter_map(|course| course.key.clone())
+        .collect()
 }
 
 fn local_history(indexes: &[CatalogIndex], keys: &[CourseKey]) -> OfferingHistory {
@@ -1517,9 +1510,9 @@ fn local_history(indexes: &[CatalogIndex], keys: &[CourseKey]) -> OfferingHistor
 }
 
 pub(super) struct OlderTermsRequest {
-    token: std::sync::Weak<()>,
+    catalog_token: std::sync::Weak<()>,
     plan_id: Uuid,
-    keys: Vec<CourseKey>,
+    keys: HashSet<CourseKey>,
     retry: HashSet<CourseKey>,
 }
 
@@ -1527,7 +1520,7 @@ impl OlderTermsRequest {
     pub(super) fn new(state: &State) -> Option<Self> {
         let plan = active_plan(state)?;
         Some(Self {
-            token: Arc::downgrade(&state.degree_work.token),
+            catalog_token: Arc::downgrade(&state.catalog_token),
             plan_id: plan.id,
             keys: plan_keys(plan),
             retry: degree_snapshot(state).audit.retry,
@@ -1540,12 +1533,13 @@ impl OlderTermsRequest {
         history: OfferingHistory,
         notes: HashMap<CourseKey, CourseInfo>,
     ) -> Result<(), &'static str> {
-        // A catalog replacement invalidates even requests for the same plan and keys.
-        if self.token.strong_count() == 0
-            || !active_plan(state)
-                .is_some_and(|plan| plan.id == self.plan_id && plan_keys(plan) == self.keys)
+        if self.catalog_token.strong_count() == 0 {
+            return Err("The catalog changed. Check older terms again.");
+        }
+        if !active_plan(state)
+            .is_some_and(|plan| plan.id == self.plan_id && plan_keys(plan) == self.keys)
         {
-            return Err("");
+            return Err("The plan changed. Check older terms again.");
         }
         state
             .offering
@@ -1582,10 +1576,10 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
             store::data_dir().join("offering-history.json"),
             now,
         );
-        let history = offering_repo.history(&request.keys, &indexes);
-        let missing: Vec<CourseKey> = request
-            .keys
-            .iter()
+        let keys: Vec<_> = request.keys.iter().cloned().collect();
+        let history = offering_repo.history(&keys, &indexes);
+        let missing: Vec<CourseKey> = keys
+            .into_iter()
             .filter(|key| {
                 indexes.iter().all(|index| {
                     index
@@ -1593,7 +1587,6 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
                         .is_none_or(|course| !course.details_loaded)
                 })
             })
-            .cloned()
             .collect();
         let mut info_repo = CourseInfoRepository::new(
             BannerClient::default(),
