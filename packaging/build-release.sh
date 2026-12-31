@@ -104,8 +104,8 @@ test -x "$build/squashfs-root/AppRun"
 packaging/verify-install.sh "$build/squashfs-root/usr"
 # Inspect all ELF files, including plugins outside usr/lib and executables without extensions.
 python3 - "$build/squashfs-root" <<'PYTHON'
-from pathlib import Path
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -117,7 +117,9 @@ for path in Path(sys.argv[1]).rglob("*"):
     with path.open("rb") as stream:
         if stream.read(4) != b"\x7fELF":
             continue
-    info = subprocess.check_output(["readelf", "--version-info", "--wide", path], env=dict(os.environ, LC_ALL="C"))
+    info = subprocess.check_output(
+        ["readelf", "--version-info", "--wide", path], env=dict(os.environ, LC_ALL="C")
+    )
     for version in re.findall(rb"Name: GLIBC_([0-9.]+)", info):
         versions.add(tuple(map(int, version.split(b"."))))
 if not versions:

@@ -60,7 +60,7 @@ PDF and JSON exports and the synced copy omit student name and ID fields. The im
 
 ## AppImage
 
-GTK and libadwaita are bundled. On Ubuntu 24.04, install `libfuse2t64` for mounting and `poppler-utils` for PDF import. To run without FUSE, use `--appimage-extract-and-run`.
+The Ubuntu 24.04 build requires host glibc 2.39 or newer. The highest glibc version required by the extracted binaries and libraries is `GLIBC_2.39`. GTK and libadwaita are bundled. On Ubuntu 24.04, install `libfuse2t64` for mounting and `poppler-utils` for PDF import. To run without FUSE, use `--appimage-extract-and-run`.
 
 ```bash
 chmod +x TermOrganize-v1.1.0-x86_64.AppImage

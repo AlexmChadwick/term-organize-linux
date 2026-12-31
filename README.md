@@ -15,7 +15,7 @@ For now, use the [source build](#build-test-and-run). Version 1.1.0 is in prepar
 | Package | What to install |
 | --- | --- |
 | Flatpak file | Flatpak and GNOME Platform 51. The file includes the PDF importer. Flathub supplies the runtime. |
-| AppImage | GTK and libadwaita are included. Install FUSE 2 or use `--appimage-extract-and-run`. |
+| AppImage | Host glibc 2.39 or newer. GTK and libadwaita are included. Install FUSE 2 or use `--appimage-extract-and-run`. |
 | Native tarball | GTK 4.14 and libadwaita 1.5 or newer. Keep `bin` and `share` together after extraction. |
 
 The AppImage and native tarball use the host's `pdftotext` for PDF import. All three packages include the desktop app, both snapshots and license texts. Build the optional [MCP server](#local-mcp-server) separately.
@@ -28,6 +28,8 @@ The app does not create an account or collect analytics or tracking data. It sav
 
 The app processes degree-audit PDFs locally. Imported student name and ID fields stay in the local plan file. PDF and JSON exports, folder sync and MCP responses omit those fields. JSON exports and sync copies also omit the imported filename and sync folder path. Keep personal details out of plan names and other free text.
 
+Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+
 ### Folder sync
 
 In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy. The app checks for a newer copy at launch. A sync error means the folder copy was not updated.
@@ -37,8 +39,6 @@ Flatpak uses the desktop folder picker. If the sandbox cannot write to the selec
 ```bash
 flatpak override --user --filesystem="$HOME/TermOrganizeSync" io.github.alexmchadwick.term_organize_linux.TermOrganize
 ```
-
-Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
 ## What it does
 

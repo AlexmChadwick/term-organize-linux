@@ -721,7 +721,7 @@ mod tests {
         assert!(write_folder_copy(&local, &data).is_err());
         data.preferences.folder_sync_path = Some(local.to_str().unwrap().into());
         assert!(write_folder_copy(&local, &data).is_err());
-        let blocked = folder.join("file");
+        let blocked = local.join("file");
         fs::write(&blocked, b"keep").unwrap();
         data.preferences.folder_sync_path = Some(blocked.to_str().unwrap().into());
         assert!(write_folder_copy(&local, &data).is_err());
@@ -730,6 +730,7 @@ mod tests {
         data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
         fs::create_dir(folder.join("user.json")).unwrap();
         assert!(write_folder_copy(&local, &data).is_err());
+        assert!(folder.join("user.json").is_dir());
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
         fs::remove_dir_all(folder).unwrap();
         fs::remove_dir_all(local).unwrap();

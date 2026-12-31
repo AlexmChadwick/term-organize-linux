@@ -15,10 +15,11 @@ class ReleaseTests(unittest.TestCase):
     def test_shell_provider_discovery(self):
         # GNOME Shell searches system data directories, even for a user bus service.
         lines = Path("README.md").read_text().splitlines()
-        command, = [shlex.split(line) for line in lines if ".search-provider.ini " in line]
+        (command,) = [shlex.split(line) for line in lines if ".search-provider.ini " in line]
         source = Path(command[-2])
         self.assertEqual(command[:-2], ["sudo", "install", "-Dm644"])
-        self.assertEqual(Path(command[-1]), Path("/usr/local/share/gnome-shell/search-providers") / source.name)
+        directory = Path("/usr/local/share/gnome-shell/search-providers")
+        self.assertEqual(Path(command[-1]), directory / source.name)
         provider = ConfigParser()
         provider.read(source)
         section = provider["Shell Search Provider"]
@@ -27,11 +28,15 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("python3 packaging/install-user-service.py search-provider", lines)
 
     def test_appstream_date_matches_tag_in_utc(self):
-        release = ET.parse("packaging/org.termorganize.TermOrganize.metainfo.xml").find("releases/release")
+        metadata = ET.parse("packaging/org.termorganize.TermOrganize.metainfo.xml")
+        release = metadata.find("releases/release")
         date = datetime.fromisoformat(release.get("date")).replace(tzinfo=timezone.utc)
         tag = "v" + release.get("version")
         with patch.dict(os.environ, GITHUB_REF_TYPE="tag", RELEASE_TAG=tag), \
                 patch("subprocess.check_output") as timestamp:
+            timestamp.return_value = ""
+            with self.assertRaisesRegex(SystemExit, "Cannot determine the date"):
+                runpy.run_path("packaging/check-version.py")
             timestamp.return_value = str(int((date + timedelta(days=1)).timestamp()))
             with self.assertRaisesRegex(SystemExit, "AppStream date"):
                 runpy.run_path("packaging/check-version.py")
