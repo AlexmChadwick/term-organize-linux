@@ -292,6 +292,7 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
         state.attribute_lookups.clear();
+        state.retry_attributes.clear();
         state.degree_work = DegreeWork::default();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
@@ -1168,22 +1169,15 @@ struct SemesterSnap {
     suggestions: Vec<reorder::Suggestion>,
 }
 
+fn active_plan(state: &State) -> Option<&DegreePlan> {
+    let id = active_degree_id(state)?;
+    state.data.degree_plans.iter().find(|plan| plan.id == id)
+}
+
 fn semester_snapshot(shell: &Rc<RefCell<Shell>>) -> Vec<SemesterSnap> {
     let shell_ref = shell.borrow();
     let state = shell_ref.state.borrow();
-    let Some(plan_id) = state
-        .degree
-        .filter(|id| state.data.degree_plans.iter().any(|plan| plan.id == *id))
-        .or_else(|| state.data.degree_plans.first().map(|plan| plan.id))
-    else {
-        return vec![];
-    };
-    let Some(plan) = state
-        .data
-        .degree_plans
-        .iter()
-        .find(|plan| plan.id == plan_id)
-    else {
+    let Some(plan) = active_plan(&state) else {
         return vec![];
     };
     let history = &state.offering;
@@ -1475,15 +1469,18 @@ fn local_history(indexes: &[CatalogIndex], keys: &[CourseKey]) -> OfferingHistor
 }
 
 pub(super) struct OlderTermsRequest {
+    token: std::sync::Weak<()>,
+    plan_id: Uuid,
     keys: Vec<CourseKey>,
     retry: HashSet<CourseKey>,
 }
 
 impl OlderTermsRequest {
     pub(super) fn new(state: &State) -> Option<Self> {
-        let id = active_degree_id(state)?;
-        let plan = state.data.degree_plans.iter().find(|plan| plan.id == id)?;
+        let plan = active_plan(state)?;
         Some(Self {
+            token: Arc::downgrade(&state.degree_work.token),
+            plan_id: plan.id,
             keys: plan_keys(plan),
             retry: degree_snapshot(state).audit.retry,
         })
@@ -1494,10 +1491,18 @@ impl OlderTermsRequest {
         state: &mut State,
         history: OfferingHistory,
         notes: HashMap<CourseKey, CourseInfo>,
-    ) {
+    ) -> bool {
+        // A catalog replacement invalidates even requests for the same plan and keys.
+        if self.token.strong_count() == 0
+            || !active_plan(state)
+                .is_some_and(|plan| plan.id == self.plan_id && plan_keys(plan) == self.keys)
+        {
+            return false;
+        }
         state.offering = history;
         state.retry_unresolved(&self.retry);
         state.course_notes.extend(notes);
+        true
     }
 }
 
@@ -1511,8 +1516,7 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
         };
         (state.index.clone(), request)
     };
-    let keys = request.keys.clone();
-    if keys.is_empty() {
+    if request.keys.is_empty() {
         toast(shell, "Add a course before checking older terms.");
         return;
     }
@@ -1526,8 +1530,9 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
             store::data_dir().join("offering-history.json"),
             now,
         );
-        let history = offering_repo.history(&keys, &indexes);
-        let missing: Vec<CourseKey> = keys
+        let history = offering_repo.history(&request.keys, &indexes);
+        let missing: Vec<CourseKey> = request
+            .keys
             .iter()
             .filter(|key| {
                 indexes.iter().all(|index| {
@@ -1560,7 +1565,9 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
             {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
-                request.apply(&mut state, history, notes);
+                if !request.apply(&mut state, history, notes) {
+                    return glib::ControlFlow::Break;
+                }
             }
             toast(
                 &shell,

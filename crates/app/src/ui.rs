@@ -6586,7 +6586,7 @@ mod degree_tests {
         {
             let mut state = page.state.borrow_mut();
             state.course_notes.insert(key.clone(), current.clone());
-            request.apply(&mut state, old, HashMap::from([(key.clone(), stale)]));
+            assert!(!request.apply(&mut state, old, HashMap::from([(key.clone(), stale)])));
         }
         refresh_degree_data(&page.shell, true, true);
         assert_eq!(label.text(), "Last offered Spring 2027");
@@ -6596,6 +6596,52 @@ mod degree_tests {
         assert!(page.state.borrow().degree_work.requested.is_empty());
         assert_eq!(page.requests(), 2);
         page.close();
+    }
+
+    #[test]
+    fn older_terms_only_retry_for_the_requested_plan_and_courses() {
+        let key = CourseKey::parse("CS 5100").unwrap();
+        let plan = || DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(key.clone(), "", 4.0)],
+            ..DegreePlan::default()
+        };
+        let mut state = state_with_plan(plan());
+        state.data.degree_plans.push(plan());
+        state
+            .attribute_lookups
+            .insert(key.clone(), AttributeLookup::NotFound);
+        let finish = |state: &mut State, request: gap::OlderTermsRequest| {
+            let info = CourseInfo::new(key.clone(), "Older details", "202630", 1.0);
+            request.apply(
+                state,
+                OfferingHistory::empty(),
+                HashMap::from([(key.clone(), info)]),
+            )
+        };
+
+        let request = gap::OlderTermsRequest::new(&state).unwrap();
+        state.degree = Some(state.data.degree_plans[1].id);
+        assert!(!finish(&mut state, request));
+
+        state.degree = Some(state.data.degree_plans[0].id);
+        let request = gap::OlderTermsRequest::new(&state).unwrap();
+        state.data.degree_plans[0]
+            .completed
+            .push(DegreePlanCourse::catalog(
+                CourseKey::parse("CS 4535").unwrap(),
+                "",
+                4.0,
+            ));
+        assert!(!finish(&mut state, request));
+        assert!(state.course_notes.is_empty() && state.retry_attributes.is_empty());
+        assert_eq!(state.attribute_lookups[&key], AttributeLookup::NotFound);
+
+        state.data.degree_plans[0].completed.pop();
+        let request = gap::OlderTermsRequest::new(&state).unwrap();
+        assert!(finish(&mut state, request));
+        assert_eq!(state.course_notes[&key].title, "Older details");
+        assert!(!state.attribute_lookups.contains_key(&key));
+        assert!(state.retry_attributes.contains(&key));
     }
 
     #[test]
