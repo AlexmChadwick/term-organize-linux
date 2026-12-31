@@ -74,7 +74,7 @@ fn every_catalog_tool_reads_the_bundled_terms() {
     for section in sections {
         for instructor in section["instructors"].as_array().unwrap() {
             if let Some(email) = instructor["email"].as_str() {
-                assert!(is_northeastern_address(email), "{email}");
+                assert!(email.split(' ').all(is_northeastern_address));
             }
         }
     }
@@ -141,19 +141,17 @@ fn bundled_instructor_emails_stay_on_northeastern_domains() {
             let value = term_organize_mcp::present::section_json(section);
             for instructor in value["instructors"].as_array().unwrap() {
                 if let Some(email) = instructor["email"].as_str() {
-                    assert!(
-                        is_northeastern_address(email),
-                        "{} leaked {email}",
-                        section.crn
-                    );
-                    let domain = email.rsplit_once('@').unwrap().1.to_ascii_lowercase();
-                    assert!(
-                        domain == "northeastern.edu" || domain == "neu.edu",
-                        "{} leaked subdomain {email}",
-                        section.crn
-                    );
-                    assert!(!email.to_ascii_lowercase().contains("husky.neu.edu"));
-                    assert!(!email.to_ascii_lowercase().contains("ccs.neu.edu"));
+                    for address in email.split(' ') {
+                        let (local, domain) = address.split_once('@').expect("complete address");
+                        assert!(is_northeastern_address(address), "CRN {}", section.crn);
+                        assert!(!local.is_empty() && !local.contains(char::is_whitespace));
+                        assert!(
+                            domain.eq_ignore_ascii_case("northeastern.edu")
+                                || domain.eq_ignore_ascii_case("neu.edu"),
+                            "unexpected instructor domain on CRN {}",
+                            section.crn
+                        );
+                    }
                 }
             }
         }
@@ -443,6 +441,9 @@ fn read_only_hides_writes_and_annotations_match_the_spec() {
     assert!(!names.contains(&"delete_plan"));
     assert!(!names.contains(&"set_credits"));
     assert!(INSTRUCTIONS.contains("Not affiliated"));
+    assert!(INSTRUCTIONS.contains("does not return the stored student name or student ID fields"));
+    let get_plan = tool("get_plan").description.as_deref().unwrap();
+    assert!(get_plan.contains("Omits the stored student name and student ID fields."));
     assert_eq!(
         resolve_mcp_data_dir(Some(dir.as_path()), Some("/tmp/ignored")),
         dir

@@ -17,9 +17,21 @@ SHARED CONTRACT
 
 `term-organize-mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io) server. It speaks JSON-RPC 2.0 over stdin and stdout, protocol version `2025-06-18`, one JSON object per line. It does not use Content-Length framing. It reads the bundled Fall 2026 (`202710`) and Spring 2027 (`202730`) catalogs only. It can also read and update degree plans in the same `user.json` the Term Organize app loads.
 
-The server does not use the network, does not log in, and does not return student name or student ID. Those fields can sit in the file after a PDF import. They stay there for the app, and they are left out of every MCP response.
+The server does not use the network, does not log in, and does not return the stored student name or student ID fields. Those fields can sit in the file after a PDF import. They stay there for the app.
 
-Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
+Instructor addresses pass through the app's filter (`crates/core/src/email.rs`). Only the exact domains `northeastern.edu` and `neu.edu` qualify, regardless of ASCII case. Multiple qualifying addresses share one space-separated field. If none qualify, the field is omitted. The server also filters addresses in free text before creating the two copies of each tool result. It removes addresses with a quoted local part, such as `"test alias"@example.org`, even on an allowed domain.
+
+Storage errors preserve local file paths, including directory names that contain `@`. A malformed plan file produces a path and a diagnostic without quoting the file contents.
+
+The server collects nonempty student names and IDs from all plans in the same `user.json`. It replaces exact standalone matches in plan names, course titles and row labels with `[redacted]`, even on plans created by hand. Matching is case-sensitive. A letter or digit immediately before or after a value prevents a match, and overlapping occurrences are each checked. A match that runs into an address hides the whole address. Removing an address can join the words around it, so these three fields are matched again after address filtering. Stored text stays intact. Avoid putting personal information in free text or request IDs. The server cannot recognize arbitrary personal details and must return request IDs to the client.
+
+## Stdio errors
+
+The server accepts LF and CRLF, skips blank lines and discards an unfinished line at EOF. Each input line can be up to 16 MiB including the newline. A longer line is discarded through its newline and gets one invalid request error. A bad line leaves the session open for the next request.
+
+JSON-RPC errors use `-32700` for invalid JSON, `-32600` for an invalid request (including a batch), `-32601` for an unknown method and `-32602` for invalid method parameters. The reply carries the request ID when available, otherwise `null`. Only `ping` and `initialize` requests are accepted before initialization. Notifications receive no reply.
+
+For `tools/call`, pass a string `name` and an optional `arguments` object. A missing required argument or a value of the wrong type inside that object produces `invalid_argument`. The message names the top-level schema field, such as `plan_id` or `expected_revision`, without quoting the submitted value. Errors inside a list or object name the containing argument. The text block and `structuredContent` contain the same JSON for both tool errors and successes.
 
 ## Run
 
@@ -113,6 +125,8 @@ Newest term first.
 
 `term` (name or Banner code), optional `query`, `subject`, `number`, `attribute`, `limit` (default 25, at most 100), `no_prerequisites`, `no_corequisites`, and `level`.
 
+Use a season with a four-digit year or a six-digit Banner code. A different college's code cannot select a bundled catalog that happens to share its season and year.
+
 `no_prerequisites` and `no_corequisites` default to false. When one is true, a course is kept only when its details were loaded and that requisite was omitted. A course whose details were not loaded is unknown, so it stays out. An empty requisite group counts as none once the details are loaded.
 
 `level` is `all` (the default), `undergrad`, or `grad`. Undergrad is a course number below 5000. Grad is 5000 and up. It combines with the other filters, including the requisite filters.
@@ -160,6 +174,8 @@ Each course includes `cps_only`: `true` when every section has loaded restrictio
 ### check_schedule
 
 `term`, `crns` (array of CRN strings).
+
+Whitespace around CRNs is ignored. The server checks each distinct CRN once and lists unknown CRNs in first-seen order. Repeated rows on a saved plan can still trigger a duplicate warning.
 
 ```json
 {

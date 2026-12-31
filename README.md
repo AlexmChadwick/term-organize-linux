@@ -112,7 +112,7 @@ The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and openin
 
 ## Local MCP server
 
-`term-organize-mcp` speaks MCP over stdio (protocol `2025-06-18`) for the bundled Fall 2026 and Spring 2027 catalogs and for degree plans in the local user file. It does not use the network, and it does not return a student name or student ID. Tool names and JSON shapes are in [`docs/MCP.md`](docs/MCP.md).
+`term-organize-mcp` speaks MCP over stdio (protocol `2025-06-18`) for the bundled Fall 2026 and Spring 2027 catalogs and for degree plans in the local user file. It does not use the network, and it does not return the stored student name or student ID fields. Tool names and JSON shapes are in [`docs/MCP.md`](docs/MCP.md).
 
 ```bash
 cargo run -p term-organize-mcp

@@ -3,7 +3,9 @@
 //!
 //! Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.
 
-use rmcp::service::ServiceExt;
+mod stdio;
+
+use rmcp::service::{ServerInitializeError, ServiceExt};
 use std::path::PathBuf;
 use term_organize_mcp::{resolve_mcp_data_dir, TermOrganize};
 
@@ -33,10 +35,11 @@ fn main() {
 #[tokio::main]
 async fn serve(dir: PathBuf, read_only: bool) -> Result<(), String> {
     let server = TermOrganize::new(dir, read_only);
-    let running = server
-        .serve(rmcp::transport::io::stdio())
-        .await
-        .map_err(|error| error.to_string())?;
+    let running = match server.serve(stdio::Stdio::new()).await {
+        Ok(running) => running,
+        Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+        Err(_) => return Err("Could not initialize the MCP session.".into()),
+    };
     running.waiting().await.map_err(|error| error.to_string())?;
     Ok(())
 }

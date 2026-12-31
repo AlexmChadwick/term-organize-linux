@@ -22,7 +22,7 @@ pub fn is_northeastern_address(address: &str) -> bool {
         return false;
     };
     !local.is_empty()
-        && local.bytes().all(is_local_byte)
+        && local.chars().all(is_local_char)
         && domain.is_ascii()
         && (domain.eq_ignore_ascii_case("northeastern.edu")
             || domain.eq_ignore_ascii_case("neu.edu"))
@@ -46,9 +46,9 @@ pub fn addresses_in(text: &str) -> Vec<&str> {
     spans_to_addresses(text, email_spans(text, false))
 }
 
-/// Addresses in free text. One period right after an address is sentence
+/// Addresses in free text. One period or colon right after an address is
 /// punctuation, not part of the address, so it is left out of the candidate
-/// before strict validation. A second period stays and fails validation.
+/// before strict validation. A second one stays and fails validation.
 pub fn prose_addresses_in(text: &str) -> Vec<&str> {
     spans_to_addresses(text, email_spans(text, true))
 }
@@ -82,7 +82,7 @@ fn walk(value: &mut Value, scan: &mut AddressRedaction) {
                 walk(item, scan);
             }
         }
-        Value::String(text) => {
+        Value::String(text) if text.contains(AT_SIGNS) => {
             let next = redact_text(text, scan);
             if next != *text {
                 *text = next;
@@ -117,7 +117,7 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut changed = false;
-    for (start, end) in spans {
+    for (start, mut end) in spans {
         let Some(address) = text.get(start..end) else {
             continue;
         };
@@ -127,6 +127,15 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
             out.push_str(address);
         } else {
             changed = true;
+            // Trim only when the removed address touched the punctuation.
+            // Trimming elsewhere could join fragments like "x@neu .edu".
+            if text[end..].starts_with([',', '.', ';', ':']) {
+                out.truncate(out.trim_end_matches(' ').len());
+                // A second mark after a kept address would make it invalid.
+                if out.ends_with(['.', ':']) && text[end..].starts_with(['.', ':']) {
+                    end += 1;
+                }
+            }
             if let Some(domain) = domain_of(address) {
                 *scan.removed_by_domain.entry(domain).or_default() += 1;
             }
@@ -135,10 +144,15 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
     }
     out.push_str(&text[last..]);
     if changed {
-        tidy_gap(&out)
-    } else {
-        text.to_string()
+        // Keep a single space between words for the next plan name check.
+        let mut space = false;
+        out.retain(|ch| {
+            let duplicate = space && ch == ' ';
+            space = ch == ' ';
+            !duplicate
+        });
     }
+    out
 }
 
 fn note(scan: &mut AddressRedaction, address: &str) {
@@ -150,7 +164,9 @@ fn note(scan: &mut AddressRedaction, address: &str) {
 }
 
 fn domain_of(address: &str) -> Option<String> {
-    let (_, domain) = address.split_once('@')?;
+    // A quoted local part can itself contain an @.
+    let address = address.rsplit('"').next()?;
+    let (_, domain) = address.split_once(AT_SIGNS)?;
     if domain.is_empty() {
         None
     } else {
@@ -158,100 +174,84 @@ fn domain_of(address: &str) -> Option<String> {
     }
 }
 
-fn tidy_gap(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for ch in text.chars() {
-        if ch == ' ' {
-            if !space {
-                out.push(' ');
-            }
-            space = true;
-            continue;
-        }
-        if matches!(ch, ',' | '.' | ';' | ':') && out.ends_with(' ') {
-            out.pop();
-        }
-        space = false;
-        out.push(ch);
+// Recognize lookalike separators when finding text to remove. Only the
+// original ASCII @ and original ASCII domain can pass the allow check.
+const AT_SIGNS: [char; 3] = ['@', '＠', '﹫'];
+
+// A token starting with @ may follow a quoted local part split across
+// delimiters. Look back to its opening quote, respecting escaped quotes.
+fn quoted_local_start(prefix: &str) -> Option<usize> {
+    let escaped = |s: &str| s.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+    let body = prefix.strip_suffix('"')?;
+    if escaped(body) {
+        return None;
     }
-    out
+    for (index, ch) in body.rmatch_indices(['"', '\n', '\r']) {
+        if ch != "\"" {
+            break;
+        }
+        if !escaped(&body[..index]) {
+            return Some(index);
+        }
+    }
+    None
 }
 
-/// Candidates are the full run of local bytes before an `@` and the full run of
-/// non-delimiter bytes after it. The domain is never trimmed, so validation
-/// sees exactly what follows the `@`. With `prose`, a single trailing period
-/// is dropped from the candidate first.
 fn email_spans(text: &str, prose: bool) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let fullwidth_comma = "，".as_bytes();
     let mut spans = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'@' {
-            let mut start = index;
-            while start > 0
-                && is_local_byte(bytes[start - 1])
-                && !bytes[..start].ends_with(fullwidth_comma)
-            {
-                start -= 1;
-            }
-            let mut end = index + 1;
-            while end < bytes.len()
-                && !is_domain_delimiter(bytes[end])
-                && !bytes[end..].starts_with(fullwidth_comma)
-            {
-                end += 1;
-            }
-            if prose && end > index + 1 && bytes[end - 1] == b'.' {
-                end -= 1;
-            }
-            if start < index && end > index + 1 && text[index + 1..end].contains('.') {
-                spans.push((start, end));
-                index = end;
+    let mut offset = 0;
+    let mut after_quote = 0;
+    for chunk in text.split_inclusive(is_domain_delimiter) {
+        let start = offset;
+        offset += chunk.len();
+        let token = chunk.trim_end_matches(is_domain_delimiter);
+        let token = if prose {
+            token.strip_suffix(['.', ':']).unwrap_or(token)
+        } else {
+            token
+        };
+        let Some((before, domain)) = token.split_once(AT_SIGNS) else {
+            continue;
+        };
+        if !domain.contains(['.', '．', '。', '｡', '\u{2024}']) {
+            continue;
+        }
+        if before.is_empty() {
+            if let Some(open) = quoted_local_start(&text[after_quote..start]) {
+                let open = after_quote + open;
+                // Replace any address-shaped text inside the quotes with
+                // one span for the entire address.
+                while spans.last().is_some_and(|&(pos, _)| pos >= open) {
+                    spans.pop();
+                }
+                spans.push((open, start + token.len()));
+                after_quote = start;
                 continue;
             }
         }
-        index += 1;
+        // Keep the whole domain, including any second @. Taking just the last
+        // address-shaped suffix could turn a malformed field into a valid one.
+        let local = before.rsplit(|ch| !is_local_char(ch)).next().unwrap_or("");
+        if !local.is_empty() || domain.contains(AT_SIGNS) {
+            spans.push((start + before.len() - local.len(), start + token.len()));
+        }
     }
     spans
 }
 
-/// RFC 5322 atext plus dot, and any non-ASCII byte so a local part is never cut
-/// short at a UTF-8 sequence.
-fn is_local_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || byte >= 0x80
-        || matches!(
-            byte,
-            b'.' | b'!'
-                | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'/'
-                | b'='
-                | b'?'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'{'
-                | b'|'
-                | b'}'
-                | b'~'
-        )
+/// RFC 5322 atext plus dot and non-ASCII local parts.
+fn is_local_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || ".!#$%&'*+-/=?^_`{|}~".contains(ch)
+        || (!ch.is_ascii() && !is_domain_delimiter(ch) && !AT_SIGNS.contains(&ch))
 }
 
-fn is_domain_delimiter(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || byte.is_ascii_control()
+fn is_domain_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
         || matches!(
-            byte,
-            b',' | b';' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'"'
+            ch,
+            ',' | '，' | ';' | '；' | '<' | '>' | '(' | ')' | '[' | ']' | '"'
         )
 }
 
@@ -298,6 +298,29 @@ mod tests {
     }
 
     #[test]
+    fn unicode_boundaries_preserve_separate_addresses_without_folding_domains() {
+        let field = "Faculty\u{a0}first@NEU.edu\u{2003}drop@elsewhere.test；last@northeastern.edu";
+        assert_eq!(
+            retain_northeastern_addresses(field).as_deref(),
+            Some("first@NEU.edu last@northeastern.edu")
+        );
+        for invalid in [
+            "Name\u{a0}part@neu.edu",
+            "a＠example.org@neu.edu",
+            "x﹫neu.edu",
+            "a@neu．edu",
+            "x@neu.edu\u{200b}",
+            "a@elsewhere.test@neu.edu",
+        ] {
+            assert!(!is_northeastern_address(invalid));
+        }
+        let mut prose =
+            serde_json::json!({"note": "a＠example.org first@neu.edu b@neu．edu @c@example.org"});
+        redact_json_emails(&mut prose);
+        assert_eq!(prose["note"].as_str().unwrap().trim(), "first@neu.edu");
+    }
+
+    #[test]
     fn nfkc_fold_does_not_make_a_domain_eligible() {
         let address = "ada@ｎｅｕ.edu";
         assert_eq!(canonical_text(address), "ada@neu.edu");
@@ -318,6 +341,79 @@ mod tests {
         assert_eq!(scan.kept, 2);
         assert_eq!(scan.removed_by_domain.get("gmail.com"), Some(&1));
         assert_eq!(scan.removed_by_domain.get("yahoo.com"), Some(&1));
+    }
+
+    #[test]
+    fn only_tidy_punctuation_at_removed_addresses() {
+        let mut value = serde_json::json!({
+            "note": "Keep . , ; : send drop@outside.test, then other@outside.test. Keep . , ; :"
+        });
+        let scan = redact_json_emails(&mut value);
+        assert_eq!(value["note"], "Keep . , ; : send, then. Keep . , ; :");
+        assert_eq!(scan.removed_by_domain.get("outside.test"), Some(&2));
+    }
+
+    #[test]
+    fn removing_an_address_leaves_the_kept_address_before_it_intact() {
+        for (stored, shown) in [
+            ("Ask a@neu.edu. drop@outside.test.", "Ask a@neu.edu."),
+            ("Ask a@neu.edu: drop@outside.test:", "Ask a@neu.edu:"),
+            ("Ask a@neu.edu. drop@outside.test: hi", "Ask a@neu.edu. hi"),
+            ("Ask a@neu.edu: drop@outside.test. Hi", "Ask a@neu.edu: Hi"),
+            ("a@neu.edu. b@outside.test. c@outside.test.", "a@neu.edu."),
+        ] {
+            let mut value = serde_json::json!(stored);
+            redact_json_emails(&mut value);
+            assert_eq!(value, shown, "{stored}");
+            redact_json_emails(&mut value);
+            assert_eq!(value, shown, "second pass: {stored}");
+        }
+    }
+
+    #[test]
+    fn prose_treats_one_trailing_colon_as_punctuation() {
+        for (stored, shown) in [
+            ("send drop@outside.test: hi", "send: hi"),
+            ("send \"a b\"@outside.test: hi", "send: hi"),
+            (
+                "Email x@neu.edu: office hours",
+                "Email x@neu.edu: office hours",
+            ),
+            ("see x@neu.edu:: now", "see: now"),
+            ("see x@neu.edu:8080 now", "see now"),
+        ] {
+            let mut value = serde_json::json!(stored);
+            redact_json_emails(&mut value);
+            assert_eq!(value, shown, "{stored}");
+        }
+        // Email fields stay strict.
+        assert!(retain_northeastern_addresses("x@neu.edu:").is_none());
+    }
+
+    #[test]
+    fn quoted_locals_are_removed_as_one_address_without_exposing_inner_text() {
+        let quoted = r#""test alias"@outside.test"#;
+        let escaped = r#""a \"quoted\" alias, inner@neu.edu"@second.test"#;
+        let field = format!(r#""Office" {quoted}, {escaped} keep@neu.edu"#);
+        assert_eq!(addresses_in(&field), [quoted, escaped, "keep@neu.edu"]);
+        assert_eq!(
+            retain_northeastern_addresses(&field).as_deref(),
+            Some("keep@neu.edu")
+        );
+        let mut value = serde_json::json!({
+            "note": format!("Send {quoted} or {escaped} here."),
+            "other": r#"Keep "quoted words" and keep@neu.edu. Remove "x y"＠neu.edu."#
+        });
+        let scan = redact_json_emails(&mut value);
+        assert_eq!(value["note"], "Send or here.");
+        assert_eq!(
+            value["other"],
+            r#"Keep "quoted words" and keep@neu.edu. Remove."#
+        );
+        assert_eq!(scan.kept, 1);
+        assert_eq!(scan.removed_by_domain.get("outside.test"), Some(&1));
+        assert_eq!(scan.removed_by_domain.get("second.test"), Some(&1));
+        assert_eq!(scan.removed_by_domain.get("neu.edu"), Some(&1));
     }
 
     #[test]

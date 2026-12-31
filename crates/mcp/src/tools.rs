@@ -6,11 +6,13 @@ use crate::present::{course_json, section_json};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
+use termorganize_core::email::{prose_addresses_in, redact_json_emails};
 use termorganize_core::index::CatalogIndex;
 use termorganize_core::model::{
-    Course, CourseKey, DaySet, DegreePlan, DegreePlanCourse, DegreePlanTerm, PreferenceStrength,
-    ScheduleFilters, SchedulePreferences, TimeLimit,
+    Course, CourseKey, CourseSection, DaySet, DegreePlan, DegreePlanCourse, DegreePlanTerm,
+    PreferenceStrength, ScheduleFilters, SchedulePreferences, TimeLimit,
 };
 use termorganize_core::planfile::{self, PlanFileError};
 use termorganize_core::planlogic;
@@ -295,6 +297,16 @@ pub fn list_terms() -> Value {
     json!({ "terms": terms })
 }
 
+// Read-only tools can inspect the index in place, even for courses with
+// hundreds of sections. Only the schedule generator needs an owned list.
+fn listed_sections<'a>(index: &'a CatalogIndex, key: &CourseKey) -> &'a [CourseSection] {
+    index
+        .sections_by_course
+        .get(key)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 pub fn search_courses(args: SearchArgs) -> Result<Value, ToolError> {
     let (index, parsed) = index_for(&args.term)?;
     let mut filters = SearchFilters::default();
@@ -335,8 +347,8 @@ pub fn search_courses(args: SearchArgs) -> Result<Value, ToolError> {
                 continue;
             }
         }
-        let sections = index.sections_for(&result.course.key());
-        courses.push(course_json(&result.course, &sections));
+        let sections = listed_sections(index, &result.course.key());
+        courses.push(course_json(&result.course, sections));
         if courses.len() == limit {
             break;
         }
@@ -357,11 +369,10 @@ pub fn get_course(args: CourseArgs) -> Result<Value, ToolError> {
             parsed.label
         ))
     })?;
-    let listed = index.sections_for(&course.key());
-    let sections: Vec<Value> = listed.iter().map(section_json).collect();
-    let mut value = course_json(course, &listed);
+    let listed = listed_sections(index, &course.key());
+    let mut value = course_json(course, listed);
     value["term"] = json!({ "term": index.catalog.term.code, "name": parsed.label });
-    value["sections"] = json!(sections);
+    value["sections"] = Value::Array(listed.iter().map(section_json).collect());
     Ok(value)
 }
 
@@ -369,10 +380,14 @@ pub fn check_schedule(args: CheckArgs) -> Result<Value, ToolError> {
     let (index, parsed) = index_for(&args.term)?;
     let mut unknown = Vec::new();
     let mut sections = Vec::new();
-    for crn in &args.crns {
-        match index.section_crn(crn.trim()) {
+    let mut seen = HashSet::new();
+    for crn in args.crns.iter().map(|crn| crn.trim()) {
+        if !seen.insert(crn) {
+            continue;
+        }
+        match index.section_crn(crn) {
             Some(section) => sections.push(section),
-            None => unknown.push(crn.trim().to_string()),
+            None => unknown.push(crn.to_string()),
         }
     }
     let mut clashes = Vec::new();
@@ -446,7 +461,7 @@ pub fn suggest_schedule(args: SuggestArgs) -> Result<Value, ToolError> {
         }
         chosen.push((found.key(), crn));
     }
-    let claimed: std::collections::HashSet<&str> = chosen
+    let claimed: HashSet<&str> = chosen
         .iter()
         .filter_map(|(_, crn)| crn.as_deref())
         .collect();
@@ -521,6 +536,9 @@ pub fn reorganize_plan(dir: &Path, args: ReorganizeArgs) -> Result<Value, ToolEr
     } else {
         return Err(ToolError::invalid("reorganize_plan needs plan_id or plan."));
     };
+    for slot in &slots {
+        parse_label(&slot.term)?;
+    }
     outcome_json(&reorganize::reorganize(&slots, catalogs()))
 }
 
@@ -589,15 +607,99 @@ fn outcome_json(outcome: &reorganize::ReorganizeOutcome) -> Result<Value, ToolEr
     }))
 }
 
+// Any plan, including a manual copy, can repeat fields imported on another plan.
+fn private_fields(plans: &[DegreePlan]) -> HashSet<&str> {
+    plans
+        .iter()
+        .flat_map(|plan| [plan.student_name.as_deref(), plan.student_id.as_deref()])
+        .flatten()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+const REDACTED: &str = "[redacted]";
+
+// Match the original display text first, so a name that runs into an address is
+// still seen whole. Removing an address can join the words around it, so filter
+// and match again until the text is stable. The server's own address filter
+// then has nothing left to change. Keep course keys and IDs intact.
+fn plan_text(fields: &HashSet<&str>, text: &str) -> String {
+    let mut clean = hide_fields(fields, text);
+    loop {
+        let mut filtered = Value::String(clean.clone());
+        redact_json_emails(&mut filtered);
+        let next = hide_fields(fields, filtered.as_str().unwrap_or_default());
+        if next == clean {
+            return clean;
+        }
+        clean = next;
+    }
+}
+
+fn hide_fields(fields: &HashSet<&str>, text: &str) -> String {
+    let range = |part: &str| {
+        let start = part.as_ptr() as usize - text.as_ptr() as usize;
+        (start, start + part.len())
+    };
+    let markers: Vec<(usize, usize)> = text
+        .match_indices(REDACTED)
+        .map(|(_, marker)| range(marker))
+        .collect();
+    // A match that takes part of an address or an earlier marker takes all of
+    // it. Cutting an address apart would hide it from the address filter.
+    let whole: Vec<(usize, usize)> = prose_addresses_in(text)
+        .into_iter()
+        .map(range)
+        .chain(markers.iter().copied())
+        .collect();
+    let mut spans = Vec::new();
+    for &private in fields {
+        // match_indices skips overlaps, even past a candidate rejected here.
+        for (mut start, _) in text.char_indices() {
+            if !text[start..].starts_with(private) {
+                continue;
+            }
+            let mut end = start + private.len();
+            if text[..start].ends_with(char::is_alphanumeric)
+                || text[end..].starts_with(char::is_alphanumeric)
+                || markers.iter().any(|&(a, b)| a <= start && end <= b)
+            {
+                continue;
+            }
+            for &(a, b) in &whole {
+                if start < b && a < end {
+                    start = start.min(a);
+                    end = end.max(b);
+                }
+            }
+            spans.push((start, end));
+        }
+    }
+    spans.sort_unstable();
+    let mut clean = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end) in spans {
+        if start >= last {
+            clean.push_str(&text[last..start]);
+            clean.push_str(REDACTED);
+        }
+        last = last.max(end);
+    }
+    clean.push_str(&text[last..]);
+    clean
+}
+
 pub fn list_plans(dir: &Path) -> Result<Value, ToolError> {
     let data = planfile::read_user(dir).map_err(ToolError::from_plan)?;
+    let fields = private_fields(&data.degree_plans);
     let plans: Vec<Value> = data
         .degree_plans
         .iter()
         .map(|plan| {
             json!({
                 "id": plan.id.to_string(),
-                "name": plan.name,
+                "name": plan_text(&fields, &plan.name),
                 "terms": plan.terms.iter().map(|term| json!({
                     "term": term_code(term).unwrap_or_else(|| term.name()),
                     "name": term.name(),
@@ -989,32 +1091,37 @@ fn plan_value(dir: &Path, id: Uuid) -> Result<Value, ToolError> {
         .iter()
         .find(|plan| plan.id == id)
         .ok_or_else(|| ToolError::not_found("No degree plan has that id."))?;
+    let fields = private_fields(&data.degree_plans);
     Ok(json!({
         "id": plan.id.to_string(),
-        "name": plan.name,
+        "name": plan_text(&fields, &plan.name),
         "revision": plan_revision(&data, id),
         "updated_at": plan.updated_at,
-        "terms": plan.terms.iter().map(term_json).collect::<Vec<_>>(),
+        "terms": plan.terms.iter().map(|term| term_json(&fields, term)).collect::<Vec<_>>(),
         "validation": validation(plan),
     }))
 }
 
-fn term_json(term: &DegreePlanTerm) -> Value {
+fn term_json(fields: &HashSet<&str>, term: &DegreePlanTerm) -> Value {
     let index = reorganize::catalog_for_term(catalogs(), term.season, term.year);
     json!({
         "term": index
             .map(|catalog| catalog.catalog.term.code.clone())
             .unwrap_or_else(|| term.name()),
         "name": term.name(),
-        "courses": term.courses.iter().map(|course| course_row(course, index)).collect::<Vec<_>>(),
+        "courses": term.courses.iter().map(|course| course_row(fields, course, index)).collect::<Vec<_>>(),
     })
 }
 
-fn course_row(course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value {
+fn course_row(
+    fields: &HashSet<&str>,
+    course: &DegreePlanCourse,
+    index: Option<&CatalogIndex>,
+) -> Value {
     let Some(key) = &course.key else {
         return json!({
-            "label": course.label,
-            "title": course.title,
+            "label": plan_text(fields, &course.label),
+            "title": plan_text(fields, &course.title),
             "credits": course.credits,
             "crn": Value::Null,
             "section": Value::Null,
@@ -1022,7 +1129,7 @@ fn course_row(course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value 
         });
     };
     let offered = index
-        .map(|catalog| !catalog.sections_for(key).is_empty())
+        .map(|catalog| !listed_sections(catalog, key).is_empty())
         .unwrap_or(false);
     let section = course.crn.as_deref().and_then(|crn| {
         index
@@ -1034,7 +1141,7 @@ fn course_row(course: &DegreePlanCourse, index: Option<&CatalogIndex>) -> Value 
     json!({
         "subject": key.subject,
         "number": key.number,
-        "title": course.title,
+        "title": plan_text(fields, &course.title),
         "credits": course.credits,
         "credit_low": listed.map(|item| item.min_credits),
         "credit_high": listed.map(|item| item.max_credits),
@@ -1051,12 +1158,13 @@ fn validation(plan: &DegreePlan) -> Value {
         let Some(index) = reorganize::catalog_for_term(catalogs(), term.season, term.year) else {
             continue;
         };
-        let mut chosen: Vec<&termorganize_core::model::CourseSection> = Vec::new();
+        let mut chosen: Vec<&CourseSection> = Vec::new();
+        let mut seen = HashSet::new();
         for course in &term.courses {
             let Some(key) = &course.key else {
                 continue;
             };
-            if index.sections_for(key).is_empty() {
+            if listed_sections(index, key).is_empty() {
                 not_offered.push(json!({
                     "term": term.name(),
                     "subject": key.subject,
@@ -1072,6 +1180,10 @@ fn validation(plan: &DegreePlan) -> Value {
             else {
                 continue;
             };
+            // A repeated row is reported by duplicates, not a second meeting.
+            if !seen.insert(crn) {
+                continue;
+            }
             for other in &chosen {
                 if section.conflicts_with(other) {
                     clashes.push(json!({
@@ -1111,8 +1223,31 @@ fn index_for(term: &str) -> Result<(&'static CatalogIndex, reorganize::ParsedTer
 }
 
 fn parse_label(term: &str) -> Result<reorganize::ParsedTerm, ToolError> {
-    reorganize::parse_term_label(term)
-        .ok_or_else(|| ToolError::invalid(format!("Unrecognized term \"{}\".", term.trim())))
+    // The plan and reorganization sort keys multiply the year by 12 or 48.
+    let parsed = reorganize::parse_term_label(term)
+        .filter(|parsed| (1000..=9999).contains(&parsed.year))
+        .filter(|parsed| {
+            parsed.code.is_some()
+                || term
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|year| year.len() == 4)
+        })
+        .ok_or_else(|| {
+            ToolError::invalid("Use a term name with a four-digit year or a Banner code.")
+        })?;
+    // A plan stores only season and year. Do not silently substitute a
+    // different college's catalog when given an explicit Banner code.
+    if let Some(code) = &parsed.code {
+        if reorganize::catalog_for_term(catalogs(), parsed.season, parsed.year)
+            .is_some_and(|index| index.catalog.term.code != *code)
+        {
+            return Err(ToolError::not_found(format!(
+                "No bundled catalog for {code}."
+            )));
+        }
+    }
+    Ok(parsed)
 }
 
 fn parse_id(raw: &str) -> Result<Uuid, ToolError> {
@@ -1140,7 +1275,7 @@ fn require_offered<'a>(
             number.trim()
         ))
     })?;
-    if index.sections_for(&course.key()).is_empty() {
+    if listed_sections(index, &course.key()).is_empty() {
         return Err(ToolError::not_found(format!(
             "{} {} has no sections in {label}.",
             course.subject, course.number
@@ -1235,25 +1370,21 @@ fn constraints(
 /// `HH:MM` on a 24-hour clock, or an explicit 12-hour time with `am` or `pm`.
 /// `8am` and `8:00 AM` are 08:00. A bare `8`, or any other shape, is rejected.
 fn parse_clock(raw: &str) -> Result<i32, ToolError> {
-    let invalid = || ToolError::invalid(format!("Unrecognized time \"{raw}\"."));
-    let text = raw.trim().to_ascii_lowercase().replace('.', "");
-    if text.is_empty() {
-        return Err(invalid());
-    }
-    let (clock, afternoon) = if let Some(rest) = text.strip_suffix("am") {
+    let invalid = || ToolError::invalid("Use a time such as 08:00, 8am or 8:00 PM.");
+    let text = raw.trim().to_ascii_lowercase();
+    let (clock, afternoon) = if let Some(rest) = text
+        .strip_suffix("am")
+        .or_else(|| text.strip_suffix("a.m."))
+    {
         (rest.trim(), Some(false))
-    } else if let Some(rest) = text.strip_suffix("pm") {
+    } else if let Some(rest) = text
+        .strip_suffix("pm")
+        .or_else(|| text.strip_suffix("p.m."))
+    {
         (rest.trim(), Some(true))
     } else {
         (text.as_str(), None)
     };
-    if clock.is_empty()
-        || clock
-            .chars()
-            .any(|character| !character.is_ascii_digit() && character != ':')
-    {
-        return Err(invalid());
-    }
     let mut parts = clock.split(':');
     let hour_text = parts.next().unwrap_or("");
     let minute_text = match (parts.next(), afternoon) {
@@ -1263,6 +1394,8 @@ fn parse_clock(raw: &str) -> Result<i32, ToolError> {
     };
     if parts.next().is_some()
         || hour_text.is_empty()
+        || hour_text.len() > 2
+        || (afternoon.is_none() && hour_text.len() != 2)
         || minute_text.len() != 2
         || !minute_text
             .chars()
@@ -1310,8 +1443,97 @@ fn parse_day(raw: &str) -> Option<DaySet> {
 }
 
 #[cfg(test)]
-mod clock_tests {
-    use super::parse_clock;
+mod tests {
+    use super::{parse_clock, plan_text, private_fields, DegreePlan};
+
+    #[test]
+    fn overlapping_imports_are_hidden_once_and_empty_fields_are_ignored() {
+        let plans = [
+            DegreePlan {
+                student_name: Some("TEST".into()),
+                student_id: Some("  ".into()),
+                ..Default::default()
+            },
+            DegreePlan {
+                student_name: Some("TEST NAME".into()),
+                ..Default::default()
+            },
+        ];
+        let fields = private_fields(&plans);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(
+            plan_text(&fields, "TEST NAME (TEST)"),
+            "[redacted] ([redacted])"
+        );
+    }
+
+    fn named(name: &str) -> [DegreePlan; 1] {
+        [DegreePlan {
+            student_name: Some(name.into()),
+            ..Default::default()
+        }]
+    }
+
+    #[test]
+    fn a_rejected_match_does_not_hide_an_overlapping_one() {
+        let plans = named("LI LI");
+        let fields = private_fields(&plans);
+        assert_eq!(plan_text(&fields, "ALI LI LI"), "ALI [redacted]");
+        assert_eq!(plan_text(&fields, "LI LI LI"), "[redacted]");
+        assert_eq!(plan_text(&fields, "ALI LI LIT"), "ALI LI LIT");
+    }
+
+    #[test]
+    fn address_cleanup_leaves_unrelated_domain_fragments_separate() {
+        let fields = private_fields(&[]);
+        let plans = [
+            "Plan x@neu .edu drop@outside.test",
+            "Plan x@bad .test drop@outside.test",
+        ];
+        assert_eq!(
+            plans.map(|text| plan_text(&fields, text)),
+            ["Plan x@neu .edu ", "Plan x@bad .test "]
+        );
+    }
+
+    #[test]
+    fn address_cleanup_keeps_an_allowed_address_that_ends_a_sentence() {
+        let fields = private_fields(&[]);
+        assert_eq!(
+            plan_text(&fields, "Ask a@neu.edu. drop@outside.test."),
+            "Ask a@neu.edu."
+        );
+        assert_eq!(
+            plan_text(&fields, "Ask a@neu.edu: drop@outside.test:"),
+            "Ask a@neu.edu:"
+        );
+    }
+
+    #[test]
+    fn address_cleanup_and_name_matching_cannot_undo_each_other() {
+        let plans = named("Jane Doe");
+        let fields = private_fields(&plans);
+        for (stored, shown) in [
+            ("Jane contact@outside.test Doe", "[redacted]"),
+            ("Jane  Doe contact@outside.test", "[redacted] "),
+            ("Jane Doe@outside.test", "[redacted]"),
+        ] {
+            assert_eq!(plan_text(&fields, stored), shown, "{stored}");
+        }
+        let plans = named("doe");
+        let fields = private_fields(&plans);
+        assert_eq!(
+            plan_text(&fields, "Ask jane.doe@outside.test"),
+            "Ask [redacted]"
+        );
+        // A value that occurs inside the marker must not wrap it again.
+        let plans = named("redacted");
+        let fields = private_fields(&plans);
+        assert_eq!(
+            plan_text(&fields, "redacted [redacted]"),
+            "[redacted] [redacted]"
+        );
+    }
 
     #[test]
     fn eight_am_is_explicit_and_other_shapes_are_rejected() {
@@ -1320,6 +1542,9 @@ mod clock_tests {
         assert_eq!(parse_clock("08:00").unwrap(), 8 * 60);
         assert_eq!(parse_clock("17:00").unwrap(), 17 * 60);
         assert_eq!(parse_clock("9:00 PM").unwrap(), 21 * 60);
+        assert_eq!(parse_clock("12 a.m.").unwrap(), 0);
+        assert_eq!(parse_clock("12:30 p.m.").unwrap(), 12 * 60 + 30);
+        assert_eq!(parse_clock("23:59").unwrap(), 23 * 60 + 59);
         for raw in ["8", "eight", "8:00:00", "25:00", ""] {
             let error = parse_clock(raw).unwrap_err();
             assert_eq!(error.error, "invalid_argument");

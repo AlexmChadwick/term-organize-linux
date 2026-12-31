@@ -2,16 +2,22 @@
 //! MCP stdio server. Protocol revision 2025-06-18.
 
 use crate::tools::{self, ToolError};
-use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::handler::server::common::FromContextPart;
+use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
 use rmcp::model::{
-    CallToolResult, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResponse, CallToolResult, Implementation, ProtocolVersion, ServerCapabilities,
+    ServerConfig,
 };
+use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use serde_path_to_error::Segment;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use termorganize_core::email::redact_json_emails;
 
-pub const INSTRUCTIONS: &str = "Unofficial Northeastern course planner. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox. Reads the bundled Fall 2026 and Spring 2027 catalogs only. Can read and update degree plans stored in the local Term Organize user file. Does not use the network, does not log in, and does not return student name or student ID.";
+pub const INSTRUCTIONS: &str = "Unofficial Northeastern course planner. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox. Reads the bundled Fall 2026 and Spring 2027 catalogs only. Can read and update degree plans stored in the local Term Organize user file. Does not use the network, does not log in, and does not return the stored student name or student ID fields.";
 
 const WRITE_TOOLS: &[&str] = &[
     "create_plan",
@@ -64,32 +70,54 @@ pub fn resolve_mcp_data_dir(flag: Option<&Path>, mcp_env: Option<&str>) -> PathB
     termorganize_core::store::data_dir()
 }
 
-/// rmcp turns a schema mismatch into `isError` text and no `structuredContent`.
-/// Every tool's argument failure has to use the same error object as the others.
-fn argument_error(response: rmcp::model::CallToolResponse) -> rmcp::model::CallToolResponse {
-    let rmcp::model::CallToolResponse::Complete(result) = response else {
-        return response;
+// Keep rmcp's Parameters<T> schema while tracking which argument failed.
+// Deserializer messages and deeper path segments can contain client data.
+#[derive(JsonSchema)]
+#[schemars(transparent)]
+struct Parameters<T>(T);
+
+impl<S, T: DeserializeOwned> FromContextPart<ToolCallContext<'_, S>> for Parameters<T> {
+    fn from_context_part(context: &mut ToolCallContext<S>) -> Result<Self, rmcp::ErrorData> {
+        let arguments = Value::Object(context.arguments.take().unwrap_or_default());
+        serde_path_to_error::deserialize(arguments)
+            .map(Self)
+            .map_err(|error| {
+                let field = match error.path().iter().next() {
+                    Some(Segment::Map { key }) => Some(Value::String(key.clone())),
+                    _ => None,
+                };
+                rmcp::ErrorData::invalid_params("Invalid tool arguments.", field)
+            })
+    }
+}
+
+fn invalid_arguments(invalid: Option<&str>, missing: Option<&str>) -> CallToolResponse {
+    let message = match (invalid, missing) {
+        (Some(name), _) => format!("Invalid argument '{name}'. See its schema in tools/list."),
+        (None, Some(name)) => format!("Missing required argument '{name}'."),
+        (None, None) => "Check the required arguments and their types in tools/list.".into(),
     };
-    if result.is_error != Some(true) || result.structured_content.is_some() {
-        return rmcp::model::CallToolResponse::Complete(result);
-    }
-    let message = result
-        .content
-        .first()
-        .and_then(|block| block.as_text())
-        .map(|text| text.text.clone())
-        .unwrap_or_default();
-    const PREFIX: &str = "failed to deserialize parameters:";
-    if !message.starts_with(PREFIX) {
-        return rmcp::model::CallToolResponse::Complete(result);
-    }
     finish(Err(ToolError::invalid(message))).into()
 }
 
-fn finish(result: Result<serde_json::Value, ToolError>) -> CallToolResult {
-    match result {
-        Ok(value) => CallToolResult::structured(value),
-        Err(error) => CallToolResult::structured_error(error.to_value()),
+fn finish(result: Result<Value, ToolError>) -> CallToolResult {
+    let failed = result.is_err();
+    let mut body = match result {
+        // The store supplies local paths and diagnostics, never plan text.
+        // An account directory containing @ can look like an entire address.
+        Err(error) if error.error == "storage_error" => {
+            return CallToolResult::structured_error(error.to_value());
+        }
+        Err(error) => error.to_value(),
+        Ok(value) => value,
+    };
+    // Free text in titles, plan labels and diagnostics can contain addresses
+    // too. Filter before rmcp creates the text copy of structuredContent.
+    redact_json_emails(&mut body);
+    if failed {
+        CallToolResult::structured_error(body)
+    } else {
+        CallToolResult::structured(body)
     }
 }
 
@@ -104,7 +132,7 @@ impl TermOrganize {
         )
     )]
     fn list_terms(&self) -> CallToolResult {
-        CallToolResult::structured(tools::list_terms())
+        finish(Ok(tools::list_terms()))
     }
 
     #[tool(
@@ -183,7 +211,7 @@ impl TermOrganize {
     }
 
     #[tool(
-        description = "One saved degree plan, its sections, and validation. Omits student name and student ID.",
+        description = "One saved degree plan, its sections, and validation. Omits the stored student name and student ID fields.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -340,19 +368,45 @@ impl ServerHandler for TermOrganize {
             )))
             .into());
         }
-        if !self.tool_router.has_route(name) {
-            return Ok(finish(Err(ToolError::unknown_tool(format!(
-                "Unknown tool \"{name}\"."
-            ))))
+        let Some(tool) = self.tool_router.get(name) else {
+            return Ok(finish(Err(ToolError::unknown_tool(
+                "Unknown tool. See tools/list for available tools.",
+            )))
             .into());
-        }
-        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        };
+        // A missing field has no path in the input. Remember the schema's
+        // first absent required field before the router takes the arguments.
+        let schema = &tool.input_schema;
+        let missing = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .and_then(|keys| {
+                keys.iter().filter_map(Value::as_str).find(|&key| {
+                    !request
+                        .arguments
+                        .as_ref()
+                        .is_some_and(|args| args.contains_key(key))
+                })
+            });
+        let context = ToolCallContext::new(self, request, context);
         match self.tool_router.call(context).await {
-            Ok(response) => Ok(argument_error(response)),
-            Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
-                Ok(finish(Err(ToolError::invalid(error.message.to_string()))).into())
+            // Our own errors are structured. rmcp can report a schema
+            // mismatch as either a text-only error or INVALID_PARAMS.
+            Ok(CallToolResponse::Complete(result))
+                if result.is_error == Some(true) && result.structured_content.is_none() =>
+            {
+                Ok(invalid_arguments(None, missing))
             }
-            Err(error) => Err(error),
+            Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
+                // Only expose names declared by this tool, never arbitrary keys.
+                let field = error.data.as_ref().and_then(Value::as_str).filter(|&name| {
+                    schema
+                        .get("properties")
+                        .is_some_and(|props| props.get(name).is_some())
+                });
+                Ok(invalid_arguments(field, missing))
+            }
+            other => other,
         }
     }
 

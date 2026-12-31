@@ -3,7 +3,7 @@
 //! the core Northeastern filter before they leave the process.
 
 use serde_json::{json, Value};
-use termorganize_core::email::retain_northeastern_addresses;
+use termorganize_core::email::{redact_json_emails, retain_northeastern_addresses};
 use termorganize_core::model::{
     course_cps_only, credit_number, label_minutes, Course, CourseSection, Instructor,
 };
@@ -45,6 +45,7 @@ pub fn kept_email(field: &str) -> Option<String> {
 
 pub fn instructor_json(instructor: &Instructor) -> Value {
     let mut value = json!({ "name": instructor.display_name() });
+    redact_json_emails(&mut value);
     if let Some(email) = instructor.email.as_deref().and_then(kept_email) {
         value["email"] = json!(email);
     }
