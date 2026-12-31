@@ -1474,24 +1474,44 @@ fn local_history(indexes: &[CatalogIndex], keys: &[CourseKey]) -> OfferingHistor
     repo.history(keys, indexes)
 }
 
+pub(super) struct OlderTermsRequest {
+    keys: Vec<CourseKey>,
+    retry: HashSet<CourseKey>,
+}
+
+impl OlderTermsRequest {
+    pub(super) fn new(state: &State) -> Option<Self> {
+        let id = active_degree_id(state)?;
+        let plan = state.data.degree_plans.iter().find(|plan| plan.id == id)?;
+        Some(Self {
+            keys: plan_keys(plan),
+            retry: degree_snapshot(state).audit.retry,
+        })
+    }
+
+    pub(super) fn apply(
+        self,
+        state: &mut State,
+        history: OfferingHistory,
+        notes: HashMap<CourseKey, CourseInfo>,
+    ) {
+        state.offering = history;
+        state.retry_unresolved(&self.retry);
+        state.course_notes.extend(notes);
+    }
+}
+
 fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
-    let (index, keys, retry) = {
+    let (index, request) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let Some(plan) = state
-            .degree
-            .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
-            .or_else(|| state.data.degree_plans.first())
-        else {
+        let Some(request) = OlderTermsRequest::new(&state) else {
             toast(shell, "Open a degree plan first.");
             return;
         };
-        (
-            state.index.clone(),
-            plan_keys(plan),
-            degree_snapshot(&state).audit.retry,
-        )
+        (state.index.clone(), request)
     };
+    let keys = request.keys.clone();
     if keys.is_empty() {
         toast(shell, "Add a course before checking older terms.");
         return;
@@ -1530,21 +1550,17 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
                 notes.insert(key, info);
             }
         }
-        let _ = tx.send((history, notes));
+        let _ = tx.send((request, history, notes));
     });
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(400), move || match rx.try_recv() {
-        Ok((history, notes)) => {
+        Ok((request, history, notes)) => {
             let checked = history.checked_terms.len();
             let found = notes.len();
             {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
-                state.offering = history;
-                state.retry_unresolved(&retry);
-                for (key, info) in notes {
-                    state.course_notes.insert(key, info);
-                }
+                request.apply(&mut state, history, notes);
             }
             toast(
                 &shell,

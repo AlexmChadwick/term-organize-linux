@@ -6106,7 +6106,7 @@ mod degree_tests {
             .any(|line| line.contains("CS 4535 · Below CS 5000")));
     }
 
-    type BannerReply = Result<&'static str, String>;
+    type BannerReply = Result<Option<&'static str>, String>;
 
     /// Each section request waits for the test to send a code or an error.
     struct ScriptedBanner {
@@ -6135,6 +6135,9 @@ mod degree_tests {
                 .unwrap()
                 .recv_timeout(Duration::from_secs(20))
                 .map_err(|error| error.to_string())??;
+            let Some(code) = code else {
+                return Ok(HashMap::new());
+            };
             Ok(courses
                 .iter()
                 .map(|key| (key.clone(), HashSet::from([code.to_string()])))
@@ -6284,7 +6287,7 @@ mod degree_tests {
 
         assert!(minimum.grab_focus());
         minimum.set_position(2);
-        page.replies.send(Ok("NCFQ")).unwrap();
+        page.replies.send(Ok(Some("NCFQ"))).unwrap();
         wait_until("the Banner answer", || page.answer(&remote).is_some());
         let resolved = check(&minimum, 2);
         assert!(resolved.lines[0].starts_with("2/4 requirements met"));
@@ -6337,7 +6340,7 @@ mod degree_tests {
         button.emit_activate();
         wait_until("the second retry", || page.requests() == 3);
         assert!(button.is_focus());
-        page.replies.send(Ok("NCFQ")).unwrap();
+        page.replies.send(Ok(Some("NCFQ"))).unwrap();
         wait_until("the answer", || !button.get_visible());
         assert!(summary.is_focus() && summary.is_ancestor(&page.root));
         assert!(matches!(
@@ -6395,7 +6398,7 @@ mod degree_tests {
         assert_eq!(page.requests(), 1);
 
         // The queued lookup reads what the first request saved.
-        page.replies.send(Ok("NCFQ")).unwrap();
+        page.replies.send(Ok(Some("NCFQ"))).unwrap();
         wait_until("the remaining answer", || page.answer(&remote).is_some());
         assert!(matches!(
             page.answer(&remote),
@@ -6403,6 +6406,191 @@ mod degree_tests {
         ));
         assert_eq!(page.requests(), 1);
         assert!(page.state.borrow().degree_work.requested.is_empty());
+        page.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run under Xvfb in CI"]
+    fn coop_substitute_can_retry_without_a_general_nupath_note() {
+        let key = CourseKey::parse("CS 5100").unwrap();
+        let plan = DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(key.clone(), "", 4.0)],
+            ..DegreePlan::default()
+        };
+        let id = plan.id;
+        let mut state = state_with_plan(plan);
+        let both = state.requirements[&id].clone();
+        state.requirements.get_mut(&id).unwrap().sections[0]
+            .notes
+            .remove(0);
+        let page = DegreePage::open(state, vec![]);
+        let button: gtk::Button = page.widget("degree-nupath-retry");
+        let row: adw::ActionRow = page.widget("degree-audit-line-1");
+        let summary: adw::ActionRow = page.widget("degree-audit-summary");
+        let with_both_notes = || {
+            let state = page.state.borrow();
+            audit_snapshot(
+                &state.data.degree_plans[0],
+                &both,
+                &CourseEquivalences::default(),
+                &state.attribute_lookups,
+            )
+        };
+        for (reply, expected) in [
+            (Err("offline".into()), AttributeLookup::Failed),
+            (Ok(None), AttributeLookup::NotFound),
+        ] {
+            page.replies.send(reply).unwrap();
+            wait_until("the unresolved lookup", || {
+                page.answer(&key) == Some(expected.clone())
+            });
+            assert!(row
+                .title()
+                .starts_with("Unknown · Integration Experience is satisfied"));
+            assert!(summary.title().starts_with("0/0 checked requirements met"));
+            assert!(button.get_visible());
+            let audit = with_both_notes();
+            assert!(audit.lines[0].starts_with("0/0 checked requirements met"));
+            assert_eq!(audit.retry, HashSet::from([key.clone()]));
+            assert_eq!(
+                audit
+                    .lines
+                    .iter()
+                    .filter(|line| line.starts_with("Unknown · Integration Experience"))
+                    .count(),
+                2
+            );
+            button.emit_clicked();
+            assert!(page.answer(&key).is_none());
+            assert!(row.title().starts_with("Unknown ·"));
+        }
+        page.replies.send(Ok(Some("NCEX"))).unwrap();
+        wait_until("the EX substitute", || {
+            matches!(page.answer(&key), Some(AttributeLookup::Found { .. }))
+        });
+        assert!(row
+            .title()
+            .starts_with("Complete · Integration Experience is satisfied"));
+        assert!(summary.title().starts_with("1/1 requirements met"));
+        assert!(!button.get_visible());
+        let audit = with_both_notes();
+        assert!(audit.lines[0].starts_with("1/2 requirements met"));
+        assert_eq!(
+            audit
+                .lines
+                .iter()
+                .filter(|line| line.starts_with("Complete · Integration Experience"))
+                .count(),
+            2
+        );
+        assert!(audit.retry.is_empty());
+        assert_eq!(page.requests(), 3);
+        page.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run under Xvfb in CI"]
+    fn semester_history_follows_plan_changes_and_edits_while_banner_waits() {
+        let course = |code| DegreePlanCourse::catalog(CourseKey::parse(code).unwrap(), "", 4.0);
+        let plan = |item: DegreePlanCourse| {
+            let mut fall = DegreePlanTerm::new(PlanSeason::Fall, 2027);
+            fall.courses.push(item);
+            DegreePlan {
+                terms: vec![fall, DegreePlanTerm::new(PlanSeason::Spring, 2028)],
+                ..DegreePlan::default()
+            }
+        };
+        let a = course("CS 4535");
+        let b = course("CS 4700");
+        let c = course("CS 4800");
+        let remote = course("CS 5100");
+        let mut first = plan(a.clone());
+        first.completed.push(remote.clone());
+        let second = plan(b.clone());
+        let second_id = second.id;
+        let moves = format!("suggestions-{}", second.terms[0].id);
+        let mut state = state_with_plan(first);
+        let requirements = state.requirements[&state.data.degree_plans[0].id].clone();
+        state.requirements.insert(second_id, requirements);
+        state.data.degree_plans.push(second);
+        let page = DegreePage::open(
+            state,
+            vec![
+                course_index("202730", "4700", &[]),
+                course_index("202740", "4800", &[]),
+            ],
+        );
+        let label = |item: &DegreePlanCourse| {
+            page.widget::<gtk::Label>(&format!("offering-{}", item.id))
+                .text()
+        };
+        wait_until("the first plan's history", || {
+            page.requests() == 1 && label(&a) == "Last offered Fall 2026"
+        });
+
+        page.state.borrow_mut().degree = Some(second_id);
+        refresh(&page.shell);
+        assert!(page.state.borrow().degree_work.reading);
+        // The second read is still in flight when a third course is added.
+        page.state.borrow_mut().data.degree_plans[1].terms[0]
+            .courses
+            .push(c.clone());
+        refresh(&page.shell);
+        wait_until("both local answers", || {
+            page.answer(c.key.as_ref().unwrap()).is_some()
+        });
+        assert_eq!(label(&b), "Last offered Spring 2027");
+        assert_eq!(label(&c), "Last offered Summer 1 2027");
+        assert!(page.widget::<gtk::Box>(&moves).get_visible());
+        assert_eq!(page.requests(), 1);
+        page.replies.send(Ok(Some("NCFQ"))).unwrap();
+        wait_until("Banner", || {
+            page.answer(remote.key.as_ref().unwrap()).is_some()
+        });
+        page.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run under Xvfb in CI"]
+    fn delayed_older_terms_cannot_replace_a_new_catalog() {
+        let key = CourseKey::parse("CS 5100").unwrap();
+        let local = DegreePlanCourse::catalog(CourseKey::parse("CS 4535").unwrap(), "", 4.0);
+        let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+        term.courses.push(local.clone());
+        let state = state_with_plan(DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(key.clone(), "", 4.0)],
+            terms: vec![term],
+            ..DegreePlan::default()
+        });
+        let page = DegreePage::open(state, vec![]);
+        page.replies.send(Err("offline".into())).unwrap();
+        wait_until("the first miss", || {
+            page.answer(&key) == Some(AttributeLookup::Failed)
+        });
+        let request = gap::OlderTermsRequest::new(&page.state.borrow()).unwrap();
+        let old = page.state.borrow().offering.clone();
+        let stale = CourseInfo::new(key.clone(), "Old details", "202710", 0.0);
+
+        gap::install_index(&page.shell, practicum_index("202730", &[]));
+        page.replies.send(Err("offline".into())).unwrap();
+        wait_until("the fresh miss", || {
+            page.answer(&key) == Some(AttributeLookup::Failed)
+        });
+        let label: gtk::Label = page.widget(&format!("offering-{}", local.id));
+        assert_eq!(label.text(), "Last offered Spring 2027");
+        let current = CourseInfo::new(key.clone(), "Current details", "202730", 1.0);
+        {
+            let mut state = page.state.borrow_mut();
+            state.course_notes.insert(key.clone(), current.clone());
+            request.apply(&mut state, old, HashMap::from([(key.clone(), stale)]));
+        }
+        refresh_degree_data(&page.shell, true, true);
+        assert_eq!(label.text(), "Last offered Spring 2027");
+        assert_eq!(page.state.borrow().course_notes[&key], current);
+        assert_eq!(page.answer(&key), Some(AttributeLookup::Failed));
+        assert!(page.state.borrow().retry_attributes.is_empty());
+        assert!(page.state.borrow().degree_work.requested.is_empty());
+        assert_eq!(page.requests(), 2);
         page.close();
     }
 
