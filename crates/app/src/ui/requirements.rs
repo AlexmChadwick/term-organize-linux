@@ -74,7 +74,7 @@ pub(super) fn open(shell: &Rc<RefCell<Shell>>) {
     Setup::present(
         &shell_ref.window,
         plan,
-        state.requirements.get(&id).map(|loaded| &loaded.rules),
+        state.requirements.get(&id),
         catalog,
         move |rules, concentration| {
             let shell = weak.upgrade().ok_or("The plan window has closed.")?;
@@ -215,6 +215,27 @@ fn saved_for(dir: &std::path::Path, catalog: &ProgramCatalog, plan: &DegreePlan)
     })
 }
 
+fn previous_program(plan: &DegreePlan, saved: Option<&Loaded>) -> Option<CatalogProgram> {
+    if let Some(path) = &plan.catalog_program_path {
+        return Some(CatalogProgram {
+            title: plan
+                .catalog_program_title
+                .clone()
+                .unwrap_or_else(|| path.clone()),
+            path: path.clone(),
+        });
+    }
+    // Older downloads kept the path as typed. An opened file has no catalog
+    // identity and must leave the audit code free to suggest a program.
+    let rules = &saved
+        .filter(|loaded| loaded.source == Source::Legacy)?
+        .rules;
+    Some(CatalogProgram {
+        title: rules.program.title.clone(),
+        path: program_setup::program_path(&rules.program.path, rules.year)?,
+    })
+}
+
 type Apply = dyn Fn(Option<&ProgramRequirements>, Option<&str>) -> Result<(), String>;
 
 struct Setup {
@@ -310,7 +331,7 @@ impl Setup {
     fn present(
         parent: &impl IsA<gtk::Widget>,
         plan: &DegreePlan,
-        saved: Option<&ProgramRequirements>,
+        saved: Option<&Loaded>,
         catalog: ProgramCatalog,
         apply: impl Fn(Option<&ProgramRequirements>, Option<&str>) -> Result<(), String> + 'static,
     ) -> Rc<Self> {
@@ -387,17 +408,7 @@ impl Setup {
         ));
         dialog.set_child(Some(&view));
 
-        let previous = saved.map(|r| r.program.clone()).or_else(|| {
-            plan.catalog_program_path
-                .as_ref()
-                .map(|path| CatalogProgram {
-                    title: plan
-                        .catalog_program_title
-                        .clone()
-                        .unwrap_or_else(|| path.clone()),
-                    path: path.clone(),
-                })
-        });
+        let previous = previous_program(plan, saved);
         // The initial year comes from the plan's own catalog selection, then
         // from completed credits. A legacy file's year was never chosen, so
         // it must not preselect the dropdown; it only anchors the warning
@@ -406,10 +417,10 @@ impl Setup {
             .catalog_year
             .filter(|year| (1000..=9999).contains(year))
             .map(CatalogYear::new);
-        let original_year = fixed_year.or_else(|| saved.map(|r| r.year));
+        let original_year = fixed_year.or_else(|| saved.map(|loaded| loaded.rules.year));
         let selected_concentration = plan.concentration_id.clone().map(|id| {
             let name = saved
-                .and_then(|r| program_setup::concentration(r, Some(&id), None))
+                .and_then(|loaded| program_setup::concentration(&loaded.rules, Some(&id), None))
                 .map(|s| s.concentration_name())
                 .unwrap_or_default();
             (id, name)
@@ -939,6 +950,36 @@ mod tests {
     }
 
     #[test]
+    fn plan_program_matches_by_title_after_a_move_even_with_other_rules_loaded() {
+        let plan = DegreePlan {
+            catalog_year: Some(2024),
+            catalog_program_path: Some("undergraduate/example/".into()),
+            catalog_program_title: Some("Example, BS".into()),
+            ..Default::default()
+        };
+        let moved = CatalogProgram {
+            title: "Example, BS (Boston)".into(),
+            path: "undergraduate/new/".into(),
+        };
+        for loaded in [
+            legacy(file_rules(
+                2026,
+                "Imported program",
+                "/undergraduate/example/",
+            )),
+            Loaded {
+                rules: file_rules(2024, "File", "/tmp/audit.html"),
+                source: Source::File,
+            },
+        ] {
+            let previous = previous_program(&plan, Some(&loaded)).unwrap();
+            assert_eq!(previous.path, "undergraduate/example/");
+            let choices = ProgramChoices::new(vec![moved.clone()], None, Some(&previous));
+            assert_eq!(choices.selected, Some(0));
+        }
+    }
+
+    #[test]
     fn restore_keeps_in_memory_file_rules_only_for_unselected_plans() {
         let dir = std::env::temp_dir().join(format!("restore-{}", Uuid::new_v4()));
         let mut data = UserData::default();
@@ -1097,7 +1138,7 @@ mod tests {
             };
             Ok(Some(html))
         });
-        let open = || {
+        let open = |file: Option<Loaded>| {
             let (data, stamp) = store::load_stamped(&dir);
             let plan = data
                 .degree_plans
@@ -1105,12 +1146,12 @@ mod tests {
                 .find(|p| p.id == id)
                 .unwrap()
                 .clone();
-            let saved = saved_for(&dir, &repo, &plan);
+            let saved = file.or_else(|| saved_for(&dir, &repo, &plan));
             let dir = dir.clone();
             Setup::present(
                 &window,
                 &plan,
-                saved.as_ref().map(|loaded| &loaded.rules),
+                saved.as_ref(),
                 repo.clone(),
                 move |rules, concentration| {
                     save_selection(&dir, &data, &stamp, id, rules, concentration).map(|_| ())
@@ -1118,8 +1159,14 @@ mod tests {
             )
         };
         let before = fs::read(dir.join("user.json")).unwrap();
-        let form = open();
+        // An HTML file must not block the unique EX-BS suggestion.
+        let form = open(Some(Loaded {
+            rules: file_rules(2024, "File", "/tmp/audit.html"),
+            source: Source::File,
+        }));
         wait_for(|| form.retry.is_visible());
+        assert_eq!(form.program.selected(), 1);
+        assert_eq!(form.programs.borrow()[0].path, "undergraduate/example/");
         assert_eq!(form.message.text(), "Try later");
         assert_eq!(
             *form.announced.borrow(),
@@ -1148,7 +1195,7 @@ mod tests {
         wait_for(|| window.visible_dialog().is_none());
         assert_eq!(fs::read(dir.join("user.json")).unwrap(), before);
 
-        let form = open();
+        let form = open(None);
         wait_for(|| form.save.is_sensitive());
         form.program.set_selected(3);
         form.path.set_text("https://example.com/");
@@ -1196,7 +1243,7 @@ mod tests {
         assert_eq!(rules.rules.year, CatalogYear::new(2024));
         assert!(summary(plan, Some(&rules)).contains("Systems"));
 
-        let form = open();
+        let form = open(None);
         wait_for(|| form.save.is_sensitive());
         assert_eq!(form.year.selected(), 1);
         assert_eq!(form.concentration.selected(), 1);
@@ -1234,13 +1281,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("legacy-dialog-{}", Uuid::new_v4()));
         let mut data = UserData::default();
         let id = data.add_degree_plan(DegreePlan {
-            program: Some("EX-BS".into()),
             completed: vec![DegreePlanCourse::other("CS 1", "Example", 96.0)],
             ..Default::default()
         });
         // Only an old per-plan file exists, stamped with the year the previous
         // release hardcoded for every download.
-        let legacy = file_rules(2026, "Example, BS (Boston)", "undergraduate/example/");
+        let legacy = file_rules(2026, "Imported program", "/undergraduate/example/");
         let path = legacy_path(&dir, id);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -1283,7 +1329,7 @@ mod tests {
         let form = Setup::present(
             &window,
             &plan,
-            saved.as_ref().map(|loaded| &loaded.rules),
+            saved.as_ref(),
             repo.clone(),
             |_, _| -> Result<(), String> { Ok(()) },
         );
@@ -1294,6 +1340,7 @@ mod tests {
         assert_eq!(form.message.accessible_role(), gtk::AccessibleRole::Status);
         wait_for(|| form.save.is_sensitive());
         assert_eq!(form.program.selected(), 1);
+        assert_eq!(form.programs.borrow()[0].path, "undergraduate/example/");
 
         // A title far longer than the dialog design must not widen it.
         let index = form
