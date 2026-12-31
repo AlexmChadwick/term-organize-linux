@@ -1307,7 +1307,11 @@ mod tests {
     }
 
     #[test]
-    fn windows_export_restores_courses_schedules_and_watches_with_search_history() {
+    fn windows_export_restores_every_list_and_degree_plan_change() {
+        use crate::model::{
+            CourseKey, CourseNumberLimit, RequirementReplacement, SubstitutionChange,
+        };
+
         let dir = temp_dir("windows-export");
         let folder = dir.join("sync");
         fs::create_dir(&folder).unwrap();
@@ -1321,6 +1325,12 @@ mod tests {
             }"#,
         );
         local.create_plan("Old schedule", "202710");
+        let mine = DegreePlan {
+            id: "CCCCCCCC-0000-4000-8000-000000000001".parse().unwrap(),
+            student_id: Some("local-id".into()),
+            ..degree("Old degree")
+        };
+        local.add_degree_plan(mine);
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some(folder.display().to_string());
         let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
@@ -1339,9 +1349,65 @@ mod tests {
                 "watchlist":[{
                     "termCode":"202710","crn":"22222","courseKey":{"subject":"CS","number":"2500"},
                     "addedAt":"2026-01-01T00:00:05Z","lastCheckedAt":"2026-01-01T00:00:06.5Z",
-                    "lastNotifiedAt":"2026-01-01T00:00:07Z"
+                    "lastNotifiedAt":"2026-01-01T00:00:07Z",
+                    "lastSeatsRemaining":4,"lastWaitlistRemaining":10,"lastWaitlistCount":0
+                },{
+                    "termCode":"202710","crn":"33333","courseKey":{"subject":"CS","number":"3500"},
+                    "addedAt":"2026-01-01T00:00:05Z",
+                    "lastSeatsRemaining":3,"lastWaitlistRemaining":8,"lastWaitlistCount":2
                 }],
-                "searchHistory":["CS"],"degreePlans":[],"dismissedEquivalences":[]
+                "searchHistory":["CS"],
+                "degreePlans":[{
+                    "id":"CCCCCCCC-0000-4000-8000-000000000001","revision":2,"name":"Main",
+                    "studentName":"Sample Person","studentID":"windows-id","concentrationID":"systems",
+                    "completed":[{
+                        "id":"DDDDDDDD-0000-4000-8000-000000000001","key":{"subject":"CS","number":"2500"},
+                        "label":"CS 2500","title":"Fundamentals","credits":4,"selectedCrn":"22222"
+                    }],
+                    "terms":[{
+                        "id":"DDDDDDDD-0000-4000-8000-000000000002","season":"fall","year":2026,
+                        "courses":[{
+                            "id":"DDDDDDDD-0000-4000-8000-000000000003","key":{"subject":"CS","number":"3500"},
+                            "label":"CS 3500","title":"Design","credits":4,"selectedCrn":"33333"
+                        }]
+                    }],
+                    "isPrimary":true,"createdAt":"2026-01-01T00:00:08Z","updatedAt":"2026-01-01T00:00:09Z",
+                    "substitutions":[{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000001","ruleID":"r1","ruleTitle":"Core",
+                        "change":{"countCourse":{"_0":{"subject":"CS","number":"2500"},"row":"dddddddd-0000-4000-8000-000000000001"}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000002","ruleID":"r2","ruleTitle":"Electives",
+                        "change":{"replace":{"_0":{
+                            "count":2,"hours":8,"likeRuleID":"r1","likeRuleTitle":"Core",
+                            "courses":[{"subject":"DS","number":"3000"}],"courseNumbers":{"atLeast":{"_0":3000}}
+                        }}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    }],
+                    "courseEquivalences":[]
+                },{
+                    "id":"CCCCCCCC-0000-4000-8000-000000000002","revision":1,"name":"Alternate",
+                    "completed":[],"terms":[],"isPrimary":false,
+                    "createdAt":"2026-01-01T00:00:08Z","updatedAt":"2026-01-01T00:00:09Z",
+                    "substitutions":[{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000003","ruleID":"r1","ruleTitle":"Core",
+                        "change":{"waive":{}},"note":"Approved","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000004","ruleID":"r2","ruleTitle":"Electives",
+                        "change":{"replace":{"_0":{"hours":4,"courses":[],"courseNumbers":{"anyNumber":{}}}}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000005","ruleID":"r3","ruleTitle":"Capstone",
+                        "change":{"replace":{"_0":{"count":1,"courses":[],"courseNumbers":{"sameAsRequirement":{}}}}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000006","ruleID":"r4","ruleTitle":"Seminar",
+                        "change":{"countCourse":{"_0":{"subject":"CS","number":"1210"}}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    }],
+                    "courseEquivalences":[]
+                }],
+                "dismissedEquivalences":[]
             }"#,
         )
         .unwrap();
@@ -1366,12 +1432,73 @@ mod tests {
             assert_eq!(watch.added_at, 1_767_225_605.0);
             assert_eq!(watch.last_checked_at, Some(1_767_225_606.5));
             assert_eq!(watch.last_notified_at, Some(1_767_225_607.0));
+            assert_eq!(watch.last_seats_remaining, 4);
+            // Seats held for a waitlist are not open, so clearing it must alert.
+            assert_eq!(data.watchlist[1].last_seats_remaining, 0);
+            assert_eq!(data.watchlist[1].last_waitlist_remaining, 8);
+
+            assert_eq!(names(data), ["Main", "Alternate"]);
+            let main = &data.degree_plans[0];
+            assert_eq!(main.concentration_id.as_deref(), Some("systems"));
+            assert_eq!(main.completed[0].crn.as_deref(), Some("22222"));
+            assert_eq!(main.terms[0].courses[0].crn.as_deref(), Some("33333"));
+            let key = |subject: &str, number: &str| CourseKey {
+                subject: subject.into(),
+                number: number.into(),
+            };
+            let replace = |count, hours, course_numbers| RequirementReplacement {
+                count,
+                hours,
+                like_rule_id: None,
+                like_rule_title: None,
+                courses: vec![],
+                course_numbers: Some(course_numbers),
+            };
+            let changes = |plan: &DegreePlan| -> Vec<SubstitutionChange> {
+                plan.substitutions
+                    .iter()
+                    .map(|item| item.change.clone())
+                    .collect()
+            };
+            assert_eq!(
+                changes(main),
+                [
+                    SubstitutionChange::count_row(key("CS", "2500"), main.completed[0].id),
+                    SubstitutionChange::Replace(RequirementReplacement {
+                        like_rule_id: Some("r1".into()),
+                        like_rule_title: Some("Core".into()),
+                        courses: vec![key("DS", "3000")],
+                        ..replace(Some(2), Some(8.0), CourseNumberLimit::AtLeast(3000))
+                    }),
+                ]
+            );
+            assert_eq!(
+                changes(&data.degree_plans[1]),
+                [
+                    SubstitutionChange::Waive,
+                    SubstitutionChange::Replace(replace(
+                        None,
+                        Some(4.0),
+                        CourseNumberLimit::AnyNumber
+                    )),
+                    SubstitutionChange::Replace(replace(
+                        Some(1),
+                        None,
+                        CourseNumberLimit::SameAsRequirement
+                    )),
+                    SubstitutionChange::count_course(key("CS", "1210")),
+                ]
+            );
         };
         let restore_dir = dir.join("restore");
         let (_, restore_stamp) = save_merging(&restore_dir, &local, &FileStamp::empty()).unwrap();
         let original = fs::read(restore_dir.join("user.json")).unwrap();
         let (restored, _) = restore_backup(&restore_dir, &remote, &restore_stamp).unwrap();
         check(&restored);
+        assert_eq!(
+            restored.degree_plans[0].student_id.as_deref(),
+            Some("windows-id")
+        );
         assert!(!restored.preferences.folder_sync_enabled);
         assert_eq!(
             fs::read(restore_dir.join("user.json.bak")).unwrap(),
@@ -1382,10 +1509,27 @@ mod tests {
         let mut sync = FolderSync::default();
         sync.pull(&dir, &mut local).unwrap();
         check(&local);
+        assert_eq!(
+            local.degree_plans[0].student_id.as_deref(),
+            Some("local-id")
+        );
         assert!(local.preferences.folder_sync_enabled);
         local.preferences.show_weekends = true;
         sync.save(&dir, &local, &stamp).unwrap();
         let shared = fs::read_to_string(&remote).unwrap();
+        for private in ["studentI", "studentName", "windows-id", "local-id"] {
+            assert!(!shared.contains(private), "{private}");
+        }
+        // Linux keeps writing its own field names and shapes.
+        let written: serde_json::Value = serde_json::from_str(&shared).unwrap();
+        let plans = &written["degreePlans"];
+        assert_eq!(plans[0]["concentrationId"], "systems");
+        assert_eq!(plans[0]["completed"][0]["crn"], "22222");
+        assert_eq!(
+            plans[0]["substitutions"][0]["change"]["countCourse"]["subject"],
+            "CS"
+        );
+        assert_eq!(plans[1]["substitutions"][0]["change"], "waive");
         let reloaded = import_json(&shared).unwrap();
         assert!(reloaded.preferences.show_weekends);
         check(&reloaded);
