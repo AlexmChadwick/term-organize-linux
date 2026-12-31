@@ -290,8 +290,14 @@ pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.course = None;
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
-        // Lookups in flight were for the old term. Their answers must not land here.
-        shell_ref.lookups.borrow_mut().reset();
+        // An open course window keeps its term, so its lookup still has a page to fill.
+        let windows = shell_ref.windows.borrow();
+        shell_ref.lookups.borrow_mut().reset(|term, key| {
+            let name = course_window_name(term, key);
+            windows
+                .iter()
+                .any(|w| w.widget_name().as_str() == name && w.is_visible())
+        });
         // A read-only window can still browse other terms.
         if state.load_error.is_none() {
             persist(&mut state);
@@ -3128,8 +3134,141 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("user.json")).unwrap(), before);
 
         watch_edits_are_undone_while_another_writer_holds_the_lock(&shell, &dir);
+        pending_lookup_fills_its_window_after_a_term_change(&shell);
         shell.borrow().window.close();
         damaged_file_opens_read_only_until_repaired(&app, &dir);
+        unreadable_folder_copy_is_kept_until_resolved(&app, &dir);
+    }
+
+    fn pending_lookup_fills_its_window_after_a_term_change(shell: &Rc<RefCell<Shell>>) {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        // Stands in for Banner and answers after the term has changed.
+        shell.borrow_mut().lookup_queue = course_page::LookupQueue::spawn(
+            1,
+            |job: &LookupJob| job.ticket.wanted(),
+            move |job| {
+                let _ = gate.lock().unwrap().recv();
+                let _ = job.reply.send(Err("offline".into()));
+            },
+        );
+        switch_term(shell, "202710");
+        let key = CourseKey::parse("ZZ 9999").unwrap();
+        open_course_window(shell, &key);
+        let window = shell.borrow().windows.borrow().last().unwrap().clone();
+        let retry = || {
+            descendants(window.upcast_ref())
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+                .any(|button| button.label().as_deref() == Some("Try again"))
+        };
+        assert!(!retry());
+        switch_term(shell, "202730");
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !retry() && std::time::Instant::now() < deadline {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(retry(), "the window kept its spinner");
+        assert_eq!(
+            window.widget_name().as_str(),
+            course_window_name("202710", &key)
+        );
+        assert_eq!(
+            shell.borrow().state.borrow().index.catalog.term.code,
+            "202730"
+        );
+        window.close();
+    }
+
+    fn unreadable_folder_copy_is_kept_until_resolved(
+        app: &adw::Application,
+        dir: &std::path::Path,
+    ) {
+        let folder = dir.join("shared");
+        let remote = folder.join("user.json");
+        std::fs::create_dir(&folder).unwrap();
+        for (reason, course) in [
+            ("invalid degreePlans", "CS 4000"),
+            ("unknown newer version", "CS 4100"),
+        ] {
+            let mut data = store::load_user_checked(dir).unwrap();
+            data.preferences.folder_sync_enabled = true;
+            data.preferences.folder_sync_path = Some(folder.display().to_string());
+            data.watchlist = vec![WatchItem {
+                term_code: "202710".into(),
+                ..WatchItem::seed(&crate::ui::watch_tests::index("202710", 4).catalog.sections[0])
+            }];
+            store::save_user(dir, &data).unwrap();
+            let mut other = data.clone();
+            let plan = other.create_plan("From the other computer", "202710");
+            let repaired = store::export_json(&other);
+            let mut file: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+            if reason.contains("version") {
+                file["version"] = serde_json::json!(99);
+            } else {
+                let plans = file["degreePlans"].as_array_mut().unwrap();
+                plans.push(serde_json::json!({"id": "broken"}));
+            }
+            let kept = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&remote, &kept).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&remote)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+
+            let shell = present(app, None, true).unwrap();
+            let banner = shell.borrow().folder_paused.clone();
+            assert!(banner.is_revealed());
+            assert!(banner.title().contains(reason));
+            assert!(!banner.title().contains("shared"));
+
+            let key = CourseKey::parse(course).unwrap();
+            save_course(&shell, "202710", &key);
+            open_course_window(&shell, &CourseKey::parse("CS 3000").unwrap());
+            let requested = data.watchlist.clone();
+            let result = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![]));
+            commit_seat_check(
+                dir,
+                &mut shell.borrow().state.borrow_mut(),
+                &requested,
+                &result,
+            )
+            .unwrap();
+            let saved = store::load_user_checked(dir).unwrap();
+            assert!(saved.saved.iter().any(|item| item.key == key));
+            assert!(saved.watchlist[0].is_missing);
+            assert!(!saved.plans.iter().any(|item| item.id == plan.id));
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+
+            load_paused_folder(&shell);
+            assert!(banner.is_revealed());
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+
+            let replace = reason.contains("version");
+            if replace {
+                replace_paused_folder(&shell);
+            } else {
+                std::fs::write(&remote, &repaired).unwrap();
+                load_paused_folder(&shell);
+            }
+            assert!(!banner.is_revealed());
+            let local = store::load_user_checked(dir).unwrap();
+            let shared = store::load_user_checked(&folder).unwrap();
+            assert_eq!(shared.plans, local.plans);
+            assert_eq!(shared.saved, local.saved);
+            assert_eq!(local.plans.iter().any(|item| item.id == plan.id), !replace);
+
+            // Later saves reach the folder again.
+            let later = CourseKey::parse("CS 4999").unwrap();
+            save_course(&shell, "202710", &later);
+            let shared = store::load_user_checked(&folder).unwrap();
+            assert!(shared.saved.iter().any(|item| item.key == later));
+            shell.borrow().window.close();
+        }
     }
 
     fn watch_edits_are_undone_while_another_writer_holds_the_lock(

@@ -1162,6 +1162,13 @@ fn watchlist_links_sync_and_disclaimer() {
     assert!(legal::UNOFFICIAL_NOTICE.contains("Not affiliated"));
     assert!(legal::UNOFFICIAL_NOTICE.contains("Northeastern"));
     assert!(legal::UNOFFICIAL_NOTICE.contains("Sandbox"));
+    for disclosure in [
+        "Course lookups, section refreshes and seat checks send the term code with the course or CRN to nubanner.neu.edu",
+        "without a click on Refresh",
+        "contacts only these two hosts",
+    ] {
+        assert!(legal::PRIVACY_NOTICE.contains(disclosure), "{disclosure}");
+    }
 
     let local = sync::Record {
         key: "schedule:a".into(),

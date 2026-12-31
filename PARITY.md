@@ -90,7 +90,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `termorganize://` and `neuclasssearch://` | `links.rs`, opened from the command line and the `.desktop` MimeType | ported |
 | PDF Open With | `MimeType=application/pdf` and a path argument | ported |
 | User data JSON, export and import | `store.rs`. Import retains the local sync folder. Export omits the sync path and source PDF filename | ported |
-| iCloud / CloudKit merge | Desktop saves write a folder copy when enabled. Launch reads a newer copy and retains the local color scheme, seat interval and folder settings. No CloudKit | substituted |
+| iCloud / CloudKit merge | Desktop saves write a folder copy when enabled. Launch reads a newer copy and retains the local color scheme, seat interval and folder settings. A copy that fails the strict check is kept and pauses folder writes until the user reads a repaired copy or replaces it. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
 | Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |
 

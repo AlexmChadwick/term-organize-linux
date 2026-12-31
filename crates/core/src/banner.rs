@@ -819,6 +819,21 @@ pub fn join_url(base: &str, path: &str) -> String {
     )
 }
 
+/// The page to load for a catalog path or a pasted catalog address. Any other
+/// site is refused, so requirements only ever come from the university catalog.
+pub fn requirements_url(path: &str) -> Result<String, String> {
+    const HOST: &str = "catalog.northeastern.edu";
+    let path = path.trim();
+    let Some((_, rest)) = path.split_once("://") else {
+        return Ok(join_url(&format!("https://{HOST}"), path));
+    };
+    let (host, page) = rest.split_once('/').unwrap_or((rest, ""));
+    if !host.eq_ignore_ascii_case(HOST) {
+        return Err(format!("only pages on {HOST} can be loaded"));
+    }
+    Ok(format!("https://{HOST}/{page}"))
+}
+
 impl BannerClient {
     pub fn get(&self, path: &str) -> Result<String, String> {
         let url = join_url(&self.base, path);
@@ -2772,6 +2787,24 @@ mod tests {
             super::join_url("https://catalog.northeastern.edu", "https://example.edu/x"),
             "https://example.edu/x"
         );
+        for path in [
+            "undergraduate/foo/",
+            "/undergraduate/foo/",
+            "https://catalog.northeastern.edu/undergraduate/foo/",
+            "http://Catalog.Northeastern.edu/undergraduate/foo/",
+        ] {
+            assert_eq!(
+                super::requirements_url(path).unwrap(),
+                "https://catalog.northeastern.edu/undergraduate/foo/"
+            );
+        }
+        for path in [
+            "https://example.edu/x",
+            "https://catalog.northeastern.edu.example.edu/x",
+            "https://catalog.northeastern.edu@example.edu/x",
+        ] {
+            assert!(super::requirements_url(path).is_err(), "{path}");
+        }
         assert!(!super::DEFAULT_CATALOG_PATH.contains("computer-science-bs"));
         assert!(super::DEFAULT_CATALOG_PATH.ends_with("bscs/"));
     }

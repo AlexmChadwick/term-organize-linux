@@ -80,9 +80,19 @@ struct State {
     load_error: Option<String>,
     /// Tells the window that a save failed and its edit was undone.
     on_save_error: Option<SaveErrorHook>,
+    /// Set while the sync folder holds a copy that must not be overwritten.
+    folder_pause: Option<FolderPause>,
+    /// Tells the window that folder sync was paused or resumed.
+    on_folder_pause: Option<Rc<dyn Fn()>>,
 }
 
 type SaveErrorHook = Rc<dyn Fn(String)>;
+
+/// The sync folder whose `user.json` failed the strict check, and the reason.
+struct FolderPause {
+    folder: String,
+    error: String,
+}
 
 /// Which text field should keep the caret after a rebuild.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,6 +122,8 @@ struct Shell {
     toast: adw::ToastOverlay,
     /// Shown while `user.json` needs repair.
     recovery: adw::Banner,
+    /// Shown while folder sync is paused.
+    folder_paused: adw::Banner,
     window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
     title: adw::WindowTitle,
@@ -221,6 +233,8 @@ fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -
         settled: data.clone(),
         load_error: None,
         on_save_error: None,
+        folder_pause: None,
+        on_folder_pause: None,
         data,
         area: 0,
         query: String::new(),
@@ -249,7 +263,11 @@ fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -
 }
 
 /// Launch upkeep: remember the term, clamp saved credits, and pull the sync folder.
-fn prepare_data(data: &mut UserData, stamp: &mut store::FileStamp, index: &CatalogIndex) {
+fn prepare_data(
+    data: &mut UserData,
+    stamp: &mut store::FileStamp,
+    index: &CatalogIndex,
+) -> Option<FolderPause> {
     if data.preferences.selected_term_code.is_none() {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
@@ -261,7 +279,7 @@ fn prepare_data(data: &mut UserData, stamp: &mut store::FileStamp, index: &Catal
             *stamp = next;
         }
     }
-    pull_folder(data);
+    let pause = pull_folder(data);
     let before = serde_json::to_string(data).unwrap_or_default();
     planlogic::clamp_saved_credits(data, &index.catalog.term.code, &index.catalog.courses);
     if serde_json::to_string(data).unwrap_or_default() != before {
@@ -270,6 +288,7 @@ fn prepare_data(data: &mut UserData, stamp: &mut store::FileStamp, index: &Catal
             *stamp = next;
         }
     }
+    pause
 }
 
 fn present(
@@ -296,13 +315,16 @@ fn present(
     };
     let (mut data, mut stamp, load_error) = store::load_readable(&store::data_dir());
     // Startup upkeep edits the file. Leave a damaged one alone until it is repaired.
-    if load_error.is_none() {
-        prepare_data(&mut data, &mut stamp, &index);
-    }
+    let folder_pause = if load_error.is_none() {
+        prepare_data(&mut data, &mut stamp, &index)
+    } else {
+        None
+    };
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
     let mut state = initial_state(index, data, stamp);
     state.load_error = load_error;
+    state.folder_pause = folder_pause;
     state.dismissed_pairs = gap::load_dismissed();
     let state = Rc::new(RefCell::new(state));
     load_saved_requirements(&state);
@@ -366,6 +388,10 @@ fn present(
     recovery.set_button_label(Some("Reload"));
     column.append(&header);
     column.append(&recovery);
+    let folder_paused = adw::Banner::new("");
+    folder_paused.set_widget_name("folder-paused");
+    folder_paused.set_button_label(Some("Resolve"));
+    column.append(&folder_paused);
     column.append(&split);
     toast.set_child(Some(&column));
 
@@ -386,6 +412,7 @@ fn present(
         content,
         toast: toast.clone(),
         recovery: recovery.clone(),
+        folder_paused: folder_paused.clone(),
         window: window.clone(),
         split: split.clone(),
         title,
@@ -405,6 +432,11 @@ fn present(
     recovery.connect_button_clicked({
         let shell = shell.clone();
         move |_| apply_external_file(&shell)
+    });
+    install_folder_pause_hook(&shell);
+    folder_paused.connect_button_clicked({
+        let shell = shell.clone();
+        move |_| resolve_folder_pause(&shell)
     });
     gap::install_css();
     gap::install_term_menu(&shell, smoke);
@@ -4221,10 +4253,9 @@ fn load_requirements(shell: &Rc<RefCell<Shell>>) {
     toast(shell, "Loading the catalog page…");
     let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
-        let client = BannerClient {
-            base: "https://catalog.northeastern.edu".into(),
-        };
-        let _ = tx.send(client.get(&path));
+        let page =
+            banner::requirements_url(&path).and_then(|url| BannerClient::default().get(&url));
+        let _ = tx.send(page);
     });
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
@@ -4624,7 +4655,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Folder sync copies your data to a folder you choose. On launch the app reads the folder copy if it is newer."));
+    data_group.set_description(Some("Folder sync copies your data to a folder you choose. On launch the app reads the folder copy if it is newer. Sync pauses if that copy cannot be read."));
     let sync_on = adw::SwitchRow::new();
     sync_on.set_title("Sync with a folder");
     sync_on.set_active(
@@ -4936,7 +4967,7 @@ fn commit_seat_check(
     let alerts = result.commit(dir, watched, now_secs(), &mut state.data, &mut state.stamp)?;
     state.settled = state.data.clone();
     if let Some(alerts) = alerts {
-        sync_folder(&state.data);
+        state.update_folder();
         Ok(alerts)
     } else {
         Ok(Vec::new())
@@ -4950,6 +4981,27 @@ impl State {
         self.data = data;
         self.stamp = stamp;
         self.load_error = None;
+    }
+
+    /// Copy the saved data to the sync folder, unless that would replace a copy
+    /// this app could not read. The pause lasts until the user resolves it.
+    fn update_folder(&mut self) {
+        let folder = sync_path(&self.data);
+        let was_paused = self.folder_pause.is_some();
+        if let (Some(pause), Some(folder)) = (&self.folder_pause, &folder) {
+            if pause.folder == *folder {
+                return;
+            }
+        }
+        self.folder_pause = folder.and_then(|folder| {
+            let error = sync_folder(&self.data).err()?;
+            Some(FolderPause { folder, error })
+        });
+        if was_paused || self.folder_pause.is_some() {
+            if let Some(report) = &self.on_folder_pause {
+                report();
+            }
+        }
     }
 
     fn reload_user_file(&mut self, dir: &std::path::Path) -> Result<bool, String> {
@@ -4974,7 +5026,7 @@ fn persist(state: &mut State) -> bool {
     match store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
         Ok((data, stamp)) => {
             state.adopt(data, stamp);
-            sync_folder(&state.data);
+            state.update_folder();
             true
         }
         Err(error) => {
@@ -5027,17 +5079,139 @@ fn sync_recovery(shell: &Shell) {
         )));
     }
     shell.recovery.set_revealed(state.load_error.is_some());
+    if let Some(pause) = &state.folder_pause {
+        shell
+            .folder_paused
+            .set_title(&glib::markup_escape_text(&format!(
+                "Folder sync is paused. The folder copy was not read: {}. Changes are saved on this computer only.",
+                pause.error
+            )));
+    }
+    shell
+        .folder_paused
+        .set_revealed(state.folder_pause.is_some());
 }
 
-fn sync_folder(data: &UserData) {
-    if data.preferences.folder_sync_enabled {
-        if let Some(dir) = &data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(data);
-            let _ = std::fs::write(dir.join("user.json"), text);
+fn install_folder_pause_hook(shell: &Rc<RefCell<Shell>>) {
+    let weak = Rc::downgrade(shell);
+    let hook: Rc<dyn Fn()> = Rc::new(move || {
+        let weak = weak.clone();
+        // The caller still holds the state.
+        glib::idle_add_local_once(move || {
+            if let Some(shell) = weak.upgrade() {
+                sync_recovery(&shell.borrow());
+            }
+        });
+    });
+    shell.borrow().state.borrow_mut().on_folder_pause = Some(hook);
+}
+
+fn resolve_folder_pause(shell: &Rc<RefCell<Shell>>) {
+    let dialog = adw::AlertDialog::new(
+        Some("Folder sync is paused"),
+        Some("Read Folder Copy loads a repaired copy in place of the data on this computer. Replace Folder Copy overwrites the folder copy with the data on this computer, and anything saved only in the folder is lost."),
+    );
+    dialog.add_response("keep", "Keep Paused");
+    dialog.add_response("read", "Read Folder Copy");
+    dialog.add_response("replace", "Replace Folder Copy");
+    dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response(Some("keep"));
+    dialog.set_close_response("keep");
+    let window = shell.borrow().window.clone();
+    let shell = shell.clone();
+    dialog.connect_response(None, move |_, response| match response {
+        "read" => load_paused_folder(&shell),
+        "replace" => replace_paused_folder(&shell),
+        _ => {}
+    });
+    dialog.present(Some(&window));
+}
+
+/// Take the folder copy once it passes the check. Until then sync stays paused.
+fn load_paused_folder(shell: &Rc<RefCell<Shell>>) {
+    let message = {
+        let shell_ref = shell.borrow();
+        let mut state = shell_ref.state.borrow_mut();
+        let state = &mut *state;
+        let Some(pause) = &mut state.folder_pause else {
+            return;
+        };
+        match store::read_folder_copy(std::path::Path::new(&pause.folder), &state.data) {
+            Err(error) => {
+                pause.error = error;
+                "The folder copy still cannot be read"
+            }
+            Ok(copy) => {
+                let found = copy.is_some();
+                if let Some(copy) = copy {
+                    take_folder_copy(&mut state.data, copy);
+                }
+                // A failed save is undone and reported, and sync stays paused.
+                if !persist(state) {
+                    return;
+                }
+                state.folder_pause = None;
+                state.update_folder();
+                if found {
+                    "Folder copy loaded"
+                } else {
+                    "Folder sync resumed"
+                }
+            }
         }
+    };
+    refresh(shell);
+    toast(shell, message);
+}
+
+/// The user chose to give up the unreadable folder copy.
+fn replace_paused_folder(shell: &Rc<RefCell<Shell>>) {
+    let message = {
+        let shell_ref = shell.borrow();
+        let mut state = shell_ref.state.borrow_mut();
+        let state = &mut *state;
+        let Some(pause) = &state.folder_pause else {
+            return;
+        };
+        if state.load_error.is_some() {
+            READ_ONLY_NOTICE.to_string()
+        } else {
+            match write_folder_copy(std::path::Path::new(&pause.folder), &state.data) {
+                Ok(()) => {
+                    state.folder_pause = None;
+                    "Folder copy replaced".to_string()
+                }
+                Err(error) => format!("Could not replace the folder copy ({error})"),
+            }
+        }
+    };
+    refresh(shell);
+    toast(shell, &message);
+}
+
+/// The folder to sync with, when sync is on.
+fn sync_path(data: &UserData) -> Option<String> {
+    data.preferences
+        .folder_sync_path
+        .clone()
+        .filter(|_| data.preferences.folder_sync_enabled)
+}
+
+/// Write the folder copy. An existing copy that fails the strict check is left
+/// alone and returned as an error.
+fn sync_folder(data: &UserData) -> Result<(), String> {
+    if let Some(folder) = sync_path(data) {
+        let folder = PathBuf::from(folder);
+        store::read_folder_copy(&folder, data)?;
+        let _ = write_folder_copy(&folder, data);
     }
+    Ok(())
+}
+
+fn write_folder_copy(folder: &std::path::Path, data: &UserData) -> Result<(), String> {
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    std::fs::write(folder.join("user.json"), store::export_json(data))
+        .map_err(|error| error.to_string())
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -5115,29 +5289,32 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
     }
 }
 
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
+/// Read the folder copy at launch when it is newer. A copy that fails the check
+/// pauses sync whatever its age, because the next save would replace it.
+fn pull_folder(data: &mut UserData) -> Option<FolderPause> {
+    let folder = sync_path(data)?;
+    let dir = std::path::Path::new(&folder);
+    let copy = match store::read_folder_copy(dir, data) {
+        Ok(copy) => copy?,
+        Err(error) => return Some(FolderPause { folder, error }),
     };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let Ok(imported) = store::import_folder_json(&text, data) else {
-                return;
-            };
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-        }
+    let modified = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if store::should_pull_folder(
+        modified(&dir.join("user.json")),
+        modified(&store::user_path()),
+    ) {
+        take_folder_copy(data, copy);
     }
+    None
+}
+
+/// The color scheme and seat interval stay with this computer.
+fn take_folder_copy(data: &mut UserData, copy: UserData) {
+    let scheme = data.preferences.color_scheme.clone();
+    let minutes = data.preferences.seat_check_minutes;
+    *data = copy;
+    data.preferences.color_scheme = scheme;
+    data.preferences.seat_check_minutes = minutes;
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
@@ -5985,7 +6162,7 @@ mod watch_tests {
         ];
         store::save_user(&dir, &data).unwrap();
         data.create_plan("Newer folder plan", "202710");
-        sync_folder(&data);
+        sync_folder(&data).unwrap();
         for (path, seconds) in [(&local, 100), (&remote, 200)] {
             fs::File::options()
                 .write(true)
@@ -6046,6 +6223,69 @@ mod watch_tests {
     }
 
     #[test]
+    fn a_folder_copy_that_fails_the_check_survives_a_seat_check() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        let remote = folder.join("user.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        let catalog = index("202710", 0);
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        data.add_degree_plan(DegreePlan::default());
+        data.watchlist = vec![WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&catalog.catalog.sections[0])
+        }];
+        for (reason, damage) in [
+            ("invalid degreePlans", "plan"),
+            ("unknown newer version", "version"),
+        ] {
+            store::save_user(&dir, &data).unwrap();
+            let mut file: serde_json::Value =
+                serde_json::from_str(&store::export_json(&data)).unwrap();
+            if damage == "plan" {
+                let plans = file["degreePlans"].as_array_mut().unwrap();
+                plans.push(serde_json::json!({"id": "broken"}));
+            } else {
+                file["version"] = serde_json::json!(99);
+            }
+            let kept = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&remote, &kept).unwrap();
+
+            let (loaded, stamp) = store::load_stamped_checked(&dir).unwrap();
+            let mut pulled = loaded.clone();
+            assert!(pull_folder(&mut pulled).unwrap().error.contains(reason));
+            assert_eq!(pulled, loaded);
+
+            // The copy may also turn bad while the window is open.
+            let mut state = initial_state(catalog.clone(), loaded, stamp);
+            let reports = Rc::new(Cell::new(0));
+            state.on_folder_pause = Some(Rc::new({
+                let reports = reports.clone();
+                move || reports.set(reports.get() + 1)
+            }));
+            let requested = state.data.watchlist.clone();
+            let result = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![]));
+            commit_seat_check(&dir, &mut state, &requested, &result).unwrap();
+            assert!(store::load_user_checked(&dir).unwrap().watchlist[0].is_missing);
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+            assert!(state.folder_pause.as_ref().unwrap().error.contains(reason));
+            assert_eq!(reports.get(), 1);
+
+            // Another folder is not affected by the pause.
+            let other = dir.join("other");
+            state.data.preferences.folder_sync_path = Some(other.display().to_string());
+            state.update_folder();
+            assert!(state.folder_pause.is_none());
+            assert_eq!(reports.get(), 2);
+            assert!(store::load_user_checked(&other).unwrap().watchlist[0].is_missing);
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_seat_write_keeps_the_baseline_flags_and_folder_until_retry() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let folder = dir.join("private-sync-sentinel");
@@ -6071,7 +6311,7 @@ mod watch_tests {
         };
         data.watchlist = vec![first.clone(), second.clone()];
         store::save_user(&dir, &data).unwrap();
-        sync_folder(&data);
+        sync_folder(&data).unwrap();
         let (original, stamp) = store::load_stamped(&dir);
         let mut state = initial_state(index, original.clone(), stamp.clone());
         let mut open = state.index.catalog.sections[0].clone();

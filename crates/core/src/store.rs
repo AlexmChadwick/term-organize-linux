@@ -569,6 +569,19 @@ pub fn import_folder_json(text: &str, local: &UserData) -> Result<UserData, Stri
     Ok(data)
 }
 
+/// Read the sync folder's copy. `None` means there is no file yet. A copy that
+/// fails the strict check is an error, and callers must not overwrite it.
+pub fn read_folder_copy(folder: &Path, local: &UserData) -> Result<Option<UserData>, String> {
+    let bytes = match std::fs::read(folder.join("user.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("user.json could not be read ({error})")),
+    };
+    let text =
+        std::str::from_utf8(&bytes).map_err(|error| format!("user.json is not UTF-8 ({error})"))?;
+    import_folder_json(text, local).map(Some)
+}
+
 /// Whether launch should pull the folder file: only when it has a modified time
 /// and the local file has none or an older one. A missing or unreadable file
 /// reports `None`, which never wins.

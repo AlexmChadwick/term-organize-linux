@@ -119,7 +119,7 @@ impl Ticket {
         &self.key
     }
 
-    /// False once the course was left, or the book was reset (a term change). Both set `cancel`.
+    /// False once the course was left, or a term change found no open window for it.
     pub fn wanted(&self) -> bool {
         !self.cancel.load(Ordering::SeqCst)
     }
@@ -217,12 +217,16 @@ impl LookupBook {
         }
     }
 
-    /// Term change: every lookup in flight becomes stale and every answer is forgotten.
-    pub fn reset(&mut self) {
-        for entry in self.entries.values() {
-            entry.cancel.store(true, Ordering::SeqCst);
-        }
-        self.entries.clear();
+    /// Term change: answers are forgotten and lookups in flight are cancelled, except
+    /// those `window_open` accepts. A course window keeps its own term.
+    pub fn reset(&mut self, window_open: impl Fn(&str, &CourseKey) -> bool) {
+        self.entries.retain(|(term, key), entry| {
+            let keep = entry.state == PageState::Loading && window_open(term, key);
+            if !keep {
+                entry.cancel.store(true, Ordering::SeqCst);
+            }
+            keep
+        });
     }
 
     /// Stores a finished lookup. Dropped (and the entry released) when the term changed,
@@ -371,7 +375,7 @@ mod tests {
     fn reset_makes_an_in_flight_lookup_stale_even_for_the_same_term() {
         let mut book = LookupBook::new();
         let ticket = book.begin("202710", &key()).unwrap();
-        book.reset();
+        book.reset(|_, _| false);
         assert!(!ticket.wanted());
         let second = book.begin("202710", &key()).unwrap();
         assert!(second.wanted());
@@ -385,6 +389,25 @@ mod tests {
             Applied::Stored
         );
         assert_eq!(book.state("202710", &key()), Some(&PageState::NotListed));
+    }
+
+    #[test]
+    fn a_term_change_keeps_only_pending_lookups_with_an_open_window() {
+        let mut book = LookupBook::new();
+        let other = CourseKey::parse("CS 2500").unwrap();
+        let open = book.begin("202710", &key()).unwrap();
+        let closed = book.begin("202710", &other).unwrap();
+        let answered = book.begin("202730", &key()).unwrap();
+        book.finish(&answered, "202730", true, Ok(None));
+        book.reset(|_, course| *course == key());
+        assert!(open.wanted());
+        assert!(!closed.wanted());
+        assert!(book.state("202710", &other).is_none());
+        assert!(book.state("202730", &key()).is_none());
+        assert_eq!(
+            book.finish(&open, "202710", true, Ok(None)),
+            Applied::Stored
+        );
     }
 
     #[test]
