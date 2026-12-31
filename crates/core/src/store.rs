@@ -552,12 +552,10 @@ pub fn keep_local_sharing(imported: &mut UserData, local: &UserData) {
         .clone_from(&local.preferences.folder_sync_path);
 }
 
-/// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores private audit fields from the local plan with the same id.
-pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let Some(mut data) = import_json(text) else {
-        return local.clone();
-    };
+/// Restore local private audit fields for matching plans. A rejected copy
+/// must stay distinguishable from a valid copy identical to the local data.
+pub fn import_folder_json(text: &str, local: &UserData) -> Option<UserData> {
+    let mut data = import_json(text)?;
     keep_local_sharing(&mut data, local);
     for plan in &mut data.degree_plans {
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
@@ -566,7 +564,7 @@ pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
             plan.imported_from = mine.imported_from.clone().or(plan.imported_from.take());
         }
     }
-    data
+    Some(data)
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -676,7 +674,7 @@ mod tests {
         for private in ["SyntheticName", "TEST-ID", "importedFrom"] {
             assert!(!redacted.contains(private));
         }
-        assert_eq!(import_folder_json(&redacted, &local), local);
+        assert_eq!(import_folder_json(&redacted, &local), Some(local.clone()));
         assert!(export_json(&local, true).contains("SyntheticName-TEST-ID.pdf"));
     }
 
@@ -686,13 +684,13 @@ mod tests {
         local.create_plan("Current", "202710");
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some("local".into());
-        assert_eq!(import_folder_json(r#"{"searchHistory":[]}"#, &local), local);
+        assert!(import_folder_json(r#"{"searchHistory":[]}"#, &local).is_none());
 
         let mut remote = UserData::default();
         remote.preferences.include_student_in_export = true;
         remote.preferences.folder_sync_path = Some("remote".into());
         remote.create_plan("Imported", "202710");
-        let pulled = import_folder_json(&export_json(&remote, false), &local);
+        let pulled = import_folder_json(&export_json(&remote, false), &local).unwrap();
         assert_eq!(pulled.plans, remote.plans);
         assert_eq!(pulled.preferences, local.preferences);
     }
@@ -709,7 +707,7 @@ mod tests {
         let mut shared = local.clone();
         shared.degree_plans.push(folder_only.clone());
         let folder = export_json(&shared, false);
-        let imported = import_folder_json(&folder, &local);
+        let imported = import_folder_json(&folder, &local).unwrap();
         let find = |id: &uuid::Uuid| {
             imported
                 .degree_plans
@@ -741,7 +739,7 @@ mod tests {
             degree_plans: vec![plan],
             ..UserData::default()
         };
-        let imported = import_folder_json(&folder, &local);
+        let imported = import_folder_json(&folder, &local).unwrap();
         assert_eq!(
             imported.degree_plans[0].student_name.as_deref(),
             Some("Folder")

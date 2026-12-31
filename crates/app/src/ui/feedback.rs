@@ -160,17 +160,8 @@ impl Shell {
         };
         state.data = data;
         state.stamp = stamp;
-        if state.data.preferences.folder_sync_enabled {
-            if let Some(dir) = &state.data.preferences.folder_sync_path {
-                let dir = PathBuf::from(dir);
-                let text = store::export_json(&state.data, false);
-                if std::fs::create_dir_all(&dir)
-                    .and_then(|_| std::fs::write(dir.join("user.json"), text))
-                    .is_err()
-                {
-                    self.error("Saved locally. Could not write to the sync folder.");
-                }
-            }
+        if let Err(message) = state.folder_sync.push(&state.data) {
+            self.error(message);
         }
         true
     }

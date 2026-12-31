@@ -90,7 +90,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `termorganize://` and `neuclasssearch://` | `links.rs`, opened from the command line and the `.desktop` MimeType | ported |
 | PDF Open With | `MimeType=application/pdf` and a path argument | ported |
 | User data JSON, export and import | Import requires a complete version 1 backup. It keeps this device's export consent and folder sync settings | ported |
-| iCloud / CloudKit merge | At launch, a newer folder copy replaces local data. Color scheme, seat interval, export consent and sync settings stay local. No CloudKit | substituted |
+| iCloud / CloudKit merge | At launch, a newer valid folder copy replaces local data. Color scheme, seat interval, export consent and sync settings stay local. An unreadable or unsupported copy pauses writes to that folder until the problem is resolved and the app restarts. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
 | Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |
 

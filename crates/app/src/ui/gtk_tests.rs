@@ -227,7 +227,8 @@ fn import_discards_generated_sections_only_after_saving_the_new_plan() {
     let shell = test_shell(local);
     let state = shell.borrow().state.clone();
     let mut section = state.borrow().index.catalog.sections[0].clone();
-    let first = GeneratedSchedule::from_sections(&[section.clone()], &Default::default());
+    let first =
+        GeneratedSchedule::from_sections(std::slice::from_ref(&section), &Default::default());
     section.crn = "54321".into();
     let second = GeneratedSchedule::from_sections(&[section], &Default::default());
     state.borrow_mut().generated = vec![first, second];
@@ -278,13 +279,19 @@ fn rejected_newer_folder_copy_survives_a_local_save() {
     local.preferences.folder_sync_enabled = true;
     local.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
     let shell = test_shell(local);
-    let warned = !shell.borrow().notices.borrow().is_empty();
+    let warning = shell
+        .borrow()
+        .notices
+        .borrow()
+        .front()
+        .and_then(|notice| notice.upgrade())
+        .and_then(|notice| notice.title());
     remember_recent(&shell, &CourseKey::parse("TEST 1000").unwrap());
     let saved = store::load_user_checked(&shell.borrow().user_dir).unwrap();
     assert_eq!(saved.plans[0].id, plan.id);
     assert_eq!(saved.recents.len(), 1);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    assert!(warned, "expected a startup warning about the sync copy");
+    assert_eq!(warning.as_deref(), Some(folder_sync::PAUSED));
     close_shell(&shell);
     std::fs::remove_dir_all(folder).unwrap();
 }

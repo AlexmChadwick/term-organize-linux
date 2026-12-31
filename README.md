@@ -14,7 +14,7 @@ An instructor address is kept only when its domain is exactly `northeastern.edu`
 
 The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist are stored locally. You can export a copy or enable folder sync. A degree-audit PDF and its filename can contain a student name and ID. The app keeps the student fields and source filename in your local plan. Folder sync always omits all three. JSON exports omit them unless you enable "Include student name and ID in exports". The local MCP server does not return the student name or ID.
 
-Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements uses `catalog.northeastern.edu` for relative paths. If you enter a full HTTP or HTTPS URL, the app requests that address.
 
 ## What it does
 
@@ -62,7 +62,11 @@ Shortcuts:
 
 Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove its limit. For schedule credits, one value sets an exact target. Clear both the minimum and maximum and press Enter to remove the credit target. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
 
-In Preferences, **Import data** replaces your plans and other data from a complete version 1 JSON backup. It keeps your local student export setting, sync switch and sync folder path. Press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type. If the local save fails, fix the write problem and press Enter again to retry the same path.
+In Preferences, **Import data** replaces your plans and other data from a complete version 1 JSON backup. It keeps your local student export setting, sync switch and sync folder path. After a successful import, focus returns to **Import data**. Generate a new schedule before copying CRNs or exporting a calendar.
+
+Press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type. If the local save fails, fix the write problem and press Enter again to retry the same path.
+
+With folder sync enabled, the app loads a newer valid `user.json` from that folder at launch. If the file is unreadable, incomplete or unsupported, the app warns you and pauses writes to that folder. Local saves continue. Let the transfer finish, repair the file or move it aside, then restart Term Organize. Only a copy newer than your local file loads automatically.
 
 ## Build, test, and run
 

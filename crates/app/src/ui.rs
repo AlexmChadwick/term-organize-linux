@@ -34,6 +34,7 @@ use gtk::{gio, glib};
 mod accessibility;
 mod feedback;
 mod focus;
+mod folder_sync;
 mod gap;
 #[cfg(test)]
 mod gtk_tests;
@@ -84,6 +85,7 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    folder_sync: folder_sync::FolderSync,
 }
 
 struct Shell {
@@ -218,17 +220,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         return;
     };
     let user_dir = store::data_dir();
-    let (mut data, mut stamp) = store::load_stamped(&user_dir);
+    let (mut data, stamp) = store::load_stamped(&user_dir);
     if data.preferences.selected_term_code.is_none() {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
-    }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&user_dir, &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
     }
     let shell = build_shell(app, index, data, stamp, user_dir);
     show_shell(app, shell, open, smoke);
@@ -241,7 +235,9 @@ fn build_shell(
     mut stamp: store::FileStamp,
     user_dir: PathBuf,
 ) -> Rc<RefCell<Shell>> {
-    pull_folder(&mut data, stamp.mtime);
+    // Compare the original file times before a credit correction can save locally.
+    let mut folder_sync = folder_sync::FolderSync::default();
+    folder_sync.pull(&mut data, stamp.mtime);
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -280,6 +276,7 @@ fn build_shell(
         dismissed_pairs: vec![],
         missing_watch: HashSet::new(),
         stamp,
+        folder_sync,
     }));
 
     let sidebar = gtk::ListBox::new();
@@ -430,6 +427,17 @@ fn build_shell(
         }
     });
 
+    window.connect_map({
+        let shell = Rc::downgrade(&shell);
+        move |_| {
+            let Some(shell) = shell.upgrade() else { return };
+            let shell = shell.borrow();
+            let state = shell.state.borrow();
+            if state.folder_sync.is_paused(&state.data) {
+                shell.error(folder_sync::PAUSED);
+            }
+        }
+    });
     wire_actions(&shell);
     shell
 }
@@ -4631,10 +4639,15 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     shell.borrow().preferences.set(Some(&window));
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
-    populate_settings(shell, &window);
+    let (scheme, _) = populate_settings(shell, &window);
+    window.present();
+    scheme.grab_focus();
 }
 
-fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow) {
+fn populate_settings(
+    shell: &Rc<RefCell<Shell>>,
+    window: &adw::PreferencesWindow,
+) -> (adw::ComboRow, adw::ActionRow) {
     let page = adw::PreferencesPage::new();
     page.set_title("General");
     page.set_icon_name(Some("preferences-system-symbolic"));
@@ -4746,7 +4759,9 @@ fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Import keeps your export and sync settings. At launch, a newer copy in your sync folder replaces local data."));
+    data_group.set_description(Some(
+        "Import keeps your export and sync settings. At launch, a newer valid sync copy replaces local data. Sync pauses if the copy is unreadable or unsupported.",
+    ));
     let include = adw::SwitchRow::new();
     include.set_title("Include student name and ID in exports");
     include.set_subtitle(
@@ -4845,8 +4860,7 @@ fn populate_settings(shell: &Rc<RefCell<Shell>>, window: &adw::PreferencesWindow
     about.add(&privacy);
     page.add(&about);
     window.add(&page);
-    window.present();
-    scheme.grab_focus();
+    (scheme, import)
 }
 
 fn open_about(shell: &Rc<RefCell<Shell>>) {
@@ -4931,6 +4945,8 @@ fn apply_backup(shell: &Rc<RefCell<Shell>>, imported: Option<UserData>) {
             state.data = previous;
             return;
         }
+        state.generated.clear();
+        state.picked = 0;
         apply_scheme(&state.data.preferences);
     }
     refresh(shell);
@@ -4939,7 +4955,8 @@ fn apply_backup(shell: &Rc<RefCell<Shell>>, imported: Option<UserData>) {
         if let Some(page) = window.visible_page() {
             window.remove(&page);
         }
-        populate_settings(shell, &window);
+        let (_, import) = populate_settings(shell, &window);
+        import.grab_focus();
     }
     toast(shell, "Data imported");
 }
@@ -5200,27 +5217,6 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         state.stamp = stamp;
     }
     refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData, local_time: Option<std::time::SystemTime>) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
-    };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-        }
-    }
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
