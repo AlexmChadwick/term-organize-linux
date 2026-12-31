@@ -31,8 +31,18 @@ use uuid::Uuid;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+mod accessibility;
+mod feedback;
+mod focus;
+mod folder_sync;
 mod gap;
+#[cfg(test)]
+mod gtk_tests;
+mod schedule_edits;
+mod validation;
+use feedback::{chosen_path, error_notice, toast};
 pub(crate) use gap::index_for_code;
+use validation::{parse_clock, Filter};
 
 const AREAS: &[(&str, &str)] = &[
     ("system-search-symbolic", "Search"),
@@ -75,42 +85,25 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
-}
-
-/// Which text field should keep the caret after a rebuild.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeepFocus {
-    Search,
-    Subject,
-    Professors,
-    RoomBuilding,
-    RoomDate,
-}
-
-impl KeepFocus {
-    fn widget_name(self) -> &'static str {
-        match self {
-            Self::Search => "to-focus-search",
-            Self::Subject => "to-focus-subject",
-            Self::Professors => "to-focus-professors",
-            Self::RoomBuilding => "to-focus-rooms",
-            Self::RoomDate => "to-focus-room-date",
-        }
-    }
+    folder_sync: folder_sync::FolderSync,
 }
 
 struct Shell {
+    user_dir: PathBuf,
     state: Rc<RefCell<State>>,
     content: gtk::Box,
     toast: adw::ToastOverlay,
+    notices: feedback::Notices,
+    preferences_notices: feedback::Notices,
+    preferences: glib::WeakRef<adw::PreferencesWindow>,
     window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
     title: adw::WindowTitle,
     sidebar: gtk::ListBox,
     guard: Cell<bool>,
-    windows: RefCell<Vec<adw::Window>>,
+    rendered_area: Cell<i32>,
+    windows: RefCell<Vec<Rc<feedback::DetailWindow>>>,
     term_menu: gtk::DropDown,
-    keep_focus: Cell<Option<KeepFocus>>,
     /// Divider share captured before an external reload, consumed by the rebuilt page.
     reload_pane_share: Cell<Option<f64>>,
     /// Owns the `user.json` monitor. Dropping it would stop reload events.
@@ -147,29 +140,30 @@ pub fn run(open: Option<String>, smoke: bool) {
     app.run_with_args(&["termorganize"]);
 }
 
+const SHORTCUTS: &[(&str, &[&str])] = &[
+    ("new-schedule", &["<primary>n"]),
+    ("new-degree", &["<primary><shift>n"]),
+    ("import-degree", &["<primary>o"]),
+    ("export", &["<primary>e"]),
+    ("reload", &["<primary>r"]),
+    ("focus-search", &["<primary>f"]),
+    ("settings", &["<primary>comma"]),
+    ("toggle-sidebar", &["<primary><alt>0", "F9"]),
+    ("area0", &["<primary>1"]),
+    ("area1", &["<primary>2"]),
+    ("area2", &["<primary>3"]),
+    ("area3", &["<primary>4"]),
+    ("area4", &["<primary>5"]),
+    ("area5", &["<primary>6"]),
+    ("area6", &["<primary>7"]),
+    ("area7", &["<primary>8"]),
+    ("copy", &["<primary><shift>c"]),
+    ("print", &["<primary>p"]),
+    ("quit", &["<primary>q"]),
+];
+
 fn install_actions(app: &adw::Application) {
-    let shortcuts = [
-        ("new-schedule", &["<primary>n"][..]),
-        ("new-degree", &["<primary><shift>n"]),
-        ("import-degree", &["<primary>o"]),
-        ("export", &["<primary>e"]),
-        ("reload", &["<primary>r"]),
-        ("focus-search", &["<primary>f"]),
-        ("settings", &["<primary>comma"]),
-        ("toggle-sidebar", &["<primary><alt>0", "F9"]),
-        ("area0", &["<primary>1"]),
-        ("area1", &["<primary>2"]),
-        ("area2", &["<primary>3"]),
-        ("area3", &["<primary>4"]),
-        ("area4", &["<primary>5"]),
-        ("area5", &["<primary>6"]),
-        ("area6", &["<primary>7"]),
-        ("area7", &["<primary>8"]),
-        ("copy", &["<primary>c"]),
-        ("print", &["<primary>p"]),
-        ("quit", &["<primary>q"]),
-    ];
-    for (name, accels) in shortcuts {
+    for (name, accels) in SHORTCUTS {
         app.set_accels_for_action(&format!("win.{name}"), accels);
     }
     let menu = gio::Menu::new();
@@ -186,6 +180,7 @@ fn install_actions(app: &adw::Application) {
     for (i, (_, name)) in AREAS.iter().enumerate() {
         view.append(Some(name), Some(&format!("win.area{i}")));
     }
+    view.append(Some("Focus Search"), Some("win.focus-search"));
     view.append(Some("Show or Hide Sidebar"), Some("win.toggle-sidebar"));
     menu.append_submenu(Some("_View"), &view);
     let schedule = gio::Menu::new();
@@ -224,28 +219,35 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.present();
         return;
     };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
+    let user_dir = store::data_dir();
+    let (mut data, stamp) = store::load_stamped(&user_dir);
     if data.preferences.selected_term_code.is_none() {
         data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
     }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    pull_folder(&mut data);
+    let shell = build_shell(app, index, data, stamp, user_dir);
+    show_shell(app, shell, open, smoke);
+}
+
+fn build_shell(
+    app: &adw::Application,
+    index: CatalogIndex,
+    mut data: UserData,
+    mut stamp: store::FileStamp,
+    user_dir: PathBuf,
+) -> Rc<RefCell<Shell>> {
+    // Compare the original file times before a credit correction can save locally.
+    let mut folder_sync = folder_sync::FolderSync::default();
+    folder_sync.pull(&mut data, stamp.mtime);
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
+        if let Ok((saved, next)) = store::save_merging(&user_dir, &data, &stamp) {
             data = saved;
             stamp = next;
         }
     }
     apply_scheme(&data.preferences);
+
     let term_name = index.catalog.term.name();
     let state = Rc::new(RefCell::new(State {
         index,
@@ -271,17 +273,23 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         course_notes: HashMap::new(),
         term_codes: vec![],
         term_labels: vec![],
-        dismissed_pairs: gap::load_dismissed(),
+        dismissed_pairs: vec![],
         missing_watch: HashSet::new(),
         stamp,
+        folder_sync,
     }));
-    load_saved_requirements(&state);
 
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("navigation-sidebar");
+    accessibility::label(&sidebar, "Views");
     sidebar.set_selection_mode(gtk::SelectionMode::Single);
-    for (icon, name) in AREAS {
-        sidebar.append(&sidebar_row(icon, name));
+    for (index, (icon, name)) in AREAS.iter().enumerate() {
+        let row = sidebar_row(icon, name);
+        row.update_property(&[
+            gtk::accessible::Property::Label(name),
+            gtk::accessible::Property::KeyShortcuts(&format!("Control+{}", index + 1)),
+        ]);
+        sidebar.append(&row);
     }
     let sidebar_scroll = gtk::ScrolledWindow::builder()
         .child(&sidebar)
@@ -317,6 +325,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
     let term = gtk::DropDown::from_strings(&[term_name.as_str()]);
+    accessibility::label(&term, "Academic term");
     term.set_tooltip_text(Some(
         "Term. Cached terms open immediately. Any other Banner term is downloaded and kept.",
     ));
@@ -325,6 +334,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         .icon_name("open-menu-symbolic")
         .build();
     menu_button.set_menu_model(Some(&menu_model()));
+    accessibility::label(&menu_button, "Main menu");
     header.pack_end(&menu_button);
 
     let toast = adw::ToastOverlay::new();
@@ -348,17 +358,21 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     window.add_css_class("termorganize");
 
     let shell = Rc::new(RefCell::new(Shell {
+        user_dir,
         state,
         content,
         toast: toast.clone(),
+        notices: Default::default(),
+        preferences_notices: Default::default(),
+        preferences: glib::WeakRef::new(),
         window: window.clone(),
         split: split.clone(),
         title,
         sidebar: sidebar.clone(),
         guard: Cell::new(false),
+        rendered_area: Cell::new(-1),
         windows: RefCell::new(Vec::new()),
         term_menu: term.clone(),
-        keep_focus: Cell::new(None),
         reload_pane_share: Cell::new(None),
         user_monitor: None,
         course_loading: RefCell::new(HashSet::new()),
@@ -366,8 +380,6 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
     }));
-    gap::install_css();
-    gap::install_term_menu(&shell, smoke);
 
     sidebar.connect_row_selected({
         let shell = shell.clone();
@@ -391,6 +403,11 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         }
     });
 
+    sidebar.connect_row_activated({
+        let shell = shell.clone();
+        move |_, _| focus::enter(&shell.borrow())
+    });
+
     let split_for_size = split.clone();
     window.connect_notify_local(Some("default-width"), move |window, _| {
         let width = window.default_width();
@@ -410,7 +427,34 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         }
     });
 
+    window.connect_map({
+        let shell = Rc::downgrade(&shell);
+        move |_| {
+            let Some(shell) = shell.upgrade() else { return };
+            let shell = shell.borrow();
+            let state = shell.state.borrow();
+            if state.folder_sync.is_paused(&state.data) {
+                shell.error(folder_sync::PAUSED);
+            }
+        }
+    });
     wire_actions(&shell);
+    shell
+}
+
+fn show_shell(
+    app: &adw::Application,
+    shell: Rc<RefCell<Shell>>,
+    open: Option<String>,
+    smoke: bool,
+) {
+    let state = shell.borrow().state.clone();
+    state.borrow_mut().dismissed_pairs = gap::load_dismissed();
+    load_saved_requirements(&state);
+    gap::install_css();
+    gap::install_term_menu(&shell, smoke);
+    let window = shell.borrow().window.clone();
+    let sidebar = shell.borrow().sidebar.clone();
     if let Some(row) = sidebar.row_at_index(0) {
         sidebar.select_row(Some(&row));
     }
@@ -526,14 +570,27 @@ fn wire_actions(shell: &Rc<RefCell<Shell>>) {
     add("export", shell, export_user);
     add("reload", shell, refresh);
     add("focus-search", shell, |s| {
-        select_area(s, 0);
+        navigate(s, 0);
     });
     add("settings", shell, open_settings);
     add("about", shell, open_about);
     add("toggle-sidebar", shell, |s| {
         let split = s.borrow().split.clone();
-        split.set_show_content(!split.shows_content());
-        split.set_collapsed(!split.is_collapsed());
+        if !split.is_collapsed() {
+            split.set_collapsed(true);
+            focus::enter(&s.borrow());
+        } else if split.shows_content() {
+            if split.width() > 860 {
+                split.set_collapsed(false);
+            } else {
+                split.set_show_content(false);
+            }
+            if let Some(row) = s.borrow().sidebar.selected_row() {
+                row.grab_focus();
+            }
+        } else {
+            focus::enter(&s.borrow());
+        }
     });
     add("generate", shell, generate);
     add("copy", shell, copy_crns);
@@ -544,12 +601,20 @@ fn wire_actions(shell: &Rc<RefCell<Shell>>) {
     add("add-semester", shell, add_semester);
     add("autofill", shell, autofill_degree);
     add("quit", shell, |s| s.borrow().window.close());
-    for i in 0..8 {
+    for i in 0..AREAS.len() {
         let action = gio::SimpleAction::new(&format!("area{i}"), None);
         let shell = shell.clone();
-        action.connect_activate(move |_, _| select_area(&shell, i));
+        action.connect_activate(move |_, _| navigate(&shell, i as i32));
         window.add_action(&action);
     }
+}
+
+fn navigate(shell: &Rc<RefCell<Shell>>, index: i32) {
+    // Do not discard a pending search edit on a repeated Ctrl+F.
+    if shell.borrow().state.borrow().area != index {
+        select_area(shell, index);
+    }
+    focus::enter(&shell.borrow());
 }
 
 fn select_area(shell: &Rc<RefCell<Shell>>, index: i32) {
@@ -566,8 +631,12 @@ fn select_area(shell: &Rc<RefCell<Shell>>, index: i32) {
 }
 
 fn refresh(shell: &Rc<RefCell<Shell>>) {
+    let area = shell.borrow().state.borrow().area;
+    let same_page = shell.borrow().rendered_area.replace(area) == area;
+    let focus = same_page
+        .then(|| focus::Focus::capture(&shell.borrow()))
+        .flatten();
     let saved_scroll = scroll_values(shell.borrow().content.upcast_ref());
-    let area_before = shell.borrow().state.borrow().area;
     let (collapsed, shows_content) = {
         let shell_ref = shell.borrow();
         sidebar_after_reload(
@@ -608,6 +677,9 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
         (name.into(), sub)
     };
     shell_ref.title.set_title(&heading);
+    if let Some(content) = shell_ref.split.content() {
+        content.set_title(&heading);
+    }
     shell_ref.title.set_subtitle(&sub);
     // Rebuilding the page must not open the navigation sidebar. `default_width`
     // stays at the initial 1180 even after the window is narrowed or the user
@@ -615,10 +687,13 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
     shell_ref.split.set_collapsed(collapsed);
     shell_ref.split.set_show_content(shows_content);
     shell_ref.reload_pane_share.take();
-    if let Some(which) = shell_ref.keep_focus.take() {
-        restore_focus(&page, which);
+    drop(state);
+    if !collapsed || shows_content {
+        if let Some(focus) = focus {
+            focus.restore(&page, area);
+        }
     }
-    if area_before == shell_ref.state.borrow().area
+    if same_page
         && scroll_values(&page).len() == saved_scroll.len()
         && saved_scroll.iter().any(|value| *value > 1.0)
     {
@@ -699,23 +774,6 @@ fn apply_scroll(root: &gtk::Widget, values: &[f64]) {
     walk(root, values, &mut index);
 }
 
-fn restore_focus(root: &gtk::Widget, which: KeepFocus) {
-    let Some(widget) = find_named(root, which.widget_name()) else {
-        return;
-    };
-    glib::idle_add_local_once(move || {
-        if widget.parent().is_none() {
-            return;
-        }
-        if !widget.grab_focus() {
-            return;
-        }
-        if let Some(editable) = widget.dynamic_cast_ref::<gtk::Editable>() {
-            editable.set_position(-1);
-        }
-    });
-}
-
 fn find_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
     if widget.widget_name().as_str() == name {
         return Some(widget.clone());
@@ -728,10 +786,6 @@ fn find_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
         child = current.next_sibling();
     }
     None
-}
-
-fn hold_focus(shell: &Rc<RefCell<Shell>>, which: KeepFocus) {
-    shell.borrow().keep_focus.set(Some(which));
 }
 
 /// Sidebar flags to put back after a reload. The window's default width is not
@@ -831,16 +885,20 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Course, professor, CRN, or shorthand like orgo")
         .text(&query)
         .build();
-    entry.set_widget_name(KeepFocus::Search.widget_name());
+    focus::mark(&entry, "search");
+    entry.update_property(&[gtk::accessible::Property::KeyShortcuts("Control+f")]);
+    accessibility::entry_label(&entry, "Search courses, professors or CRNs");
     entry.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().query == text {
                 return;
             }
             shell.borrow().state.borrow_mut().query = text;
-            hold_focus(&shell, KeepFocus::Search);
             refresh(&shell);
         }
     });
@@ -848,6 +906,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let filters_box = wrapping_box();
     let open_only = gtk::CheckButton::with_label("Open seats");
     open_only.set_active(filters.open_seats_only);
+    focus::mark(&open_only, "open_only");
     open_only.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -857,6 +916,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     let honors = gtk::CheckButton::with_label("Honors");
     honors.set_active(filters.honors_only);
+    focus::mark(&honors, "honors");
     honors.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -866,6 +926,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     let no_prereqs = gtk::CheckButton::with_label("No prerequisites");
     no_prereqs.set_active(filters.no_prerequisites);
+    focus::mark(&no_prereqs, "no_prereqs");
     no_prereqs.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -875,6 +936,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     });
     let no_coreqs = gtk::CheckButton::with_label("No corequisites");
     no_coreqs.set_active(filters.no_corequisites);
+    focus::mark(&no_coreqs, "no_coreqs");
     no_coreqs.connect_toggled({
         let shell = shell.clone();
         move |b| {
@@ -887,7 +949,8 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .text(filters.subjects.iter().next().cloned().unwrap_or_default())
         .width_chars(8)
         .build();
-    subject.set_widget_name(KeepFocus::Subject.widget_name());
+    focus::mark(&subject, "subject");
+    accessibility::entry_label(&subject, "Filter by subject");
     subject.connect_changed({
         let shell = shell.clone();
         move |entry| {
@@ -906,7 +969,6 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 return;
             }
             shell.borrow().state.borrow_mut().filters = filters;
-            hold_focus(&shell, KeepFocus::Subject);
             refresh(&shell);
         }
     });
@@ -918,6 +980,8 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         SearchSort::Title => 2,
         SearchSort::OpenSeats => 3,
     });
+    focus::mark(&sort_box, "sort_box");
+    accessibility::label(&sort_box, "Sort courses by");
     sort_box.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -931,13 +995,13 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             refresh(&shell);
         }
     });
-    filters_box.append(&level_filter(shell, &filters));
-    filters_box.append(&open_only);
-    filters_box.append(&honors);
-    filters_box.append(&no_prereqs);
-    filters_box.append(&no_coreqs);
-    filters_box.append(&subject);
-    filters_box.append(&sort_box);
+    append_control(&filters_box, &level_filter(shell, &filters));
+    append_control(&filters_box, &open_only);
+    append_control(&filters_box, &honors);
+    append_control(&filters_box, &no_prereqs);
+    append_control(&filters_box, &no_coreqs);
+    append_control(&filters_box, &subject);
+    append_control(&filters_box, &sort_box);
     root.append(&filters_box);
     root.append(&search_filter_row(shell, &filters));
     root.append(&column_headers(shell));
@@ -948,7 +1012,13 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     if filters.active_count() > 0 {
         note = format!("{note} · {} filters", filters.active_count());
     }
-    root.append(&dim_label(&note));
+    let status = gtk::Label::builder()
+        .label(&note)
+        .xalign(0.0)
+        .accessible_role(gtk::AccessibleRole::Status)
+        .build();
+    status.add_css_class("dim-label");
+    root.append(&status);
     if rows.is_empty() {
         root.append(&dim_label(
             "Nothing matches. Try a course code, a shorter word, or clear a filter.",
@@ -1147,6 +1217,7 @@ fn course_list(
             let id = object.string().to_string();
             row.set_widget_name(&id);
             let Some(text) = texts.get(&id) else { return };
+            item.set_accessible_label(&accessibility::course_label(&id, text));
             if let Some(label) = label_named(&row, "code-label") {
                 label.set_text(&id);
             }
@@ -1179,6 +1250,14 @@ fn course_list(
     } else {
         "course-results"
     });
+    accessibility::label(
+        &view,
+        if saved {
+            "Saved courses"
+        } else {
+            "Course results"
+        },
+    );
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
     view.set_single_click_activate(false);
@@ -1198,11 +1277,13 @@ fn course_list(
         let selection_for_delete = selection.clone();
         let shell = shell.clone();
         let keys_controller = gtk::EventControllerKey::new();
-        keys_controller.connect_key_pressed(move |_, key, _, _| {
-            if !matches!(
-                key,
-                gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
-            ) {
+        keys_controller.connect_key_pressed(move |_, key, _, modifiers| {
+            if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
+                || !matches!(
+                    key,
+                    gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
+                )
+            {
                 return glib::Propagation::Proceed;
             }
             let position = selection_for_delete.selected();
@@ -1216,6 +1297,7 @@ fn course_list(
         });
         view.add_controller(keys_controller);
     }
+    attach_menu_key(&view);
     track_list_selection(&view, &selection, keys, on_selected);
     gtk::ScrolledWindow::builder()
         .child(&view)
@@ -1301,13 +1383,15 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     add.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
-        move |_| add_course_to_plan(&shell, &key)
+        move |_| {
+            add_course_to_plan(&shell, &key);
+        }
     });
-    bar.append(&save);
-    bar.append(&add);
-    bar.append(&refresh_sections);
+    append_control(&bar, &save);
+    append_control(&bar, &add);
+    append_control(&bar, &refresh_sections);
     root.append(&bar);
-    let heading = gtk::Label::new(Some(&format!("{}  {}", course.code(), course.title)));
+    let heading = accessibility::heading(&format!("{}  {}", course.code(), course.title), 1);
     heading.add_css_class("title-1");
     heading.set_xalign(0.0);
     heading.set_wrap(true);
@@ -1497,6 +1581,17 @@ fn section_list(
             let crn = object.string().to_string();
             row.set_widget_name(&crn);
             let Some(line) = by_crn.get(&crn) else { return };
+            item.set_accessible_label(&format!(
+                "CRN {crn}, section {}, {}, {}{}",
+                line.section.section_number,
+                line.seats,
+                line.summary,
+                if line.section.cps_only() == Some(true) {
+                    format!(", {CPS_ONLY_NOTE}")
+                } else {
+                    String::new()
+                }
+            ));
             if let Some(label) = label_named(&row, "section-title") {
                 label.set_text(&format!(
                     "CRN {} · {}",
@@ -1523,6 +1618,7 @@ fn section_list(
     selection.set_can_unselect(false);
     let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
     view.set_widget_name("section-results");
+    accessibility::label(&view, &format!("Sections for {course_title}"));
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
     view.set_single_click_activate(false);
@@ -1543,6 +1639,7 @@ fn section_list(
     details.set_margin_top(4);
     details.set_margin_bottom(8);
     let course_title = course_title.to_string();
+    attach_menu_key(&view);
     track_list_selection(&view, &selection, lines, {
         let shell = shell.clone();
         let details = details.clone();
@@ -1632,10 +1729,12 @@ fn fill_section_details(
     buttons.set_margin_start(12);
     buttons.set_margin_bottom(8);
     let copy = gtk::Button::with_label("Copy CRN");
+    accessibility::label(&copy, &format!("Copy CRN {}", section.crn));
     let crn = line.section.crn.clone();
     let shell_copy = shell.clone();
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
+    accessibility::label(&watch, &format!("Watch CRN {}", section.crn));
     let shell_watch = shell.clone();
     let section = line.section.clone();
     let course_title = course_title.to_string();
@@ -1687,6 +1786,7 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     install_proportional_pane(&paned, page_pane_share(shell, 0.32));
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
+    list.set_widget_name("to-list-subjects");
     for (code, name) in &subjects {
         let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
         row.set_hexpand(true);
@@ -1707,12 +1807,14 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&name_label);
         let item = gtk::ListBoxRow::new();
         item.set_child(Some(&row));
+        focus::mark(&item, &format!("subject-{code}"));
         list.append(&item);
     }
     if let Some(selected) = &selected {
         if let Some(i) = subjects.iter().position(|(c, _)| c == selected) {
             if let Some(row) = list.row_at_index(i as i32) {
                 list.select_row(Some(&row));
+                focus::mark(&row, "subjects");
             }
         }
     }
@@ -1813,21 +1915,25 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Name")
         .text(&query)
         .build();
-    entry.set_widget_name(KeepFocus::Professors.widget_name());
+    focus::mark(&entry, "professors");
+    accessibility::entry_label(&entry, "Search professors");
     entry.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().query == text {
                 return;
             }
             shell.borrow().state.borrow_mut().query = text;
-            hold_focus(&shell, KeepFocus::Professors);
             refresh(&shell);
         }
     });
     root.append(&entry);
     let list = gtk::ListBox::new();
+    list.set_widget_name("to-list-professors");
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
@@ -1844,6 +1950,7 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&label);
         row.append(&dim_label(&format!("{count} courses")));
         let item = gtk::ListBoxRow::new();
+        focus::mark(&item, &format!("professor-{name}"));
         item.set_child(Some(&row));
         attach_context_menu(
             &item,
@@ -2033,10 +2140,7 @@ fn split_free(stretches: &[std::ops::Range<i32>], marker: Option<i32>) -> Vec<(i
     out
 }
 
-fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let (day, query, date, bars, marker) = room_bars(shell);
-    let root = page_column("Free rooms", "Each bar is one room from 7:00 AM to 10:00 PM. Green is free. Gray is a class. A blue line marks the current time when the date is today.");
-    let controls = wrapping_box();
+fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
     let days = gtk::DropDown::from_strings(&[
         "Sunday",
         "Monday",
@@ -2047,6 +2151,23 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Saturday",
     ]);
     days.set_selected(day as u32);
+    focus::mark(&days, "room-day");
+    accessibility::label(&days, "Day");
+    let date_entry = gtk::Entry::builder()
+        .text(date)
+        .width_chars(12)
+        .tooltip_text("Date, YYYY-MM-DD")
+        .build();
+    focus::mark(&date_entry, "room-date");
+    accessibility::entry_label(&date_entry, "Date, YYYY-MM-DD");
+    (days, date_entry)
+}
+
+fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
+    let (day, query, date, bars, marker) = room_bars(shell);
+    let root = page_column("Free rooms", "Each bar is one room from 7:00 AM to 10:00 PM. Green is free. Gray is a class. A blue line marks the current time when the date is today.");
+    let controls = wrapping_box();
+    let (days, date_entry) = room_date_controls(day, &date);
     days.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -2054,21 +2175,17 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             refresh(&shell);
         }
     });
-    let date_entry = gtk::Entry::builder()
-        .text(&date)
-        .width_chars(12)
-        .tooltip_text("Date, YYYY-MM-DD")
-        .build();
-    date_entry.set_widget_name(KeepFocus::RoomDate.widget_name());
     date_entry.connect_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().room_date == text {
                 return;
             }
             shell.borrow().state.borrow_mut().room_date = text;
-            hold_focus(&shell, KeepFocus::RoomDate);
             refresh(&shell);
         }
     });
@@ -2076,22 +2193,25 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         .placeholder_text("Building, like WVH")
         .text(&query)
         .build();
-    search.set_widget_name(KeepFocus::RoomBuilding.widget_name());
+    focus::mark(&search, "rooms");
+    accessibility::entry_label(&search, "Search buildings");
     search.connect_search_changed({
         let shell = shell.clone();
         move |entry| {
+            if entry.root().is_none() {
+                return;
+            }
             let text = entry.text().to_string();
             if shell.borrow().state.borrow().room_query == text {
                 return;
             }
             shell.borrow().state.borrow_mut().room_query = text;
-            hold_focus(&shell, KeepFocus::RoomBuilding);
             refresh(&shell);
         }
     });
-    controls.append(&days);
-    controls.append(&date_entry);
-    controls.append(&search);
+    append_control(&controls, &days);
+    append_control(&controls, &date_entry);
+    append_control(&controls, &search);
     root.append(&controls);
     if bars.is_empty() {
         root.append(&dim_label("No rooms match. Try another building code."));
@@ -2127,14 +2247,17 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.set_margin_start(8);
     side.set_margin_end(8);
     let new_button = gtk::Button::with_label("New schedule");
+    focus::mark(&new_button, "new-schedule");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_schedule(&shell)
     });
     side.append(&new_button);
     let plans = gtk::ListBox::new();
+    plans.set_widget_name("to-list-schedules");
+    accessibility::label(&plans, "Schedule plans");
     plans.add_css_class("navigation-sidebar");
-    for (i, (id, name, count, primary)) in snapshot.plans.iter().enumerate() {
+    for (id, name, count, primary) in &snapshot.plans {
         let label = gtk::Label::new(Some(&format!(
             "{}{}",
             name,
@@ -2146,6 +2269,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         label.set_margin_start(8);
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&label));
+        focus::mark(&row, &format!("plan-{id}"));
         let plan_id = *id;
         attach_context_menu(
             &row,
@@ -2158,7 +2282,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         if snapshot.plan.as_ref().map(|p| p.id) == Some(*id) {
             plans.select_row(Some(&row));
         }
-        let _ = (i, count);
+        accessibility::label(&row, &accessibility::schedule_label(&label.text(), *count));
     }
     {
         let ids: Rc<Vec<Uuid>> = Rc::new(snapshot.plans.iter().map(|(id, _, _, _)| *id).collect());
@@ -2229,7 +2353,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             3 => export_png(&shell),
             _ => autofill_schedule(&shell),
         });
-        toolbar.append(&button);
+        focus::mark(&button, &format!("schedule-action-{action}"));
+        append_control(&toolbar, &button);
     }
     main.append(&toolbar);
     main.append(&heading_label("Courses"));
@@ -2237,6 +2362,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Drop a course here from search or a degree plan. Return opens it. Delete removes it.",
     ));
     let course_list = gtk::ListBox::new();
+    course_list.set_widget_name("to-list-courses");
+    accessibility::label(&course_list, "Courses in this schedule");
     course_list.add_css_class("boxed-list");
     course_list.set_selection_mode(gtk::SelectionMode::Single);
     course_list.set_activate_on_single_click(false);
@@ -2272,26 +2399,33 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
         if let Some((value, low, high)) = course.credits {
             let shell_spin = shell.clone();
-            text.append(&gap::credit_spin(low, high, value, move |chosen| {
-                {
-                    let shell_ref = shell_spin.borrow();
-                    let mut state = shell_ref.state.borrow_mut();
-                    planlogic::set_chosen_credits(
-                        &mut state.data,
-                        planlogic::CreditEdit::ScheduleRow {
-                            plan: schedule_id,
-                            row_id,
-                        },
-                        chosen,
-                    );
-                    persist(&mut state);
-                }
-                let later = shell_spin.clone();
-                glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                    refresh(&later);
-                    glib::ControlFlow::Break
-                });
-            }));
+            text.append(&gap::credit_spin(
+                row_id,
+                &course.key,
+                low,
+                high,
+                value,
+                move |chosen| {
+                    {
+                        let shell_ref = shell_spin.borrow();
+                        let mut state = shell_ref.state.borrow_mut();
+                        planlogic::set_chosen_credits(
+                            &mut state.data,
+                            planlogic::CreditEdit::ScheduleRow {
+                                plan: schedule_id,
+                                row_id,
+                            },
+                            chosen,
+                        );
+                        shell_ref.persist(&mut state);
+                    }
+                    let later = shell_spin.clone();
+                    glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                        refresh(&later);
+                        glib::ControlFlow::Break
+                    });
+                },
+            ));
         }
         row.append(&text);
         let remove = gtk::Button::with_label("Remove");
@@ -2300,6 +2434,9 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
         item.set_child(Some(&row));
+        focus::mark(&item, &format!("course-{row_id}"));
+        accessibility::label(&item, &label.text());
+        accessibility::label(&remove, &format!("Remove {} from schedule", course.key));
         let key_menu = course.key.clone();
         attach_context_menu(
             &item,
@@ -2351,12 +2488,16 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let add = gtk::Entry::builder()
         .placeholder_text("Add a code, like CS 3000")
         .build();
+    focus::mark(&add, "schedule-add");
+    accessibility::entry_label(&add, "Add course to schedule");
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
-            if let Some(key) = CourseKey::parse(&entry.text()) {
-                add_course_to_plan(&shell, &key);
-                entry.set_text("");
+            let Some(key) = CourseKey::parse(entry.text().trim()) else {
+                return feedback::invalid(&shell, entry, "Use a course code like CS 3000.");
+            };
+            if add_course_to_plan(&shell, &key) {
+                refresh(&shell);
             }
         }
     });
@@ -2376,6 +2517,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         )));
         let list = gtk::ListBox::new();
         list.add_css_class("boxed-list");
+        list.set_widget_name("to-list-generated");
+        accessibility::label(&list, "Generated schedules");
         for (i, item) in snapshot.generated.iter().enumerate() {
             let text = format!("{}. {}  ·  {}", i + 1, item.crns, item.reasons);
             let label = gtk::Label::new(Some(&text));
@@ -2387,6 +2530,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             let row = gtk::ListBoxRow::new();
             row.set_child(Some(&label));
             list.append(&row);
+            focus::mark(&row, &format!("generated-{i}"));
+            accessibility::label(&row, &text);
             if i == snapshot.picked {
                 list.select_row(Some(&row));
             }
@@ -2397,6 +2542,9 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 let Some(row) = row else { return };
                 let index = row.index();
                 if index < 0 {
+                    return;
+                }
+                if shell.borrow().state.borrow().picked == index as usize {
                     return;
                 }
                 shell.borrow().state.borrow_mut().picked = index as usize;
@@ -2416,7 +2564,10 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             main.append(&dim_label(text));
         }
     }
-    let drawing = gtk::DrawingArea::new();
+    let drawing = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Img)
+        .build();
+    accessibility::label(&drawing, &accessibility::week_label(&snapshot.blocks));
     drawing.set_content_height(360);
     drawing.set_hexpand(true);
     let blocks = snapshot.blocks.clone();
@@ -2643,6 +2794,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.set_margin_top(8);
     side.set_margin_start(8);
     let new_button = gtk::Button::with_label("New degree plan");
+    focus::mark(&new_button, "new-degree");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_degree(&shell)
@@ -2656,6 +2808,8 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.append(&import);
     let list = gtk::ListBox::new();
     list.add_css_class("navigation-sidebar");
+    list.set_widget_name("to-list-degrees");
+    accessibility::label(&list, "Degree plans");
     for (id, name) in &snap.plans {
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
@@ -2664,6 +2818,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         label.set_margin_start(8);
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(&label));
+        focus::mark(&row, &format!("plan-{id}"));
         let plan_id = *id;
         attach_context_menu(
             &row,
@@ -2672,6 +2827,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 move || delete_degree_plan_ui(&shell, plan_id)
             })],
         );
+        accessibility::label(&row, name);
         list.append(&row);
         if snap.id == Some(*id) {
             list.select_row(Some(&row));
@@ -2741,10 +2897,11 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             2 => autofill_degree(&shell),
             _ => load_requirements(&shell),
         });
-        tools.append(&button);
+        focus::mark(&button, &format!("degree-action-{which}"));
+        append_control(&tools, &button);
     }
     main.append(&tools);
-    let plan_title = gtk::Label::new(Some(&snap.title));
+    let plan_title = accessibility::heading(&snap.title, 1);
     plan_title.add_css_class("title-1");
     plan_title.set_xalign(0.0);
     plan_title.set_wrap(true);
@@ -2762,7 +2919,9 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "A path from the university catalog, used when you load requirements.",
     ));
     let path = adw::EntryRow::new();
-    path.set_title("Path");
+    focus::mark(&path, "catalog-path");
+    path.set_title("Catalog path");
+    accessibility::entry_label(&path, "Catalog path");
     path.set_text(&snap.catalog_path);
     path.connect_changed({
         let shell = shell.clone();
@@ -2788,11 +2947,15 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let add = gtk::Entry::builder()
         .placeholder_text("Add CS 3000 to the last semester")
         .build();
+    focus::mark(&add, "degree-add");
+    accessibility::entry_label(&add, "Add course to last semester");
     add.connect_activate({
         let shell = shell.clone();
         move |entry| {
-            add_degree_course(&shell, &entry.text());
-            entry.set_text("");
+            let Some(key) = CourseKey::parse(entry.text().trim()) else {
+                return feedback::invalid(&shell, entry, "Use a course code like CS 3000.");
+            };
+            add_degree_course(&shell, key);
         }
     });
     main.append(&add);
@@ -2930,28 +3093,15 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
 }
 
 fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let rows = {
+    let (rows, missing) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let now = now_secs();
-        state
-            .data
-            .watchlist
-            .iter()
-            .map(|w| {
-                let missing = state.missing_watch.contains(&w.id());
-                (
-                    w.crn.clone(),
-                    w.course_key.clone(),
-                    format!("{} · {}", w.course_key, w.course_title),
-                    watchlist::row_line(w, missing, now),
-                    w.notify_on_waitlist,
-                )
-            })
-            .collect::<Vec<_>>()
+        (state.data.watchlist.clone(), state.missing_watch.clone())
     };
+    let now = now_secs();
     let root = page_column("Watchlist", "Seat alerts run while Term Organize is open, and termorganize --seat-watch can run from a timer.");
     let check = gtk::Button::with_label("Check seats");
+    focus::mark(&check, "check-seats");
     check.add_css_class("suggested-action");
     check.set_halign(gtk::Align::Start);
     check.connect_clicked({
@@ -2972,12 +3122,15 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
-    let watched: Rc<Vec<(String, CourseKey)>> = Rc::new(
-        rows.iter()
-            .map(|(crn, key, _, _, _)| (crn.clone(), key.clone()))
-            .collect(),
-    );
-    for (crn, key, title, seats, wait) in rows {
+    list.set_widget_name("to-list-watched");
+    accessibility::label(&list, "Watched sections");
+    let watched = Rc::new(rows);
+    for watch in watched.iter() {
+        let id = watch.id();
+        let label = accessibility::watch_label(watch);
+        let is_missing = missing.contains(&id);
+        let seats = watchlist::row_line(watch, is_missing, now);
+        let spoken = watchlist::WatchStatus::of(watch, is_missing).spoken_detail(watch);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(8);
         row.set_margin_bottom(8);
@@ -2987,41 +3140,50 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         text.set_hexpand(true);
         text.append(
             &gtk::Label::builder()
-                .label(format!("CRN {crn} · {title}"))
+                .label(format!("{label} · {}", watch.course_title))
+                .wrap(true)
                 .xalign(0.0)
                 .build(),
         );
         text.append(&dim_label(&seats));
         row.append(&text);
         let toggle = gtk::CheckButton::with_label("Waitlist");
-        toggle.set_active(wait);
+        focus::mark(&toggle, &format!("waitlist-{id}"));
+        accessibility::label(&toggle, &format!("Waitlist alerts for {label}"));
+        toggle.set_active(watch.notify_on_waitlist);
         let shell_t = shell.clone();
-        let crn_t = crn.clone();
-        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &crn_t, b.is_active()));
+        let waitlist_id = id.clone();
+        toggle.connect_toggled(move |b| {
+            change_watch(&shell_t, &waitlist_id, WatchChange::Waitlist(b.is_active()))
+        });
         let remove = gtk::Button::with_label("Remove");
         let shell_r = shell.clone();
-        let crn_r = crn.clone();
-        remove.connect_clicked(move |_| remove_watch(&shell_r, &crn_r));
+        focus::mark(&remove, &format!("remove-watch-{id}"));
+        accessibility::label(&remove, &format!("Remove {label}"));
+        let remove_id = id.clone();
+        remove.connect_clicked(move |_| change_watch(&shell_r, &remove_id, WatchChange::Remove));
         row.append(&toggle);
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
+        focus::mark(&item, &format!("watch-{id}"));
+        accessibility::label(&item, &format!("{label}, {spoken}"));
         item.set_child(Some(&row));
         attach_context_menu(
             &item,
             vec![
                 menu_action("Open", {
                     let shell = shell.clone();
-                    let key = key.clone();
+                    let key = watch.course_key.clone();
                     move || gap::open_course_window(&shell, &key)
                 }),
                 menu_action("Copy CRN", {
                     let shell = shell.clone();
-                    let crn = crn.clone();
+                    let crn = watch.crn.clone();
                     move || copy_text(&shell, &crn, "CRN copied")
                 }),
                 menu_action("Remove", {
                     let shell = shell.clone();
-                    move || remove_watch(&shell, &crn)
+                    move || change_watch(&shell, &id, WatchChange::Remove)
                 }),
             ],
         );
@@ -3031,16 +3193,16 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let shell = shell.clone();
         let watched = watched.clone();
         move |_, row| {
-            if let Some((_, key)) = watched.get(row.index() as usize) {
-                gap::open_course_window(&shell, key);
+            if let Some(watch) = watched.get(row.index() as usize) {
+                gap::open_course_window(&shell, &watch.course_key);
             }
         }
     });
     attach_delete_key(&list, {
         let shell = shell.clone();
         Rc::new(move |index| {
-            if let Some((crn, _)) = watched.get(index as usize) {
-                remove_watch(&shell, crn);
+            if let Some(watch) = watched.get(index as usize) {
+                change_watch(&shell, &watch.id(), WatchChange::Remove);
             }
         })
     });
@@ -3387,6 +3549,22 @@ fn attach_context_menu(widget: &impl IsA<gtk::Widget>, entries: Vec<MenuAction>)
     let click = gtk::GestureClick::new();
     click.set_button(3);
     let entries = Rc::new(entries);
+    let group = gio::SimpleActionGroup::new();
+    let open = gio::SimpleAction::new("open", None);
+    open.connect_activate({
+        let entries = entries.clone();
+        let weak = widget.as_ref().downgrade();
+        move |_, _| {
+            if let Some(widget) = weak.upgrade() {
+                show_context_menu(&widget, 12.0, widget.height() as f64 / 2.0, &entries);
+            }
+        }
+    });
+    group.add_action(&open);
+    widget.insert_action_group("row-menu", Some(&group));
+    if widget.is::<gtk::ListBoxRow>() {
+        attach_menu_key(widget);
+    }
     click.connect_pressed(move |gesture, _, x, y| {
         let _ = gesture.set_state(gtk::EventSequenceState::Claimed);
         let Some(widget) = gesture.widget() else {
@@ -3395,6 +3573,34 @@ fn attach_context_menu(widget: &impl IsA<gtk::Widget>, entries: Vec<MenuAction>)
         show_context_menu(&widget, x, y, &entries);
     });
     widget.add_controller(click);
+}
+
+// ListView puts focus on its own wrapper, not on the recycled child.
+// Resolve the current binding at key time, as we do for pointer actions.
+fn attach_menu_key(widget: &impl IsA<gtk::Widget>) {
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(|controller, key, _, modifiers| {
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        if !(key == gtk::gdk::Key::Menu && modifiers.is_empty()
+            || key == gtk::gdk::Key::F10 && modifiers == gtk::gdk::ModifierType::SHIFT_MASK)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(widget) = controller.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        let target = if let Some(view) = widget.downcast_ref::<gtk::ListView>() {
+            focus::selected_id(view).and_then(|id| find_named(&widget, &id))
+        } else {
+            widget.has_focus().then_some(widget)
+        };
+        if target.is_some_and(|row| row.activate_action("row-menu.open", None).is_ok()) {
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    widget.add_controller(keys);
 }
 
 fn show_context_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, entries: &[MenuAction]) {
@@ -3413,8 +3619,8 @@ fn show_context_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, entries: &[
         let action = Rc::clone(action);
         let popover = popover.clone();
         button.connect_clicked(move |_| {
-            action();
             popover.popdown();
+            action();
         });
         box_.append(&button);
     }
@@ -3427,11 +3633,13 @@ fn show_context_menu(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, entries: &[
 
 fn attach_delete_key(list: &gtk::ListBox, on_delete: Rc<dyn Fn(i32)>) {
     let keys = gtk::EventControllerKey::new();
-    keys.connect_key_pressed(move |controller, key, _, _| {
-        if !matches!(
-            key,
-            gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
-        ) {
+    keys.connect_key_pressed(move |controller, key, _, modifiers| {
+        if modifiers.intersects(gtk::accelerator_get_default_mod_mask())
+            || !matches!(
+                key,
+                gtk::gdk::Key::Delete | gtk::gdk::Key::KP_Delete | gtk::gdk::Key::BackSpace
+            )
+        {
             return glib::Propagation::Proceed;
         }
         let Some(widget) = controller.widget() else {
@@ -3443,7 +3651,7 @@ fn attach_delete_key(list: &gtk::ListBox, on_delete: Rc<dyn Fn(i32)>) {
         let Some(row) = list.selected_row() else {
             return glib::Propagation::Proceed;
         };
-        if !row.is_selectable() {
+        if !row.is_selectable() || !row.has_focus() {
             return glib::Propagation::Proceed;
         }
         on_delete(row.index());
@@ -3468,6 +3676,8 @@ fn column_headers(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ] {
         let button = gtk::Button::with_label(label);
         button.add_css_class("flat");
+        focus::mark(&button, &format!("sort-{label}"));
+        accessibility::label(&button, &format!("Sort by {label}"));
         button.set_tooltip_text(Some("Sort this column"));
         button.connect_clicked({
             let shell = shell.clone();
@@ -3556,11 +3766,12 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
         state.plan = Some(id);
         state.area = 5;
         state.generated.clear();
-        persist(&mut state);
+        shell.persist(&mut state);
         id
     };
     let _ = id;
     select_area(shell, 5);
+    focus::enter(&shell.borrow());
     toast(shell, "New schedule");
 }
 
@@ -3579,41 +3790,27 @@ fn new_degree(shell: &Rc<RefCell<Shell>>) {
         });
         state.degree = Some(id);
         state.area = 6;
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     select_area(shell, 6);
+    focus::enter(&shell.borrow());
 }
 
-fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    add_pinned_course(shell, key, None);
-}
-
-fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) {
-    let known = shell.borrow().state.borrow().index.course(key).is_some();
-    let chosen_credits = shell
-        .borrow()
-        .state
-        .borrow()
-        .index
-        .course(key)
-        .and_then(|course| {
-            course
-                .is_variable_credit()
-                .then_some(course.default_credits())
-        });
-    if !known {
-        toast(shell, "That course isn’t in this term");
-        return;
-    }
+fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) -> bool {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
-        if current_plan_id(&state).is_none() {
-            let plan = SchedulePlan {
+        let Some(course) = state.index.course(key) else {
+            shell.error("That course isn’t in this term");
+            return false;
+        };
+        let mut plan = current_plan_id(&state)
+            .and_then(|id| schedule::plan_by_id(&state.data, id))
+            .cloned()
+            .unwrap_or_else(|| SchedulePlan {
                 id: Uuid::new_v4(),
                 name: "My schedule".into(),
-                term_code: term,
+                term_code: state.index.catalog.term.code.clone(),
                 courses: vec![],
                 selected_crns: vec![],
                 filters: ScheduleFilters::default(),
@@ -3622,43 +3819,17 @@ fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&s
                 is_primary: true,
                 created_at: now_secs(),
                 updated_at: now_secs(),
-            };
-            let id = state.data.add_schedule(plan);
-            state.plan = Some(id);
+            });
+        if !schedule_edits::append(&mut plan, course, None) {
+            shell.error("That course is already in this schedule.");
+            return false;
         }
-        let id = current_plan_id(&state).unwrap();
-        if let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) {
-            let existing = plan
-                .courses
-                .iter()
-                .filter(|course| &course.key == key)
-                .map(|course| course.pinned_crn.as_deref())
-                .collect::<Vec<_>>();
-            if planlogic::repeated_course_allowed(existing, crn) {
-                let color = plan.next_color_index();
-                let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
-                plan.courses.push(PlanCourse {
-                    id: uuid::Uuid::new_v4(),
-                    key: key.clone(),
-                    is_required: true,
-                    excluded_crns: HashSet::new(),
-                    color_index: color,
-                    pinned_crn: pin.clone(),
-                    degree_row_id: None,
-                    credits: chosen_credits,
-                });
-                if let Some(pin) = pin {
-                    if !plan.selected_crns.iter().any(|item| item == &pin) {
-                        plan.selected_crns.push(pin);
-                    }
-                }
-                plan.updated_at = now_secs();
-            }
+        if !schedule_edits::save(&shell, &mut state, plan) {
+            return false;
         }
-        state.generated.clear();
-        persist(&mut state);
     }
     toast(shell, &format!("Added {key}"));
+    true
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -3673,7 +3844,7 @@ fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
             plan.updated_at = now_secs()
         });
         state.generated.clear();
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     refresh(shell);
 }
@@ -3710,7 +3881,7 @@ fn delete_schedule(shell: &Rc<RefCell<Shell>>, id: Uuid) {
             state.plan = None;
         }
         state.generated.clear();
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     refresh(shell);
 }
@@ -3723,7 +3894,7 @@ fn delete_degree_plan_ui(shell: &Rc<RefCell<Shell>>, id: Uuid) {
         if state.degree == Some(id) {
             state.degree = state.data.degree_plans.first().map(|plan| plan.id);
         }
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     refresh(shell);
 }
@@ -3751,7 +3922,7 @@ fn remove_degree_course(shell: &Rc<RefCell<Shell>>, id: Uuid) {
             term.courses.retain(|course| course.id != id);
         }
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     refresh(shell);
 }
@@ -3765,7 +3936,7 @@ fn unsave_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             .data
             .saved
             .retain(|saved| !(saved.term_code == term && saved.key == *key));
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     refresh(shell);
 }
@@ -3793,12 +3964,12 @@ fn generate(shell: &Rc<RefCell<Shell>>) {
         }
     };
     let Some((schedules, total, diagnostics)) = outcome else {
-        toast(shell, "Add a course first");
+        error_notice(shell, "Add a course first");
         return;
     };
     if schedules.is_empty() {
         let title = schedule::no_results_title(&diagnostics);
-        toast(shell, &title);
+        error_notice(shell, &title);
     } else {
         toast(shell, &format!("{total} conflict-free schedules"));
     }
@@ -3822,7 +3993,7 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                         note = prefs.summary_parts().join(" · ");
                         plan.preferences = Some(prefs);
                         plan.updated_at = now_secs();
-                        persist(&mut state);
+                        shell.persist(&mut state);
                     }
                 } else {
                     note = "Make a schedule first".into();
@@ -3836,7 +4007,7 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                 note
             }
         }
-        Err(error) => error.message().to_string(),
+        Err(error) => return error_notice(shell, error.message()),
     };
     toast(shell, &message);
     refresh(shell);
@@ -3853,7 +4024,7 @@ fn copy_crns(shell: &Rc<RefCell<Shell>>) {
             .unwrap_or_default()
     };
     if text.is_empty() {
-        toast(shell, "Generate a schedule first");
+        error_notice(shell, "Generate a schedule first");
         return;
     }
     shell.borrow().window.clipboard().set_text(&text);
@@ -3882,11 +4053,11 @@ fn export_ics(shell: &Rc<RefCell<Shell>>) {
         }
     };
     let Some((export, name)) = exported else {
-        toast(shell, "Generate a schedule from a saved plan first");
+        error_notice(shell, "Generate a schedule from a saved plan first");
         return;
     };
     if export.is_empty() {
-        toast(shell, "No scheduled classes or final exams to export");
+        error_notice(shell, "No scheduled classes or final exams to export");
         return;
     }
     let message = match export.skipped_meetings + export.skipped_finals {
@@ -3911,7 +4082,7 @@ fn export_png(shell: &Rc<RefCell<Shell>>) {
             .map(|schedule| schedule::week_png(&schedule.sections))
     };
     let Some(bytes) = bytes else {
-        toast(shell, "Generate a schedule first");
+        error_notice(shell, "Generate a schedule first");
         return;
     };
     save_bytes(shell, "week.png", &bytes, "Week image saved");
@@ -3922,6 +4093,7 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let Some(id) = active_degree_id(&state) else {
+            shell_ref.error("Open a degree plan first.");
             return;
         };
         let Some(plan) = state.data.degree_plans.iter().find(|p| p.id == id) else {
@@ -3936,15 +4108,17 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
     save_bytes(shell, &name, &bytes, "Degree plan PDF saved");
 }
 
+fn export_text(shell: &Rc<RefCell<Shell>>) -> String {
+    let shell = shell.borrow();
+    let state = shell.state.borrow();
+    store::export_json(
+        &state.data,
+        state.data.preferences.include_student_in_export,
+    )
+}
+
 fn export_user(shell: &Rc<RefCell<Shell>>) {
-    let text = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        store::export_json(
-            &state.data,
-            state.data.preferences.include_student_in_export,
-        )
-    };
+    let text = export_text(shell);
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
 
@@ -3953,6 +4127,7 @@ fn add_semester(shell: &Rc<RefCell<Shell>>) {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         let Some(id) = active_degree_id(&state) else {
+            shell.error("Open a degree plan first.");
             return;
         };
         if let Some(plan) = state.data.degree_plans.iter_mut().find(|p| p.id == id) {
@@ -3964,16 +4139,12 @@ fn add_semester(shell: &Rc<RefCell<Shell>>) {
                 plan.sort_terms();
             }
         }
-        persist(&mut state);
+        shell.persist(&mut state);
     }
     refresh(shell);
 }
 
-fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
-    let Some(key) = CourseKey::parse(text) else {
-        toast(shell, "Use a course code like CS 3000");
-        return;
-    };
+fn add_degree_course(shell: &Rc<RefCell<Shell>>, key: CourseKey) {
     let repeat = {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
@@ -3988,6 +4159,7 @@ fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
             .map(|c| c.default_credits())
             .unwrap_or(4.0);
         let Some(id) = active_degree_id(&state) else {
+            shell.error("Open a degree plan first.");
             return;
         };
         state.degree = Some(id);
@@ -4010,7 +4182,7 @@ fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        shell.persist(&mut state);
         repeat
     };
     if let Some(message) = repeat {
@@ -4024,6 +4196,7 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         let Some(id) = active_degree_id(&state) else {
+            shell.error("Open a degree plan first.");
             return;
         };
         state.degree = Some(id);
@@ -4077,7 +4250,7 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        shell.persist(&mut state);
         n
     };
     toast(
@@ -4088,32 +4261,26 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
 }
 
 fn autofill_schedule(shell: &Rc<RefCell<Shell>>) {
-    let keys = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        let term = state.index.catalog.term.clone();
-        planlogic::schedule_suggestions(
-            &term,
-            &state.data.degree_plans,
-            &state.data.plans,
-            current_plan_id(&state),
-            &HashSet::new(),
-            Some(&state.index),
-        )
-        .into_iter()
-        .next()
-        .map(|suggestion| (suggestion.courses, suggestion.crns))
-        .unwrap_or_default()
+    let added = {
+        let shell = shell.borrow();
+        let mut state = shell.state.borrow_mut();
+        let Some(mut plan) = current_plan_id(&state)
+            .and_then(|id| schedule::plan_by_id(&state.data, id))
+            .cloned()
+        else {
+            shell.error("Open a schedule first.");
+            return;
+        };
+        let added = schedule_edits::autofill(&mut plan, &state.data, &state.index);
+        if added > 0 && !schedule_edits::save(&shell, &mut state, plan) {
+            return;
+        }
+        added
     };
-    if keys.0.is_empty() {
-        toast(shell, "No degree-plan courses to add for this term");
-        return;
+    toast(shell, &schedule_edits::summary(added));
+    if added > 0 {
+        refresh(shell);
     }
-    for (offset, key) in keys.0.iter().enumerate() {
-        let crn = keys.1.get(offset).and_then(|crn| crn.as_deref());
-        add_pinned_course(shell, key, crn);
-    }
-    refresh(shell);
 }
 
 fn load_requirements(shell: &Rc<RefCell<Shell>>) {
@@ -4124,7 +4291,7 @@ fn load_requirements(shell: &Rc<RefCell<Shell>>) {
         (state.catalog_path.clone(), id)
     };
     let Some(id) = id else {
-        toast(shell, "Open a degree plan first");
+        error_notice(shell, "Open a degree plan first");
         return;
     };
     shell.borrow().state.borrow_mut().degree = Some(id);
@@ -4152,26 +4319,35 @@ fn load_requirements(shell: &Rc<RefCell<Shell>>) {
                         .borrow_mut()
                         .requirements
                         .insert(id, requirements.clone());
-                    let _ = save_requirements(id, &requirements);
-                    toast(
-                        &shell,
-                        &format!("{} sections of requirements", requirements.sections.len()),
-                    );
+                    if save_requirements(id, &requirements).is_ok() {
+                        toast(
+                            &shell,
+                            &format!("{} sections of requirements", requirements.sections.len()),
+                        );
+                    } else {
+                        error_notice(
+                            &shell,
+                            "Requirements loaded for this session but could not be saved.",
+                        );
+                    }
                     refresh(&shell);
                 }
-                None => toast(&shell, "That page didn’t contain a requirements table"),
+                None => error_notice(&shell, "That page didn’t contain a requirements table"),
             }
             glib::ControlFlow::Break
         }
-        Ok(Err(error)) => {
-            toast(
+        Ok(Err(_)) => {
+            error_notice(
                 &shell,
-                &format!("Catalog unreachable ({error}). Open a saved HTML file instead."),
+                "Catalog unreachable. Check your connection or open a saved HTML file.",
             );
             glib::ControlFlow::Break
         }
         Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            error_notice(&shell, "Loading requirements stopped. Try again.");
+            glib::ControlFlow::Break
+        }
     });
 }
 
@@ -4188,35 +4364,46 @@ fn import_degree(shell: &Rc<RefCell<Shell>>) {
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
+    let window = shell.borrow().dialog_parent();
     dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        match import_pdf(&path) {
-            Ok(plan) => {
-                let shell_ref = shell.borrow();
-                let mut state = shell_ref.state.borrow_mut();
-                let id = state.data.add_degree_plan(plan);
-                state.degree = Some(id);
-                state.area = 6;
-                persist(&mut state);
-                drop(state);
-                drop(shell_ref);
-                select_area(&shell, 6);
-                toast(&shell, "Degree plan imported");
-            }
-            Err(error) => toast(&shell, &error),
+        let Some(path) = chosen_path(&shell, result) else {
+            return;
+        };
+        import_pdf_file(&shell, path);
+    });
+}
+
+fn import_pdf_file(shell: &Rc<RefCell<Shell>>, path: PathBuf) {
+    let shell = shell.clone();
+    glib::spawn_future_local(async move {
+        let plan = match gio::spawn_blocking(move || import_pdf(&path)).await {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(message)) => return error_notice(&shell, &message),
+            Err(_) => return error_notice(&shell, "Could not import the degree plan."),
+        };
+        let saved = {
+            let shell = shell.borrow();
+            let mut state = shell.state.borrow_mut();
+            state.degree = Some(state.data.add_degree_plan(plan));
+            shell.persist(&mut state)
+        };
+        select_area(&shell, 6);
+        focus::enter(&shell.borrow());
+        if saved {
+            toast(&shell, "Degree plan imported");
         }
     });
 }
 
 fn import_pdf(path: &std::path::Path) -> Result<DegreePlan, String> {
     let output = std::process::Command::new("pdftotext")
-        .args(["-layout", "-nopgbrk", path.to_str().unwrap_or(""), "-"])
+        .args(["-layout", "-nopgbrk"])
+        .arg(path)
+        .arg("-")
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "Could not run pdftotext. Check that Poppler is installed.".to_string())?;
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        return Err(degree_format::ImportError::Unreadable.to_string());
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let name = path.file_name().and_then(|s| s.to_str());
@@ -4241,7 +4428,10 @@ fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 key: key.clone(),
                 saved_at: now_secs(),
             });
-            persist(&mut state);
+            if !shell.persist(&mut state) {
+                state.data.saved.pop();
+                return;
+            }
         }
     }
     toast(shell, "Saved");
@@ -4264,7 +4454,7 @@ fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         },
     );
     state.data.recents.truncate(40);
-    persist(&mut state);
+    shell.persist(&mut state);
 }
 
 fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &str) {
@@ -4292,30 +4482,47 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
             added_at: now_secs(),
             ..WatchItem::seed(section)
         });
-        persist(&mut state);
+        if !shell.persist(&mut state) {
+            state.data.watchlist.pop();
+            return;
+        }
     }
     toast(shell, "Watching that section");
 }
 
-fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) {
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
-            item.notify_on_waitlist = on;
+#[derive(Clone, Copy)]
+enum WatchChange {
+    Waitlist(bool),
+    Remove,
+}
+
+impl WatchChange {
+    fn apply(self, watches: &mut Vec<WatchItem>, id: &str) -> bool {
+        let Some(index) = watches.iter().position(|item| item.id() == id) else {
+            return false;
+        };
+        match self {
+            Self::Waitlist(on) => watches[index].notify_on_waitlist = on,
+            Self::Remove => {
+                watches.remove(index);
+            }
         }
-        persist(&mut state);
+        true
     }
 }
 
-fn remove_watch(shell: &Rc<RefCell<Shell>>, crn: &str) {
+fn change_watch(shell: &Rc<RefCell<Shell>>, id: &str, change: WatchChange) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data.watchlist.retain(|w| w.crn != crn);
-        persist(&mut state);
+        if !change.apply(&mut state.data.watchlist, id) {
+            return;
+        }
+        shell.persist(&mut state);
     }
-    refresh(shell);
+    if matches!(change, WatchChange::Remove) {
+        refresh(shell);
+    }
 }
 
 fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
@@ -4358,14 +4565,7 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
         AppLink::DegreePlans => shell.borrow().state.borrow_mut().area = 6,
         AppLink::File { path } => {
             if path.to_ascii_lowercase().ends_with(".pdf") {
-                if let Ok(plan) = import_pdf(std::path::Path::new(&path)) {
-                    let shell_ref = shell.borrow();
-                    let mut state = shell_ref.state.borrow_mut();
-                    let id = state.data.add_degree_plan(plan);
-                    state.degree = Some(id);
-                    state.area = 6;
-                    persist(&mut state);
-                }
+                import_pdf_file(shell, PathBuf::from(path));
             } else if let Ok(html) = std::fs::read_to_string(&path) {
                 if let Some(id) = shell.borrow().state.borrow().degree {
                     if let Some(requirements) = program_parser::requirements_from_html(
@@ -4391,10 +4591,63 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
     select_area(shell, area);
 }
 
+fn sync_folder_row(
+    initial: Option<&str>,
+    save: impl Fn(Option<String>) -> bool + 'static,
+) -> adw::EntryRow {
+    let row = adw::EntryRow::new();
+    row.set_title("Sync folder path");
+    accessibility::entry_label(&row, "Sync folder path");
+    row.set_text(initial.unwrap_or_default());
+
+    let last = RefCell::new(initial.map(str::to_owned));
+    let failed_enter = Cell::new(None);
+    let apply = Rc::new(move |row: &adw::EntryRow, enter: bool| {
+        let text = row.text();
+        let path = text.trim();
+        // Skip the blur paired with a failed Enter, but allow another Enter.
+        let failed = failed_enter.take();
+        if !enter && failed.as_deref() == Some(path) {
+            return;
+        }
+        let next = (!path.is_empty()).then(|| path.to_owned());
+        if *last.borrow() != next {
+            if save(next.clone()) {
+                last.replace(next);
+            } else if enter {
+                failed_enter.set(Some(path.to_owned()));
+            }
+        }
+    });
+    row.connect_entry_activated({
+        let apply = apply.clone();
+        move |row| apply(row, true)
+    });
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(move |focus| {
+        if let Some(row) = focus.widget().and_downcast::<adw::EntryRow>() {
+            apply(&row, false);
+        }
+    });
+    row.add_controller(focus);
+    row
+}
+
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
+    window.set_title(Some("Preferences"));
+    shell.borrow().preferences.set(Some(&window));
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
+    let (scheme, _) = populate_settings(shell, &window);
+    window.present();
+    scheme.grab_focus();
+}
+
+fn populate_settings(
+    shell: &Rc<RefCell<Shell>>,
+    window: &adw::PreferencesWindow,
+) -> (adw::ComboRow, adw::ActionRow) {
     let page = adw::PreferencesPage::new();
     page.set_title("General");
     page.set_icon_name(Some("preferences-system-symbolic"));
@@ -4434,7 +4687,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
                 let mut state = shell.state.borrow_mut();
                 state.data.preferences.color_scheme = value;
                 apply_scheme(&state.data.preferences);
-                persist(&mut state);
+                shell.persist(&mut state);
             }
         }
     });
@@ -4448,7 +4701,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data.preferences.show_weekends = row.is_active();
-            persist(&mut state);
+            shell.persist(&mut state);
         }
     });
     appearance.add(&weekends);
@@ -4477,7 +4730,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data.preferences.auto_refresh_seats = row.is_active();
-            persist(&mut state);
+            shell.persist(&mut state);
         }
     });
     alerts.add(&auto);
@@ -4498,7 +4751,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data.preferences.seat_check_minutes = row.value() as i32;
-            persist(&mut state);
+            shell.persist(&mut state);
         }
     });
     alerts.add(&minutes);
@@ -4506,10 +4759,14 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
+    data_group.set_description(Some(
+        "Import keeps your export and sync settings. At launch, a newer valid sync copy replaces local data. Sync pauses if the copy is unreadable or unsupported.",
+    ));
     let include = adw::SwitchRow::new();
     include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
+    include.set_subtitle(
+        "Also include the audit filename in JSON exports. Folder sync always omits all three.",
+    );
     include.set_active(
         shell
             .borrow()
@@ -4525,7 +4782,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data.preferences.include_student_in_export = row.is_active();
-            persist(&mut state);
+            shell.persist(&mut state);
         }
     });
     data_group.add(&include);
@@ -4546,32 +4803,29 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data.preferences.folder_sync_enabled = row.is_active();
-            persist(&mut state);
+            shell.persist(&mut state);
         }
     });
     data_group.add(&sync_on);
-    let path_row = adw::EntryRow::new();
-    path_row.set_title("Folder");
-    path_row.set_text(
-        &shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_path
-            .clone()
-            .unwrap_or_default(),
-    );
-    path_row.connect_changed({
+    let path = shell
+        .borrow()
+        .state
+        .borrow()
+        .data
+        .preferences
+        .folder_sync_path
+        .clone();
+    let path_row = sync_folder_row(path.as_deref(), {
         let shell = shell.clone();
-        move |row| {
-            let text = row.text().trim().to_string();
+        move |path| {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_path =
-                if text.is_empty() { None } else { Some(text) };
-            persist(&mut state);
+            let previous = std::mem::replace(&mut state.data.preferences.folder_sync_path, path);
+            if !shell.persist(&mut state) {
+                state.data.preferences.folder_sync_path = previous;
+                return false;
+            }
+            true
         }
     });
     data_group.add(&path_row);
@@ -4606,7 +4860,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     about.add(&privacy);
     page.add(&about);
     window.add(&page);
-    window.present();
+    (scheme, import)
 }
 
 fn open_about(shell: &Rc<RefCell<Shell>>) {
@@ -4645,7 +4899,7 @@ fn greet(shell: &Rc<RefCell<Shell>>) {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         state.data.preferences.has_completed_onboarding = true;
-        persist(&mut state);
+        shell.persist(&mut state);
     });
     dialog.present(Some(&window));
 }
@@ -4655,23 +4909,56 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         .title("Import Term Organize data")
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
+    let window = shell.borrow().dialog_parent();
     dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(path) = chosen_path(&shell, result) else {
             return;
         };
-        let imported = store::import_json(&text);
-        {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data = imported;
-            persist(&mut state);
-        }
-        refresh(&shell);
-        toast(&shell, "Data imported");
+        glib::spawn_future_local(async move {
+            let read = gio::spawn_blocking(move || {
+                std::fs::read_to_string(path).map(|text| store::import_json(&text))
+            })
+            .await;
+            match read {
+                Ok(Ok(data)) => apply_backup(&shell, data),
+                Ok(Err(_)) => error_notice(&shell, "Could not read the selected backup."),
+                Err(_) => error_notice(&shell, "Could not import the selected backup."),
+            }
+        });
     });
+}
+
+fn apply_backup(shell: &Rc<RefCell<Shell>>, imported: Option<UserData>) {
+    let Some(mut imported) = imported else {
+        return error_notice(
+            shell,
+            "Choose a valid Term Organize backup supported by this version.",
+        );
+    };
+    {
+        let shell = shell.borrow();
+        let mut state = shell.state.borrow_mut();
+        // Use the current choices even if they changed while reading the file.
+        store::keep_local_sharing(&mut imported, &state.data);
+        let previous = std::mem::replace(&mut state.data, imported);
+        if !shell.persist(&mut state) {
+            state.data = previous;
+            return;
+        }
+        state.generated.clear();
+        state.picked = 0;
+        apply_scheme(&state.data.preferences);
+    }
+    refresh(shell);
+    let settings = shell.borrow().preferences.upgrade();
+    if let Some(window) = settings.filter(|window| window.is_visible()) {
+        if let Some(page) = window.visible_page() {
+            window.remove(&page);
+        }
+        let (_, import) = populate_settings(shell, &window);
+        import.grab_focus();
+    }
+    toast(shell, "Data imported");
 }
 
 fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
@@ -4713,6 +5000,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::SeqCst) {
+        toast(shell, "A seat check is already running.");
         return;
     }
     let (watched, snapshot, terms) = {
@@ -4723,7 +5011,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
             BUSY.store(false, Ordering::SeqCst);
             drop(state);
             drop(shell_ref);
-            toast(shell, "Nothing to check");
+            error_notice(shell, "Nothing to check");
             return;
         }
         let snapshot = state.index.catalog.sections.clone();
@@ -4776,7 +5064,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
         Ok((live, error)) => {
             BUSY.store(false, Ordering::SeqCst);
             if live.is_empty() {
-                toast(
+                error_notice(
                     &shell,
                     &format!(
                         "Banner unreachable ({}). Showing the last check.",
@@ -4791,20 +5079,22 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 let report = watchlist::compare(&state.data.watchlist, &live, now_secs());
                 state.missing_watch = report.missing_ids.iter().cloned().collect();
                 state.data.watchlist = report.items;
-                persist(&mut state);
+                shell_ref.persist(&mut state);
                 report.alerts
             };
             if let Some(message) = error {
-                toast(
+                error_notice(
                     &shell,
                     &format!("Some terms could not be checked ({message})."),
                 );
             }
             for alert in alerts {
-                let _ = std::process::Command::new("notify-send")
-                    .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
-                    .status();
                 toast(&shell, &alert.title());
+                gio::spawn_blocking(move || {
+                    let _ = std::process::Command::new("notify-send")
+                        .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
+                        .status();
+                });
             }
             refresh(&shell);
             glib::ControlFlow::Break
@@ -4812,6 +5102,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
         Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
             BUSY.store(false, Ordering::SeqCst);
+            error_notice(&shell, "Seat check stopped. Showing the last check.");
             glib::ControlFlow::Break
         }
     });
@@ -4828,42 +5119,31 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
         .initial_name(name)
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
+    let window = shell.borrow().dialog_parent();
     let bytes = bytes.to_vec();
     let message = message.to_string();
     dialog.save(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        if std::fs::write(path, bytes).is_ok() {
-            toast(&shell, &message);
-        }
+        let Some(path) = chosen_path(&shell, result) else {
+            return;
+        };
+        glib::spawn_future_local(async move {
+            match gio::spawn_blocking(move || std::fs::write(path, bytes)).await {
+                Ok(Ok(())) => toast(&shell, &message),
+                _ => error_notice(
+                    &shell,
+                    "Could not save the file. Choose a writable location.",
+                ),
+            }
+        });
     });
-}
-
-fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
-        state.stamp = stamp;
-    }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
-        }
-    }
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
 /// temp-file rename settles into one read.
 fn watch_user_file(shell: &Rc<RefCell<Shell>>) {
-    let path = store::user_path();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(parent);
-    let directory = gio::File::for_path(parent);
+    let dir = shell.borrow().user_dir.clone();
+    let _ = std::fs::create_dir_all(&dir);
+    let directory = gio::File::for_path(dir);
     let Ok(monitor) = directory.monitor_directory(
         gio::FileMonitorFlags::WATCH_MOVES,
         None::<&gio::Cancellable>,
@@ -4918,12 +5198,16 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
             .reload_pane_share
             .set(content_pane_share(&shell_ref.content));
     }
-    let (data, stamp) = {
+    let (dir, data, stamp) = {
         let shell = shell.borrow();
         let state = shell.state.borrow();
-        (state.data.clone(), state.stamp.clone())
+        (
+            shell.user_dir.clone(),
+            state.data.clone(),
+            state.stamp.clone(),
+        )
     };
-    let Ok(Some((data, stamp))) = store::fold_external(&store::data_dir(), &data, &stamp) else {
+    let Ok(Some((data, stamp))) = store::fold_external(&dir, &data, &stamp) else {
         return;
     };
     {
@@ -4933,31 +5217,6 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         state.stamp = stamp;
     }
     refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
-    };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
-        }
-    }
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
@@ -5027,7 +5286,7 @@ fn page_column(title: &str, subtitle: &str) -> gtk::Box {
     root.set_margin_bottom(18);
     root.set_margin_start(18);
     root.set_margin_end(18);
-    let heading = gtk::Label::new(Some(title));
+    let heading = accessibility::heading(title, 1);
     heading.add_css_class("title-2");
     heading.set_xalign(0.0);
     heading.set_wrap(true);
@@ -5036,9 +5295,26 @@ fn page_column(title: &str, subtitle: &str) -> gtk::Box {
     root
 }
 
+fn control_group() -> gtk::FlowBox {
+    gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .build()
+}
+
+// The automatic FlowBoxChild is a focusable grid cell. These groups only
+// wrap controls, so let Tab and assistive technology reach the control once.
+fn append_control(group: &gtk::FlowBox, widget: &impl IsA<gtk::Widget>) {
+    let cell = gtk::FlowBoxChild::builder()
+        .focusable(false)
+        .accessible_role(gtk::AccessibleRole::Generic)
+        .child(widget)
+        .build();
+    group.append(&cell);
+}
+
 fn wrapping_box() -> gtk::FlowBox {
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
+    let flow = control_group();
     flow.set_column_spacing(8);
     flow.set_row_spacing(8);
     flow.set_min_children_per_line(1);
@@ -5049,7 +5325,7 @@ fn wrapping_box() -> gtk::FlowBox {
 }
 
 fn heading_label(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
+    let label = accessibility::heading(text, 2);
     label.add_css_class("heading");
     label.set_xalign(0.0);
     label.set_wrap(true);
@@ -5107,14 +5383,6 @@ fn selectable(text: &str) -> gtk::Label {
     label
 }
 
-fn toast(shell: &Rc<RefCell<Shell>>, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let toast = adw::Toast::new(text);
-    shell.borrow().toast.add_toast(toast);
-}
-
 fn level_filter(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk::Widget {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.add_css_class("linked");
@@ -5134,6 +5402,15 @@ fn level_filter(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk::Wid
         (undergrad, search::CourseLevel::Undergrad),
         (grad, search::CourseLevel::Grad),
     ] {
+        focus::mark(&button, &format!("level-{level:?}"));
+        accessibility::label(
+            &button,
+            match level {
+                search::CourseLevel::All => "All course levels",
+                search::CourseLevel::Undergrad => "Undergraduate courses",
+                search::CourseLevel::Grad => "Graduate courses",
+            },
+        );
         button.connect_toggled({
             let shell = shell.clone();
             move |button| {
@@ -5172,6 +5449,8 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
             .and_then(|name| campuses.iter().position(|c| c == name))
             .unwrap_or(0) as u32,
     );
+    focus::mark(&campus, "campus");
+    accessibility::label(&campus, "Campus");
     campus.connect_selected_notify({
         let shell = shell.clone();
         let campuses = campuses.clone();
@@ -5194,6 +5473,8 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         search::InstructionFilter::InPerson => 1,
         search::InstructionFilter::Online => 2,
     });
+    focus::mark(&instruction, "instruction");
+    accessibility::label(&instruction, "Instruction format");
     instruction.connect_selected_notify({
         let shell = shell.clone();
         move |dd| {
@@ -5219,20 +5500,8 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         )
         .width_chars(12)
         .build();
-    nupath.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.nupaths.clear();
-            for part in entry.text().split(|c: char| c == ',' || c.is_whitespace()) {
-                if let Some(path) = NuPath::from_short(part) {
-                    filters.nupaths.insert(path);
-                }
-            }
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
+    focus::mark(&nupath, "nupath");
+    accessibility::entry_label(&nupath, "NUpath codes");
     let level = gtk::Entry::builder()
         .placeholder_text("Level")
         .text(
@@ -5245,18 +5514,8 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         )
         .width_chars(6)
         .build();
-    level.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.levels.clear();
-            if let Ok(n) = entry.text().trim().parse::<i32>() {
-                filters.levels.insert(n);
-            }
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
+    focus::mark(&level, "level");
+    accessibility::entry_label(&level, "Course number level");
     let credits = gtk::Entry::builder()
         .placeholder_text("Credits")
         .text(&match (filters.min_credits, filters.max_credits) {
@@ -5266,51 +5525,41 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         })
         .width_chars(8)
         .build();
-    credits.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            let text = entry.text().trim().to_string();
-            filters.min_credits = None;
-            filters.max_credits = None;
-            if let Some(min) = text.strip_suffix('+').and_then(|s| s.parse().ok()) {
-                filters.min_credits = Some(min);
-            } else if let Ok(n) = text.parse::<f64>() {
-                filters.min_credits = Some(n);
-                filters.max_credits = Some(n);
-            }
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
+    focus::mark(&credits, "credits");
+    accessibility::entry_label(&credits, "Credits, exact or minimum with +");
     let after = gtk::Entry::builder()
         .placeholder_text("After 10:00")
         .width_chars(10)
         .text(filters.starts_after.map(clock_label).unwrap_or_default())
         .build();
-    after.connect_activate({
-        let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.starts_after = parse_clock(&entry.text());
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
+    focus::mark(&after, "after");
+    accessibility::entry_label(&after, "Classes starting after");
     let before = gtk::Entry::builder()
         .placeholder_text("Before 17:00")
         .width_chars(10)
         .text(filters.ends_before.map(clock_label).unwrap_or_default())
         .build();
-    before.connect_activate({
+    focus::mark(&before, "before");
+    accessibility::entry_label(&before, "Classes ending before");
+    for (entry, filter) in [
+        (&nupath, Filter::Paths),
+        (&level, Filter::Level),
+        (&credits, Filter::Credits),
+        (&after, Filter::After),
+        (&before, Filter::Before),
+    ] {
         let shell = shell.clone();
-        move |entry| {
-            let mut filters = shell.borrow().state.borrow().filters.clone();
-            filters.ends_before = parse_clock(&entry.text());
-            shell.borrow().state.borrow_mut().filters = filters;
-            refresh(&shell);
-        }
-    });
+        entry.connect_activate(move |entry| {
+            let result = filter.apply(
+                &mut shell.borrow().state.borrow_mut().filters,
+                &entry.text(),
+            );
+            match result {
+                Ok(()) => refresh(&shell),
+                Err(message) => feedback::invalid(&shell, entry, &message),
+            }
+        });
+    }
     let days = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     days.add_css_class("linked");
     for (day, bit) in [
@@ -5321,6 +5570,8 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         ("F", DaySet::FRIDAY),
     ] {
         let button = gtk::ToggleButton::with_label(day);
+        focus::mark(&button, day);
+        accessibility::label(&button, &accessibility::day_label("Allowed days", bit));
         button.add_css_class("day-toggle");
         button.set_active(filters.allowed_days.is_some_and(|set| set.contains(bit)));
         button.connect_toggled({
@@ -5340,7 +5591,7 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
         });
         days.append(&button);
     }
-    row.append(&days);
+    append_control(&row, &days);
     campus.set_hexpand(true);
     instruction.set_hexpand(true);
     nupath.set_hexpand(true);
@@ -5366,6 +5617,8 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
     );
     class_type.set_tooltip_text(Some("Class type"));
     class_type.set_hexpand(true);
+    focus::mark(&class_type, "class_type");
+    accessibility::label(&class_type, "Class type");
     class_type.connect_selected_notify({
         let shell = shell.clone();
         let class_types = class_types.clone();
@@ -5382,14 +5635,14 @@ fn search_filter_row(shell: &Rc<RefCell<Shell>>, filters: &SearchFilters) -> gtk
             refresh(&shell);
         }
     });
-    row.append(&campus);
-    row.append(&class_type);
-    row.append(&instruction);
-    row.append(&nupath);
-    row.append(&level);
-    row.append(&credits);
-    row.append(&after);
-    row.append(&before);
+    append_control(&row, &campus);
+    append_control(&row, &class_type);
+    append_control(&row, &instruction);
+    append_control(&row, &nupath);
+    append_control(&row, &level);
+    append_control(&row, &credits);
+    append_control(&row, &after);
+    append_control(&row, &before);
     row.upcast()
 }
 
@@ -5405,7 +5658,7 @@ fn update_prefs(shell: &Rc<RefCell<Shell>>, change: impl FnOnce(&mut SchedulePre
             change(&mut prefs);
             plan.preferences = Some(prefs.normalized());
             plan.updated_at = now_secs();
-            persist(&mut state);
+            shell.persist(&mut state);
         }
         state.generated.clear();
     }
@@ -5415,8 +5668,8 @@ fn update_prefs(shell: &Rc<RefCell<Shell>>, change: impl FnOnce(&mut SchedulePre
 fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     let name = course_window_name(key);
     let windows = shell.borrow().windows.borrow().clone();
-    for window in windows {
-        if window.widget_name().as_str() != name || !window.is_visible() {
+    for detail in windows {
+        if detail.window.widget_name().as_str() != name || !detail.window.is_visible() {
             continue;
         }
         let page = course_page(shell, key, false);
@@ -5426,7 +5679,7 @@ fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         clamp.set_tightening_threshold(480);
         clamp.set_vexpand(true);
         clamp.set_child(Some(&page));
-        window.set_content(Some(&clamp));
+        detail.overlay.set_child(Some(&clamp));
     }
 }
 
@@ -5478,28 +5731,11 @@ fn install_drop(shell: &Rc<RefCell<Shell>>) {
         let Ok(file) = value.get::<gio::File>() else {
             return false;
         };
-        let Some(path) = file.path() else {
+        let Some(path) = chosen_path(&dropped, Ok(file)) else {
             return false;
         };
-        match import_pdf(&path) {
-            Ok(plan) => {
-                let shell_ref = dropped.borrow();
-                let mut state = shell_ref.state.borrow_mut();
-                let id = state.data.add_degree_plan(plan);
-                state.degree = Some(id);
-                state.area = 6;
-                persist(&mut state);
-                std::mem::drop(state);
-                std::mem::drop(shell_ref);
-                select_area(&dropped, 6);
-                toast(&dropped, "Degree plan imported");
-                true
-            }
-            Err(error) => {
-                toast(&dropped, &error);
-                false
-            }
-        }
+        import_pdf_file(&dropped, path);
+        true
     });
     shell.borrow().window.add_controller(target);
 }
@@ -5530,7 +5766,7 @@ fn print_view(shell: &Rc<RefCell<Shell>>) {
     });
     let window = shell.borrow().window.clone();
     if let Err(error) = op.run(gtk::PrintOperationAction::PrintDialog, Some(&window)) {
-        toast(shell, &error.to_string());
+        error_notice(shell, &error.to_string());
     }
 }
 
@@ -5606,24 +5842,6 @@ fn request_background() -> bool {
         gio::Cancellable::NONE,
     );
     true
-}
-
-fn parse_clock(text: &str) -> Option<i32> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if let Some((h, m)) = text.split_once(':') {
-        let hour: i32 = h.parse().ok()?;
-        let minute: i32 = m.parse().ok()?;
-        return Some(hour * 60 + minute);
-    }
-    let n: i32 = text.parse().ok()?;
-    if n <= 24 {
-        Some(n * 60)
-    } else {
-        Some(minutes_from_hhmm(n))
-    }
 }
 
 fn clock_label(minutes: i32) -> String {

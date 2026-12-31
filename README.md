@@ -12,9 +12,9 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist are stored locally. You can export a copy or enable folder sync. A degree-audit PDF and its filename can contain a student name and ID. The app keeps the student fields and source filename in your local plan. Folder sync always omits all three. JSON exports omit them unless you enable "Include student name and ID in exports". The local MCP server does not return the student name or ID.
 
-Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements uses `catalog.northeastern.edu` for relative paths. If you enter a full HTTP or HTTPS URL, the app requests that address.
 
 ## What it does
 
@@ -32,19 +32,19 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Variable credits.** A course whose low and high credit values differ is variable credit. Search shows the range. On a schedule row and on a degree-plan semester, that course has a whole-number stepper labeled like `Credits: 4 (1 to 8)`. The value stays inside the catalog range.
 
-**Schedules.** Add courses, mark which ones are required, and generate. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
+**Schedules.** Add courses, mark which ones are required, and generate. **Autofill** skips courses already in the schedule and reports how many it added. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
 
 **Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
 
 **Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
 
-**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. Free rooms draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
+**Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. In Free rooms, choose the day of the week and enter the matching date in `YYYY-MM-DD` format. The page draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
 
 Shortcuts:
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+F | Focus search |
+| Ctrl+F | Go to Search and select the current query |
 | Ctrl+1 through Ctrl+8 | Switch sidebar areas, in sidebar order |
 | Ctrl+N | New schedule |
 | Shift+Ctrl+N | New degree plan |
@@ -52,10 +52,21 @@ Shortcuts:
 | Ctrl+E | Export the local user file as JSON |
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
-| Ctrl+, | Settings |
-| Ctrl+C | Copy |
+| Ctrl+, | Open Preferences |
+| F6 | Move between panes in Search, Subjects, Schedules or Degree Plans |
+| Ctrl+C | Copy selected text |
+| Ctrl+Shift+C | Copy CRNs from the generated schedule |
+| Shift+F10 or Menu | Open the focused row’s context menu |
 | Ctrl+Q | Quit |
 | F9 or Ctrl+Alt+0 | Show or hide the sidebar |
+
+Press Enter to apply a search filter or schedule preference. Clear an optional field and press Enter to remove its limit. For schedule credits, one value sets an exact target. Clear both the minimum and maximum and press Enter to remove the credit target. If an entry is invalid, the app leaves it in place for correction and announces the error without opening a dialog.
+
+In Preferences, **Import data** replaces your plans and other data from a complete version 1 JSON backup. It keeps your local student export setting, sync switch and sync folder path. After a successful import, focus returns to **Import data**. Generate a new schedule before copying CRNs or exporting a calendar.
+
+Press Enter or move focus out of **Sync folder path** to apply a change. The app keeps using the previous folder while you type. If the local save fails, fix the write problem and press Enter again to retry the same path.
+
+With folder sync enabled, the app loads a newer valid `user.json` from that folder at launch. If the file is unreadable, incomplete or unsupported, the app warns you and pauses writes to that folder. Local saves continue. Let the transfer finish, repair the file or move it aside, then restart Term Organize. Only a copy newer than your local file loads automatically.
 
 ## Build, test, and run
 
@@ -71,7 +82,7 @@ cargo run --release -p termorganize
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb.
+`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb. The GTK widget and D-Bus tests run separately under Xvfb in CI. To run the widget tests locally, use `GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test dbus-run-session -- xvfb-run -a cargo test -p termorganize ui::gtk_tests:: -- --ignored --test-threads=1`.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
 

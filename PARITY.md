@@ -10,9 +10,9 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | Sidebar of Search, Subjects, Saved, Professors, Free Rooms, schedules, degree plans, watchlist | `crates/app/src/ui.rs` areas, `adw::NavigationSplitView`. The split and each page expand so the page fills the window (`--smoke` checks the height) | ported |
 | Term menu in the toolbar | Header `DropDown`. Bundled and cached terms open immediately. The menu also lists Banner’s terms (`classSearch/getTerms`) and downloads a missing term with `CatalogBuilder` (`catalog.rs`), then caches `term-{code}.catalog` | ported |
-| Resizable panes; small window floats the sidebar | Subjects, Schedules, and Degree Plans use `gtk::Paned` with both children resizing, so the divider keeps a share of the width (0.28, 0.26, 0.24). Dragging it under 80px hides that pane. Double-click restores the share. The sidebar collapses under 860px | ported |
-| Course and professor windows side by side | Clicking a course or professor opens an `adw::Window`. Search stays put, so several courses can be open at once | ported |
-| Tables, context menus, Return to open, Delete to remove | Right-click menus on courses, professors, sections, schedule courses, degree-plan courses, the watchlist, and plan lists. Return opens a course or professor (a section row copies its CRN). Delete removes a saved course, a schedule or degree-plan course, a watched section, or a plan. Column buttons sort by code, title, and open seats | ported |
+| Resizable panes; small window floats the sidebar | Search, Subjects, Schedules, and Degree Plans use `gtk::Paned` with both children resizing, so the divider keeps a share of the width (0.46, 0.32, 0.26, 0.24). Dragging it under 80px hides that pane. Double-click restores the share. The sidebar collapses under 860px | ported |
+| Course and professor windows side by side | Several course and professor windows can stay open alongside Search. Each has its own toast overlay for notices when it has focus | ported |
+| Tables, context menus, Return to open, Delete to remove | Right-click, Menu or Shift+F10 opens row actions on courses, professors, sections, schedule courses, degree-plan courses, the watchlist, and plan lists. Return opens a course or professor (a section row copies its CRN). Delete removes a saved course, a schedule or degree-plan course, a watched section, or a plan. Column buttons sort by code, title, and open seats | ported |
 | Drag a degree-audit PDF onto the window | `gtk::DropTarget` on the window, plus File → Import and Ctrl+O | ported |
 | Drag courses between semesters, or a code onto a schedule | Semester rows drag by course id (`editing::move_course_at`). A search row or a degree-plan course can be dropped onto a semester or onto the schedule’s course list (`attach_schedule_drop`) | ported |
 | Menus and shortcuts (New Schedule, New Degree Plan, Import, Export, Print, Reload, areas 1-8) | Menubar and accelerators in `install_actions`. Print is Ctrl+P | ported |
@@ -53,8 +53,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | No-results suggestions | `suggest_relaxations` titles when Generate finds nothing | ported |
 | Export .ics | `schedule::ics`, same VTIMEZONE and UID shape, final exams, weekly meetings aligned to first class day | ported |
 | Export an image | `schedule::week_png` | ported |
-| Copy CRNs | `schedule::copy_crns` and Ctrl+C | ported |
-| Autofill from the degree plan | `planlogic::schedule_suggestions` | ported |
+| Copy CRNs | `schedule::copy_crns` and Ctrl+Shift+C. Ctrl+C copies selected text | ported |
+| Autofill from the degree plan | `planlogic::schedule_suggestions` excludes keys in the current schedule. The first usable suggestion produces one batch summary | ported |
 | Apple Intelligence description | `nl.rs` `interpret`, deterministic | substituted |
 | EventKit | An `.ics` file you import yourself | substituted |
 
@@ -70,7 +70,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `DegreeAudit.swift` greedy fill, substitutions, petitions, waivers, rebalance, NUpath, minimums | `degree_audit.rs` and `nupath.rs`. Petition questions (`petition.rs`) are a section on the degree plan: same-as-requirement, any number, or a different minimum, plus near misses | ported |
 | Equivalences, renumbered courses, title match | `equivalences.rs` groups, `titles_alike`, `cross_list_equivalent`. Degree Plans asks “Does CS 2510 count as CS 2100?” for a plan course the term does not list (`suggestions.rs`). Yes declares an equivalence. No is remembered in `dismissed-equivalences.txt` | ported |
 | Older-term offering history and catalog entries | `offering.rs` and `course_info.rs`. Degree Plans → Check older terms asks Banner, caches the answers, shows offering summaries, and suggests semester moves (`reorder.rs`) | ported |
-| Student name and ID | Kept only when present in an import. Left out of exports and folder sync unless Settings includes them | ported |
+| Student name and ID | Exports omit both fields by default. JSON also omits the audit filename by default. Folder sync always omits all three | ported |
 
 ## Seats, rooms, professors, Up Next
 
@@ -89,8 +89,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | `termorganize://` and `neuclasssearch://` | `links.rs`, opened from the command line and the `.desktop` MimeType | ported |
 | PDF Open With | `MimeType=application/pdf` and a path argument | ported |
-| User data JSON, export and import | `store.rs`. Export omits the student unless the setting is on | ported |
-| iCloud / CloudKit merge | `sync.rs` last-write-wins folder sync. Device-only fields (color scheme, seat interval) stay local. No CloudKit | substituted |
+| User data JSON, export and import | Import requires a complete version 1 backup. It keeps this device's export consent and folder sync settings | ported |
+| iCloud / CloudKit merge | At launch, a newer valid folder copy replaces local data. Color scheme, seat interval, export consent and sync settings stay local. An unreadable or unsupported copy pauses writes to that folder until the problem is resolved and the app restarts. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
 | Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |
 

@@ -258,7 +258,7 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
             glib::ControlFlow::Break
         }
         Ok(Err(error)) => {
-            toast(&shell, &format!("Could not download that term ({error})."));
+            error_notice(&shell, &format!("Could not download that term ({error})."));
             let current = shell
                 .borrow()
                 .state
@@ -291,7 +291,7 @@ fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
         state.course_notes.clear();
         // Lookups in flight were for the old term. Their answers must not land here.
         shell_ref.lookups.borrow_mut().reset();
-        persist(&mut state);
+        shell_ref.persist(&mut state);
     }
     let terms = known_terms(&shell.borrow().state.borrow().index);
     apply_term_model(shell, &terms, &code);
@@ -391,7 +391,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                     replace_course_window(&shell, &key);
                     refresh(&shell);
                     match saved {
-                        Err(error) => toast(
+                        Err(error) => error_notice(
                             &shell,
                             &format!("Updated Banner data for this session. Could not save the catalog ({error})."),
                         ),
@@ -401,7 +401,7 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                 }
             }
             Ok(None) => toast(&shell, "Banner returned no sections. Showing cached data."),
-            Err(error) => toast(
+            Err(error) => error_notice(
                 &shell,
                 &format!("Could not load Banner data ({error}). Showing cached data."),
             ),
@@ -452,7 +452,6 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         .title(&title)
         .default_width(760)
         .default_height(680)
-        .content(&clamp)
         .build();
     window.set_widget_name(&super::course_window_name(key));
     window.connect_close_request({
@@ -461,11 +460,11 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         move |closing| {
             let name = super::course_window_name(&key);
             let shell_ref = shell.borrow();
-            let other_open = shell_ref
-                .windows
-                .borrow()
-                .iter()
-                .any(|w| w != closing && w.widget_name().as_str() == name && w.is_visible());
+            let other_open = shell_ref.windows.borrow().iter().any(|w| {
+                w.window != *closing
+                    && w.window.widget_name().as_str() == name
+                    && w.window.is_visible()
+            });
             if !other_open {
                 let term = shell_ref.state.borrow().index.catalog.term.code.clone();
                 shell_ref.lookups.borrow_mut().leave(&term, &key);
@@ -473,11 +472,7 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             glib::Propagation::Proceed
         }
     });
-    if let Some(app) = shell.borrow().window.application() {
-        window.set_application(Some(&app));
-    }
-    window.present();
-    shell.borrow().windows.borrow_mut().push(window);
+    feedback::present_detail(shell, window, &clamp);
 }
 
 type LookupResult = Result<Option<course_page::MissingCoursePage>, String>;
@@ -521,7 +516,7 @@ fn page_root() -> gtk::Box {
 }
 
 fn page_title(text: &str) -> gtk::Label {
-    let heading = gtk::Label::new(Some(text));
+    let heading = accessibility::heading(text, 1);
     heading.add_css_class("title-1");
     heading.set_xalign(0.0);
     heading.set_wrap(true);
@@ -719,7 +714,7 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 .windows
                 .borrow()
                 .iter()
-                .any(|w| w.widget_name().as_str() == name && w.is_visible());
+                .any(|w| w.window.widget_name().as_str() == name && w.window.is_visible());
             let found = match &result {
                 Ok(Some(page)) => Some(page.info.clone()),
                 _ => None,
@@ -791,7 +786,7 @@ fn render_missing_course(
         let key = key.clone();
         move |_| save_course(&shell, &key)
     });
-    bar.append(&save);
+    append_control(&bar, &save);
 
     let (term_code, term_name) = {
         let shell_ref = shell.borrow();
@@ -802,7 +797,7 @@ fn render_missing_course(
         )
     };
 
-    bar.append(&catalog_link_button(key, &term_code));
+    append_control(&bar, &catalog_link_button(key, &term_code));
     root.append(&bar);
 
     root.append(&page_title(&format!("{}  {}", key, info.title)));
@@ -896,13 +891,8 @@ pub fn open_professor_window(shell: &Rc<RefCell<Shell>>, name: &str) {
         .title(name)
         .default_width(720)
         .default_height(640)
-        .content(&page)
         .build();
-    if let Some(app) = shell.borrow().window.application() {
-        window.set_application(Some(&app));
-    }
-    window.present();
-    shell.borrow().windows.borrow_mut().push(window);
+    feedback::present_detail(shell, window, &page);
 }
 
 pub fn attach_course_drag(widget: &impl IsA<gtk::Widget>, key: &CourseKey) {
@@ -1025,8 +1015,7 @@ fn draw_part(shell: &Rc<RefCell<Shell>>, part: &RequisitePart) -> gtk::Widget {
 }
 
 fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind) -> gtk::Widget {
-    let row = gtk::FlowBox::new();
-    row.set_selection_mode(gtk::SelectionMode::None);
+    let row = control_group();
     row.set_column_spacing(6);
     row.set_row_spacing(6);
     row.set_max_children_per_line(8);
@@ -1036,9 +1025,9 @@ fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind
     };
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            row.insert(&dim_label(word), -1);
+            append_control(&row, &dim_label(word));
         }
-        row.insert(&chip(shell, item), -1);
+        append_control(&row, &chip(shell, item));
     }
     row.upcast()
 }
@@ -1078,7 +1067,14 @@ fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
 }
 
 /// Small whole-number stepper. The label reads `Credits: 4 (1 to 8)`.
-pub fn credit_spin(low: f64, high: f64, value: f64, changed: impl Fn(f64) + 'static) -> gtk::Box {
+pub fn credit_spin(
+    id: Uuid,
+    course: &str,
+    low: f64,
+    high: f64,
+    value: f64,
+    changed: impl Fn(f64) + 'static,
+) -> gtk::Box {
     use std::cell::Cell;
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_valign(gtk::Align::Center);
@@ -1094,6 +1090,8 @@ pub fn credit_spin(low: f64, high: f64, value: f64, changed: impl Fn(f64) + 'sta
     label.add_css_class("dim-label");
     label.set_xalign(0.0);
     let spin = gtk::SpinButton::with_range(low.ceil(), high.floor().max(low.ceil()), 1.0);
+    focus::mark(&spin, &format!("credits-{id}"));
+    accessibility::entry_label(&spin, &format!("Credits for {course}"));
     spin.set_digits(0);
     spin.set_snap_to_ticks(true);
     spin.set_numeric(true);
@@ -1332,13 +1330,13 @@ fn refresh_older_terms(shell: &Rc<RefCell<Shell>>) {
             .and_then(|id| state.data.degree_plans.iter().find(|plan| plan.id == id))
             .or_else(|| state.data.degree_plans.first())
         else {
-            toast(shell, "Open a degree plan first.");
+            error_notice(shell, "Open a degree plan first.");
             return;
         };
         (state.index.clone(), plan_keys(plan))
     };
     if keys.is_empty() {
-        toast(shell, "Add a course before checking older terms.");
+        error_notice(shell, "Add a course before checking older terms.");
         return;
     }
     toast(shell, "Asking Banner about older terms…");
@@ -1411,6 +1409,8 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
+    list.set_widget_name(&format!("to-list-semester-{}", semester.id));
+    accessibility::label(&list, &format!("Courses in {}", semester.title));
     let count = semester.courses.len() as i32;
     let ids: Vec<Uuid> = semester.courses.iter().map(|course| course.id).collect();
     let keys: Vec<Option<CourseKey>> = semester
@@ -1446,6 +1446,7 @@ fn semester_card(shell: &Rc<RefCell<Shell>>, semester: &SemesterSnap) -> gtk::Wi
         row.append(&selectable(&suggestion.title));
         row.append(&dim_label(&suggestion.reasons.join(" · ")));
         let apply = gtk::Button::with_label("Move");
+        accessibility::label(&apply, &format!("Move, {}", suggestion.title));
         let suggestion = suggestion.clone();
         apply.connect_clicked({
             let shell = shell.clone();
@@ -1484,29 +1485,37 @@ fn course_drag_row(
     if let Some((low, high, value)) = course.credits {
         let course_id = course.id;
         let shell_spin = shell.clone();
-        text.append(&credit_spin(low, high, value, move |chosen| {
-            {
-                let shell_ref = shell_spin.borrow();
-                let mut state = shell_ref.state.borrow_mut();
-                planlogic::set_chosen_credits(
-                    &mut state.data,
-                    planlogic::CreditEdit::DegreeRow(course_id),
-                    chosen,
-                );
-                persist(&mut state);
-            }
-            // Rebuild after the click is finished. Refreshing under a held
-            // pointer delivers the rest of the click to the new stepper.
-            let later = shell_spin.clone();
-            glib::timeout_add_local(Duration::from_millis(250), move || {
-                refresh(&later);
-                glib::ControlFlow::Break
-            });
-        }));
+        text.append(&credit_spin(
+            course_id,
+            &course.label,
+            low,
+            high,
+            value,
+            move |chosen| {
+                {
+                    let shell_ref = shell_spin.borrow();
+                    let mut state = shell_ref.state.borrow_mut();
+                    planlogic::set_chosen_credits(
+                        &mut state.data,
+                        planlogic::CreditEdit::DegreeRow(course_id),
+                        chosen,
+                    );
+                    shell_ref.persist(&mut state);
+                }
+                // Rebuild after the click is finished. Refreshing under a held
+                // pointer delivers the rest of the click to the new stepper.
+                let later = shell_spin.clone();
+                glib::timeout_add_local(Duration::from_millis(250), move || {
+                    refresh(&later);
+                    glib::ControlFlow::Break
+                });
+            },
+        ));
     }
     box_.append(&text);
     if let Some(key) = &course.key {
         let open = gtk::Button::with_label("Open");
+        accessibility::label(&open, &format!("Open {key}"));
         let key_open = key.clone();
         open.connect_clicked({
             let shell = shell.clone();
@@ -1515,6 +1524,8 @@ fn course_drag_row(
         box_.append(&open);
         attach_course_drag(&box_, key);
     }
+    focus::mark(&row, &format!("degree-course-{}", course.id));
+    accessibility::label(&row, &course.label);
     let mut entries = Vec::new();
     if let Some(key) = &course.key {
         let shell_open = shell.clone();
@@ -1616,7 +1627,7 @@ fn apply_drop(shell: &Rc<RefCell<Shell>>, payload: &str, term_id: Uuid, position
             return false;
         }
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell_ref.persist(&mut state);
         true
     };
     if moved {
@@ -1645,7 +1656,7 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
         };
         reorder::apply(suggestion, plan);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell_ref.persist(&mut state);
     }
     toast(shell, &suggestion.title);
     refresh(shell);
@@ -1722,6 +1733,10 @@ fn petition_card(
         .placeholder_text("Minimum, like 2000")
         .text(minimum.to_string())
         .build();
+    accessibility::entry_label(
+        &entry,
+        &format!("Minimum course number for {}", question.like_title),
+    );
     let group = gtk::CheckButton::with_label(
         &CourseNumberChoice::SameAsRequirement.title(&question.like_title),
     );
@@ -1781,7 +1796,7 @@ fn petition_card(
 fn answer_petition(shell: &Rc<RefCell<Shell>>, id: Uuid, choice: CourseNumberChoice, minimum: i32) {
     let limit = choice.limit(minimum);
     if choice == CourseNumberChoice::AtLeast && limit.is_none() {
-        toast(shell, "Enter a course number from 1 to 9999.");
+        error_notice(shell, "Enter a course number from 1 to 9999.");
         return;
     }
     {
@@ -1803,7 +1818,7 @@ fn answer_petition(shell: &Rc<RefCell<Shell>>, id: Uuid, choice: CourseNumberCho
         };
         plan.set_course_numbers(limit, id);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        shell_ref.persist(&mut state);
     }
     refresh(shell);
 }
@@ -1824,7 +1839,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     words.set_description(Some("The description and the rows below feed the same generator. Required wishes drop sections. Preferred wishes only change the ranking."));
     let nl_text = shell.borrow().state.borrow().nl.clone();
     let nl = entry_row("Description", &nl_text);
-    nl.connect_apply({
+    nl.connect_entry_activated({
         let shell = shell.clone();
         move |row| apply_nl(&shell, &row.text())
     });
@@ -1832,6 +1847,8 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     apply_row.set_title("Apply description");
     apply_row.set_subtitle("Or press Enter in the description");
     let apply = gtk::Button::with_label("Apply");
+    focus::mark(&apply, "apply-description");
+    accessibility::label(&apply, "Apply schedule description");
     apply.add_css_class("suggested-action");
     apply.set_valign(gtk::Align::Center);
     apply_row.add_suffix(&apply);
@@ -1856,7 +1873,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     days.set_title("Days off");
     days.set_description(Some("Selected days have no classes."));
     let (picker, _) = day_picker(
-        "Days",
+        "Days off",
         &[
             ("Mon", DaySet::MONDAY),
             ("Tue", DaySet::TUESDAY),
@@ -1910,9 +1927,9 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|limit| clock_label(limit.minutes))
             .unwrap_or_default(),
     );
-    earliest.connect_apply({
+    earliest.connect_entry_activated({
         let shell = shell.clone();
-        move |row| apply_clock(&shell, &row.text(), true)
+        move |row| apply_clock(&shell, row, true)
     });
     limits.add(&earliest);
     limits.add(&switch_row(
@@ -1944,9 +1961,9 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|limit| clock_label(limit.minutes))
             .unwrap_or_default(),
     );
-    latest.connect_apply({
+    latest.connect_entry_activated({
         let shell = shell.clone();
-        move |row| apply_clock(&shell, &row.text(), false)
+        move |row| apply_clock(&shell, row, false)
     });
     limits.add(&latest);
     limits.add(&switch_row(
@@ -2050,11 +2067,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|n| n.to_string())
             .unwrap_or_default(),
     );
-    max_classes.connect_apply({
+    max_classes.connect_entry_activated({
         let shell = shell.clone();
-        move |row| {
-            let value = row.text().trim().parse::<i32>().ok();
-            update_prefs(&shell, |prefs| prefs.max_classes_per_day = value);
+        move |row| match validation::optional_number(&row.text(), 1..=8) {
+            Ok(value) => update_prefs(&shell, |prefs| prefs.max_classes_per_day = value),
+            Err(message) => feedback::invalid(&shell, row, &message),
         }
     });
     shape.add(&max_classes);
@@ -2065,11 +2082,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             .map(|n| n.to_string())
             .unwrap_or_default(),
     );
-    max_minutes.connect_apply({
+    max_minutes.connect_entry_activated({
         let shell = shell.clone();
-        move |row| {
-            let value = row.text().trim().parse::<i32>().ok();
-            update_prefs(&shell, |prefs| prefs.max_minutes_per_day = value);
+        move |row| match validation::optional_number(&row.text(), 60..=720) {
+            Ok(value) => update_prefs(&shell, |prefs| prefs.max_minutes_per_day = value),
+            Err(message) => feedback::invalid(&shell, row, &message),
         }
     });
     shape.add(&max_minutes);
@@ -2077,12 +2094,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Minimum break, minutes",
         prefs.minimum_break_minutes.to_string(),
     );
-    minimum_break.connect_apply({
+    minimum_break.connect_entry_activated({
         let shell = shell.clone();
-        move |row| {
-            if let Ok(value) = row.text().trim().parse::<i32>() {
-                update_prefs(&shell, |prefs| prefs.minimum_break_minutes = value);
-            }
+        move |row| match validation::optional_number(&row.text(), 5..=90) {
+            Ok(Some(value)) => update_prefs(&shell, |prefs| prefs.minimum_break_minutes = value),
+            _ => feedback::invalid(&shell, row, "Enter a break of 5 to 90 minutes."),
         }
     });
     shape.add(&minimum_break);
@@ -2129,7 +2145,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     }
     let label = entry_row("Label", "");
     let (block_days, day_buttons) = day_picker(
-        "Days",
+        "Blocked days",
         &[
             ("Mon", DaySet::MONDAY),
             ("Tue", DaySet::TUESDAY),
@@ -2151,6 +2167,8 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let add = gtk::Button::with_label("Add");
     add.add_css_class("suggested-action");
     add.set_valign(gtk::Align::Center);
+    focus::mark(&add, "add-block");
+    accessibility::label(&add, "Add blocked time");
     add_row.add_suffix(&add);
     blocked.add(&label);
     blocked.add(&block_days);
@@ -2170,11 +2188,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 }
             }
             let Some(start_m) = parse_clock(&start.text()) else {
-                toast(&shell, "Enter a start time, like 9:00.");
+                feedback::invalid(&shell, &start, "Enter a start time, like 9:00.");
                 return;
             };
             let Some(end_m) = parse_clock(&end.text()) else {
-                toast(&shell, "Enter an end time, like 12:00.");
+                feedback::invalid(&shell, &end, "Enter an end time, like 12:00.");
                 return;
             };
             let name = label.text().trim().to_string();
@@ -2196,7 +2214,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 is_enabled: true,
             };
             if !block.is_valid() {
-                toast(
+                error_notice(
                     &shell,
                     "Pick at least one day, and make the end later than the start.",
                 );
@@ -2250,7 +2268,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         },
     ));
     let campus = entry_row("Campus", prefs.campus.clone().unwrap_or_default());
-    campus.connect_apply({
+    campus.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let text = row.text().trim().to_string();
@@ -2306,7 +2324,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Preferred instructors",
         prefs.preferred_instructors.join(", "),
     );
-    preferred.connect_apply({
+    preferred.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let names = split_names(&row.text());
@@ -2314,7 +2332,7 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     let avoided = entry_row("Avoided instructors", prefs.avoided_instructors.join(", "));
-    avoided.connect_apply({
+    avoided.connect_entry_activated({
         let shell = shell.clone();
         move |row| {
             let names = split_names(&row.text());
@@ -2344,8 +2362,27 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let lower = lower.clone();
         let upper = upper.clone();
         move || {
-            let lo = lower.text().trim().parse::<i32>().ok();
-            let hi = upper.text().trim().parse::<i32>().ok();
+            let Ok(lo) = validation::optional_number(&lower.text(), 0..=i32::MAX) else {
+                return feedback::invalid(
+                    &shell,
+                    &lower,
+                    "Enter a nonnegative whole number of credits.",
+                );
+            };
+            let Ok(hi) = validation::optional_number(&upper.text(), 0..=i32::MAX) else {
+                return feedback::invalid(
+                    &shell,
+                    &upper,
+                    "Enter a nonnegative whole number of credits.",
+                );
+            };
+            if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) {
+                return feedback::invalid(
+                    &shell,
+                    &upper,
+                    "Maximum credits must be at least the minimum.",
+                );
+            }
             update_prefs(&shell, |prefs| {
                 prefs.credit_target = match (lo, hi) {
                     (Some(lo), Some(hi)) => Some(CreditTarget::new(lo, hi)),
@@ -2356,11 +2393,11 @@ pub fn preference_survey(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             });
         }
     });
-    lower.connect_apply({
+    lower.connect_entry_activated({
         let apply_credits = apply_credits.clone();
         move |_| apply_credits()
     });
-    upper.connect_apply({
+    upper.connect_entry_activated({
         let apply_credits = apply_credits.clone();
         move |_| apply_credits()
     });
@@ -2412,6 +2449,7 @@ fn combo_row(
     apply: impl Fn(u32) + 'static,
 ) -> adw::ComboRow {
     let row = adw::ComboRow::new();
+    focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
     if let Some(subtitle) = subtitle {
         row.set_subtitle(subtitle);
@@ -2429,6 +2467,7 @@ fn switch_row(
     apply: impl Fn(bool) + 'static,
 ) -> adw::SwitchRow {
     let row = adw::SwitchRow::new();
+    focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
     if let Some(subtitle) = subtitle {
         row.set_subtitle(subtitle);
@@ -2440,13 +2479,18 @@ fn switch_row(
 
 fn entry_row(title: &str, text: impl AsRef<str>) -> adw::EntryRow {
     let row = adw::EntryRow::new();
+    focus::mark(&row, &format!("pref-{title}"));
     row.set_title(title);
+    accessibility::entry_label(&row, title);
     row.set_text(text.as_ref());
     row
 }
 
-fn apply_clock(shell: &Rc<RefCell<Shell>>, text: &str, earliest: bool) {
-    let minutes = parse_clock(text);
+fn apply_clock(shell: &Rc<RefCell<Shell>>, row: &adw::EntryRow, earliest: bool) {
+    let minutes = match validation::optional_clock(&row.text()) {
+        Ok(value) => value,
+        Err(message) => return feedback::invalid(shell, row, message),
+    };
     update_prefs(shell, |prefs| {
         let limit = minutes.map(|minutes| TimeLimit {
             minutes,
@@ -2490,8 +2534,7 @@ fn day_picker(
     label.set_xalign(0.0);
     label.set_wrap(true);
     inner.append(&label);
-    let flow = gtk::FlowBox::new();
-    flow.set_selection_mode(gtk::SelectionMode::None);
+    let flow = control_group();
     flow.set_homogeneous(true);
     flow.set_column_spacing(6);
     flow.set_row_spacing(6);
@@ -2501,6 +2544,8 @@ fn day_picker(
     let mut buttons: Vec<(gtk::ToggleButton, DaySet)> = Vec::new();
     for (name, bit) in days {
         let button = gtk::ToggleButton::with_label(name);
+        focus::mark(&button, &format!("{title}-{name}"));
+        accessibility::label(&button, &accessibility::day_label(title, *bit));
         button.add_css_class("day-toggle");
         button.set_active(is_on(*bit));
         button.set_hexpand(true);
@@ -2508,7 +2553,7 @@ fn day_picker(
         let toggle = toggle.clone();
         button.connect_toggled(move |button| toggle(bit, button.is_active()));
         buttons.push((button.clone(), bit));
-        flow.append(&button);
+        append_control(&flow, &button);
     }
     inner.append(&flow);
     row.set_child(Some(&inner));
@@ -2518,6 +2563,7 @@ fn day_picker(
 fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRow {
     let id = block.id;
     let row = adw::SwitchRow::new();
+    focus::mark(&row, &format!("block-{id}"));
     row.set_title(&block.label);
     row.set_subtitle(&block.list_detail());
     row.set_active(block.is_enabled);
@@ -2538,6 +2584,11 @@ fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRo
     } else {
         0
     });
+    focus::mark(&strength, &format!("strength-{id}"));
+    accessibility::label(
+        &strength,
+        &format!("Preference strength for {}", block.label),
+    );
     strength.set_valign(gtk::Align::Center);
     strength.connect_selected_notify({
         let shell = shell.clone();
@@ -2555,6 +2606,7 @@ fn blocked_row(shell: &Rc<RefCell<Shell>>, block: &BlockedTime) -> adw::SwitchRo
         }
     });
     let remove = gtk::Button::with_label("Remove");
+    accessibility::label(&remove, &format!("Remove blocked time {}", block.label));
     remove.add_css_class("flat");
     remove.set_valign(gtk::Align::Center);
     remove.connect_clicked({
@@ -2780,7 +2832,7 @@ fn declare_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
                 note: String::new(),
             });
             plan.updated_at = Some(now_secs().to_string());
-            persist(&mut state);
+            shell_ref.persist(&mut state);
         }
     }
     refresh(shell);

@@ -34,6 +34,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Tests
         run: cargo test --workspace
+      - name: GTK widget regressions
+        run: |
+          GDK_BACKEND=x11 GSK_RENDERER=cairo GTK_A11Y=test \
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+            cargo test -p termorganize ui::gtk_tests:: -- --ignored --test-threads=1
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Release build
