@@ -2855,7 +2855,7 @@ mod tests {
             })
             .collect();
         assert_eq!(controls.len(), 4);
-        for (row, term) in controls.chunks_exact(2).zip(["202710", "202730"]) {
+        for (row, term) in controls.as_chunks::<2>().0.iter().zip(["202710", "202730"]) {
             for (control, action) in row.iter().zip(["Waitlist", "Remove"]) {
                 let expected =
                     std::ffi::CString::new(format!("{action}, CS 3000, term {term}, CRN 1"))
