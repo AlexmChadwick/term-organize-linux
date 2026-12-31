@@ -5,8 +5,9 @@ including procedural macros. This list excludes dependencies used only by
 build scripts or tests, the Rust standard library and system libraries.
 
 Each entry links to the full texts below by number. Identical texts are
-printed once. The license expression comes from the crate manifest. Where
-no copyright notice was found, package authors are listed when available.
+printed once. The license expression comes from the crate manifest. Source
+notices include code behind conditional compilation flags. Where no
+copyright notice was found, package authors are listed when available.
 Line endings, trailing whitespace and surrounding blank lines are normalized.
 Long dashes and minus signs are written as "-".
 
@@ -77,7 +78,7 @@ cairo-sys-rs 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -131,7 +132,7 @@ displaydoc 0.2.7
 License: MIT OR Apache-2.0
 Source: https://github.com/yaahc/displaydoc
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Jane Lusby
 License files:
   LICENSE-APACHE: text 7
@@ -259,7 +260,7 @@ gdk-pixbuf-sys 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -277,7 +278,7 @@ gdk4-sys 0.9.6
 License: MIT
 Source: https://github.com/gtk-rs/gtk4-rs
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -323,7 +324,7 @@ gio-sys 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -332,6 +333,7 @@ glib 0.20.12
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
+  Copyright (c) 2020 Igor Aleksanov
   Copyrights in the gtk-rs Project project are retained by their contributors.
 License files:
   COPYRIGHT: text 12
@@ -350,7 +352,7 @@ glib-sys 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -359,7 +361,7 @@ gobject-sys 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -377,7 +379,7 @@ graphene-sys 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -395,7 +397,7 @@ gsk4-sys 0.9.6
 License: MIT
 Source: https://github.com/gtk-rs/gtk4-rs
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -422,7 +424,7 @@ gtk4-sys 0.9.6
 License: MIT
 Source: https://github.com/gtk-rs/gtk4-rs
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -450,6 +452,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -458,6 +461,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -466,6 +470,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -474,6 +479,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -482,6 +488,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -490,6 +497,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -498,6 +506,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -506,6 +515,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -514,6 +524,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -522,6 +533,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -530,6 +542,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -538,6 +551,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -545,9 +559,12 @@ icu_provider 2.3.1
 License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
+  Copyright 2015 The Rust Project Developers.
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
+Embedded code: fxhash_32 adapted from rust-lang/rustc-hash, Apache-2.0 OR MIT (Apache-2.0: text 2, MIT: text 3)
 
 idna 1.1.0
 License: MIT OR Apache-2.0
@@ -585,7 +602,7 @@ itoa 1.0.18
 License: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/itoa
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -595,7 +612,7 @@ libadwaita 0.7.2
 License: MIT
 Source: https://gitlab.gnome.org/World/Rust/libadwaita-rs
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Bilal Elmoussaoui
 License files:
   LICENCE: text 13
@@ -604,7 +621,7 @@ libadwaita-sys 0.7.2
 License: MIT
 Source: https://gitlab.gnome.org/World/Rust/libadwaita-rs
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Bilal Elmoussaoui
 License files:
   LICENCE: text 13
@@ -623,6 +640,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -675,7 +693,7 @@ once_cell 1.21.4
 License: MIT OR Apache-2.0
 Source: https://github.com/matklad/once_cell
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Aleksey Kladov
 License files:
   LICENSE-APACHE: text 7
@@ -694,7 +712,7 @@ pango-sys 0.20.10
 License: MIT
 Source: https://github.com/gtk-rs/gtk-rs-core
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: The gtk-rs Project Developers
 License files:
   LICENSE: text 13
@@ -713,7 +731,7 @@ pin-project-lite 0.2.17
 License: Apache-2.0 OR MIT
 Source: https://github.com/taiki-e/pin-project-lite
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
 License files:
   LICENSE-APACHE: text 21
   LICENSE-MIT: text 3
@@ -723,6 +741,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -730,7 +749,7 @@ proc-macro-crate 3.5.0
 License: MIT OR Apache-2.0
 Source: https://github.com/bkchr/proc-macro-crate
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Bastian Köcher
 License files:
   LICENSE-APACHE: text 2
@@ -740,7 +759,7 @@ proc-macro2 1.0.107
 License: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/proc-macro2
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: David Tolnay, Alex Crichton
 License files:
   LICENSE-APACHE: text 37
@@ -750,7 +769,7 @@ quote 1.0.47
 License: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/quote
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -911,7 +930,7 @@ serde 1.0.229
 License: MIT OR Apache-2.0
 Source: https://github.com/serde-rs/serde
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Erick Tryzelaar, David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -921,7 +940,7 @@ serde_core 1.0.229
 License: MIT OR Apache-2.0
 Source: https://github.com/serde-rs/serde
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Erick Tryzelaar, David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -931,7 +950,7 @@ serde_derive 1.0.229
 License: MIT OR Apache-2.0
 Source: https://github.com/serde-rs/serde
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: Erick Tryzelaar, David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -1006,7 +1025,7 @@ syn 2.0.119
 License: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/syn
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -1016,7 +1035,7 @@ syn 3.0.9
 License: MIT OR Apache-2.0
 Source: https://github.com/dtolnay/syn
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: David Tolnay
 License files:
   LICENSE-APACHE: text 37
@@ -1035,6 +1054,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1116,6 +1136,7 @@ ureq 2.12.1
 License: MIT OR Apache-2.0
 Source: https://github.com/algesten/ureq
 Copyright:
+  Copyright (c) 2014 Sean McArthur
   Copyright (c) 2015 The rust-chunked-transfer Contributors
   Copyright (c) 2015 The tiny-http Contributors
   Copyright (c) 2019 Martin Algesten
@@ -1176,6 +1197,7 @@ Source: https://github.com/uuid-rs/uuid
 Copyright:
   Copyright (c) 2014 The Rust Project Developers
   Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
+  Copyright (c) 2018-2024 The rust-random Project Developers
   Copyright 2013-2014 The Rust Project Developers.
   Copyright 2018 The Uuid Project Developers.
 License files:
@@ -1186,7 +1208,7 @@ webpki-roots 0.26.11
 License: CDLA-Permissive-2.0
 Source: https://github.com/rustls/webpki-roots
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
 License files:
   LICENSE: text 77
 
@@ -1194,7 +1216,7 @@ webpki-roots 1.0.9
 License: CDLA-Permissive-2.0
 Source: https://github.com/rustls/webpki-roots
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
 License files:
   LICENSE: text 77
 
@@ -1202,7 +1224,7 @@ winnow 1.0.4
 License: MIT
 Source: https://github.com/winnow-rs/winnow
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
 License files:
   LICENSE-MIT: text 78
 
@@ -1221,6 +1243,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1229,6 +1252,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1237,6 +1261,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1245,6 +1270,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1253,6 +1279,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1270,6 +1297,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1278,6 +1306,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1286,6 +1315,7 @@ License: Unicode-3.0
 Source: https://github.com/unicode-org/icu4x
 Copyright:
   Copyright © 2020-2024 Unicode, Inc.
+  ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 License files:
   LICENSE: text 33
 
@@ -1293,7 +1323,7 @@ zmij 1.0.23
 License: MIT
 Source: https://github.com/dtolnay/zmij
 Copyright:
-  No explicit notice found in the license files or source headers.
+  No explicit notice found in the license files or source code.
   Package authors: David Tolnay
 License files:
   LICENSE-MIT: text 3

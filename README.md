@@ -124,6 +124,8 @@ packaging/test-install.sh "${CARGO_TARGET_DIR:-target}/release/termorganize"
 
 After changing `Cargo.lock`, run `cargo fetch --locked` and then `packaging/third-party-licenses.py` with Python 3.9 or newer. Commit the updated [Rust crate notices](THIRD-PARTY-LICENSES.txt). The generator works offline after the fetch. CI and the release build run `packaging/third-party-licenses.py --check` to catch stale notices.
 
+Run `python3 packaging/test-third-party-licenses.py` to check the embedded notices in `glib` and `icu_provider`, the license text references for `fxhash_32` and the ICU copyright summaries. CI runs these checks after verifying the generated file.
+
 For the complete x86_64 bundles, install the system packages and Flatpak runtimes listed in [the release workflow](.github/workflows/release.yml), then run `packaging/build-release.sh`. It vendors locked crates, builds the Flatpak and runs linuxdeploy with the GTK 4 plugin. It checks each installation and leaves the unsigned bundles and `AppDir` in `dist/`. The script does not publish anything.
 
 Both installations include the AGPL text, `NOTICE.md`, `THIRD-PARTY-LICENSES.txt` and the LZFSE license under `share/termorganize` relative to `/app` or `AppDir/usr`. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`. The AppImage uses `pdftotext` from the host for PDF import.

@@ -40,6 +40,7 @@ jobs:
         run: |
           cargo fetch --locked
           packaging/third-party-licenses.py --check
+          python3 packaging/test-third-party-licenses.py
       - name: Tests
         run: cargo test --workspace
       - name: Clippy

@@ -23,7 +23,7 @@ NOTICE = re.compile(r"copyright|notice|authors|patents", re.I)
 CODE_SUFFIXES = {".rs", ".c", ".h", ".S", ".asm", ".inl", ".pl", ".py"}
 COPYRIGHT = re.compile(
     r"^(?:[Pp]ortions )?(?:[Cc]opyright(?:s in | (?:[A-Z]|\d|\(c\)|\(C\)|©))|"
-    r"(?:©|\([cC]\))\s*\d{4})"
+    r"(?:.*©|\([cC]\))\s*\d{4})"
 )
 # Use the repository's ASCII spelling for dash characters in upstream texts.
 DASHES = dict.fromkeys((0x2013, 0x2014, 0x2212), "-")
@@ -35,8 +35,9 @@ including procedural macros. This list excludes dependencies used only by
 build scripts or tests, the Rust standard library and system libraries.
 
 Each entry links to the full texts below by number. Identical texts are
-printed once. The license expression comes from the crate manifest. Where
-no copyright notice was found, package authors are listed when available.
+printed once. The license expression comes from the crate manifest. Source
+notices include code behind conditional compilation flags. Where no
+copyright notice was found, package authors are listed when available.
 Line endings, trailing whitespace and surrounding blank lines are normalized.
 Long dashes and minus signs are written as "-".
 
@@ -103,9 +104,9 @@ def describe(package, texts):
         if not path.is_file():
             continue
         if path.suffix in CODE_SUFFIXES:
-            # Some crates, including ring, put additional holders in source headers.
+            # Adapted functions can carry their own notices deep in the file.
             with path.open(encoding="utf-8", errors="replace") as source:
-                notices.update(copyright_lines(islice(source, 50)))
+                notices.update(copyright_lines(source))
             continue
 
         relative = path.relative_to(folder).as_posix()
@@ -130,21 +131,47 @@ def describe(package, texts):
     if notices:
         lines.extend(f"  {notice}" for notice in sorted(notices))
     else:
-        lines.append("  No explicit notice found in the license files or source headers.")
+        lines.append("  No explicit notice found in the license files or source code.")
         authors = [re.sub(r"\s*<.*?>", "", author) for author in package["authors"]]
         if authors:
             lines.append(f"  Package authors: {', '.join(authors)}")
     return "\n".join([*lines, "License files:", *licenses]).translate(DASHES)
 
 
+def fxhash_license(package, texts):
+    marker = Path(package["manifest_path"]).parent / "src/marker.rs"
+    source = marker.read_text(encoding="utf-8")
+    expected = ("fn fxhash_32(", "rust-lang/rustc-hash", "Apache License, Version 2.0", "MIT license")
+    if not all(fragment in source for fragment in expected):
+        sys.exit("Review the embedded fxhash_32 license in icu_provider")
+
+    # Reuse the full terms without another crate's copyright or fixed text numbers.
+    def reference(pattern):
+        for text, number in texts.items():
+            if re.match(pattern, text):
+                return number
+        sys.exit(f"Missing license text for fxhash_32 matching {pattern}")
+
+    apache = reference(r"\s*Apache License\s+Version 2\.0,")
+    mit = reference(r"Permission is hereby granted, free of charge,")
+    return (
+        "Embedded code: fxhash_32 adapted from rust-lang/rustc-hash, Apache-2.0 OR MIT "
+        f"(Apache-2.0: text {apache}, MIT: text {mit})"
+    )
+
+
 def render():
     texts = {}
-    entries = [describe(package, texts) for package in shipped_crates()]
+    packages = shipped_crates()
+    entries = [describe(package, texts) for package in packages]
     if not entries:
         sys.exit("No third-party crates found for termorganize")
     digest = hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()
     parts = [HEADER, f"Cargo.lock SHA256: {digest}\n", f"Crates ({len(entries)})\n"]
-    parts.extend(f"{entry}\n" for entry in entries)
+    for package, entry in zip(packages, entries):
+        if package["name"] == "icu_provider":
+            entry += "\n" + fxhash_license(package, texts)
+        parts.append(f"{entry}\n")
     parts.append(f"License texts ({len(texts)})\n")
     parts.extend(f"---- Text {number} ----\n\n{text}\n" for text, number in texts.items())
     return "\n".join(parts)
