@@ -38,6 +38,7 @@ mod folder_sync;
 mod gap;
 #[cfg(test)]
 mod gtk_tests;
+mod room_list;
 mod schedule_edits;
 mod validation;
 use feedback::{chosen_path, error_notice, toast};
@@ -69,6 +70,7 @@ struct State {
     degree: Option<Uuid>,
     generated: Vec<GeneratedSchedule>,
     picked: usize,
+    meeting_times_expanded: bool,
     nl: String,
     room_day: i32,
     room_query: String,
@@ -263,6 +265,7 @@ fn build_shell(
         degree: None,
         generated: vec![],
         picked: 0,
+        meeting_times_expanded: false,
         nl: String::new(),
         room_day: 3,
         room_query: String::new(),
@@ -279,7 +282,7 @@ fn build_shell(
         folder_sync,
     }));
 
-    let sidebar = gtk::ListBox::new();
+    let sidebar = focus::browse_list();
     sidebar.add_css_class("navigation-sidebar");
     accessibility::label(&sidebar, "Views");
     sidebar.set_selection_mode(gtk::SelectionMode::Single);
@@ -841,6 +844,16 @@ fn build_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     }
 }
 
+// At large text sizes the filters alone can be taller than the window.
+// Let GTK scroll focused controls into view, including on a zero-result search.
+fn search_viewport(page: &gtk::Box) -> gtk::ScrolledWindow {
+    let viewport = gtk::Viewport::builder()
+        .scroll_to_focus(true)
+        .child(page)
+        .build();
+    gtk::ScrolledWindow::builder().child(&viewport).build()
+}
+
 fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let (query, filters, sort, hits) = {
         let shell_ref = shell.borrow();
@@ -1023,7 +1036,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         root.append(&dim_label(
             "Nothing matches. Try a course code, a shorter word, or clear a filter.",
         ));
-        return root.upcast();
+        return search_viewport(&root).upcast();
     }
     let preview = gtk::Box::new(gtk::Orientation::Vertical, 0);
     preview.set_widget_name("course-preview");
@@ -1060,7 +1073,7 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     ));
     install_proportional_pane(&split, 0.46);
     root.append(&split);
-    root.upcast()
+    search_viewport(&root).upcast()
 }
 
 struct CourseRowText {
@@ -1129,7 +1142,7 @@ fn course_list(
             let code = gtk::Label::new(None);
             code.set_widget_name("code-label");
             code.add_css_class("heading");
-            code.set_width_chars(12);
+            code.set_wrap(true);
             code.set_xalign(0.0);
             let name = gtk::Label::new(None);
             name.set_widget_name("title-label");
@@ -1137,24 +1150,24 @@ fn course_list(
             name.set_xalign(0.0);
             name.set_wrap(true);
             name.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-            name.set_lines(2);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name.set_max_width_chars(48);
             let cps = dim_label("");
             cps.set_widget_name("cps-label");
             cps.set_visible(false);
             let title_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
             title_box.set_hexpand(true);
+            title_box.append(&code);
             title_box.append(&name);
             title_box.append(&cps);
             let credits = meta_label("");
             credits.set_widget_name("credits-label");
             let seats = meta_label("");
             seats.set_widget_name("seats-label");
-            row.append(&code);
+            let stats = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            stats.append(&credits);
+            stats.append(&seats);
             row.append(&title_box);
-            row.append(&credits);
-            row.append(&seats);
+            row.append(&stats);
             gap::attach_named_course_drag(&row);
             let row_menu = row.clone();
             let mut entries = vec![
@@ -1260,6 +1273,7 @@ fn course_list(
     );
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
+    view.set_tab_behavior(gtk::ListTabBehavior::Item);
     view.set_single_click_activate(false);
     view.set_enable_rubberband(false);
     view.set_can_focus(true);
@@ -1368,18 +1382,26 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     root.set_margin_bottom(8);
     let bar = wrapping_box();
     let save = gtk::Button::with_label("Save");
+    accessibility::label(&save, &format!("Save {key}"));
     save.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
         move |_| save_course(&shell, &key)
     });
     let refresh_sections = gtk::Button::with_label("Refresh sections");
+    accessibility::label(&refresh_sections, &format!("Refresh sections for {key}"));
     refresh_sections.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
         move |_| gap::load_live_course(&shell, &key, true)
     });
     let add = gtk::Button::with_label("Add to schedule");
+    accessibility::label(&add, &format!("Add {key} to schedule"));
+    if !preview {
+        focus::mark(&save, "course-save");
+        focus::mark(&add, "course-add");
+        focus::mark(&refresh_sections, "course-refresh");
+    }
     add.connect_clicked({
         let shell = shell.clone();
         let key = key.clone();
@@ -1519,9 +1541,11 @@ fn section_list(
             let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let title = gtk::Label::new(None);
             title.set_widget_name("section-title");
+            title.set_wrap(true);
             title.set_xalign(0.0);
             let seats = gtk::Label::new(None);
             seats.set_widget_name("section-seats");
+            seats.set_wrap(true);
             seats.set_hexpand(true);
             seats.set_xalign(1.0);
             top.append(&title);
@@ -1621,6 +1645,7 @@ fn section_list(
     accessibility::label(&view, &format!("Sections for {course_title}"));
     view.add_css_class("rich-list");
     view.add_css_class("boxed-list");
+    view.set_tab_behavior(gtk::ListTabBehavior::Item);
     view.set_single_click_activate(false);
     view.set_enable_rubberband(false);
     view.set_can_focus(true);
@@ -1729,11 +1754,13 @@ fn fill_section_details(
     buttons.set_margin_start(12);
     buttons.set_margin_bottom(8);
     let copy = gtk::Button::with_label("Copy CRN");
+    focus::mark(&copy, &format!("copy-{}", section.crn));
     accessibility::label(&copy, &format!("Copy CRN {}", section.crn));
     let crn = line.section.crn.clone();
     let shell_copy = shell.clone();
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
+    focus::mark(&watch, &format!("watch-section-{}", section.crn));
     accessibility::label(&watch, &format!("Watch CRN {}", section.crn));
     let shell_watch = shell.clone();
     let section = line.section.clone();
@@ -1742,6 +1769,31 @@ fn fill_section_details(
     buttons.append(&copy);
     buttons.append(&watch);
     host.append(&buttons);
+}
+
+fn subject_row(code: &str, name: &str) -> gtk::ListBoxRow {
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    row.set_hexpand(true);
+    row.set_margin_top(6);
+    row.set_margin_bottom(6);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    let code_label = gtk::Label::new(Some(code));
+    code_label.set_xalign(0.0);
+    code_label.add_css_class("heading");
+    let name_label = dim_label(&soft_wrap(name, 32));
+    name_label.set_xalign(0.0);
+    name_label.set_hexpand(true);
+    name_label.set_wrap(true);
+    name_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    name_label.set_tooltip_text(Some(name));
+    row.append(&code_label);
+    row.append(&name_label);
+    let item = gtk::ListBoxRow::new();
+    item.set_child(Some(&row));
+    focus::mark(&item, &format!("subject-{code}"));
+    accessibility::label(&item, &format!("{code}, {name}"));
+    item
 }
 
 fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -1784,30 +1836,12 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     };
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     install_proportional_pane(&paned, page_pane_share(shell, 0.32));
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
     list.add_css_class("navigation-sidebar");
     list.set_widget_name("to-list-subjects");
+    accessibility::label(&list, "Subjects");
     for (code, name) in &subjects {
-        let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        row.set_hexpand(true);
-        row.set_margin_top(6);
-        row.set_margin_bottom(6);
-        row.set_margin_start(12);
-        row.set_margin_end(12);
-        let code_label = gtk::Label::new(Some(code));
-        code_label.set_xalign(0.0);
-        code_label.add_css_class("heading");
-        let name_label = dim_label(&soft_wrap(name, 32));
-        name_label.set_xalign(0.0);
-        name_label.set_hexpand(true);
-        name_label.set_wrap(true);
-        name_label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        name_label.set_tooltip_text(Some(name));
-        row.append(&code_label);
-        row.append(&name_label);
-        let item = gtk::ListBoxRow::new();
-        item.set_child(Some(&row));
-        focus::mark(&item, &format!("subject-{code}"));
+        let item = subject_row(code, name);
         list.append(&item);
     }
     if let Some(selected) = &selected {
@@ -1856,6 +1890,21 @@ fn subjects_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     paned.upcast()
 }
 
+fn empty_saved_page() -> adw::StatusPage {
+    let status = adw::StatusPage::new();
+    status.set_icon_name(Some("starred-symbolic"));
+    status.set_title("Nothing saved yet");
+    status.set_description(Some("Open a course and choose Save."));
+    status.set_vexpand(true);
+    // Keep the same shortcut destination when the last saved row disappears.
+    let find = gtk::Button::with_label("Find courses to save");
+    find.set_action_name(Some("win.focus-search"));
+    find.set_widget_name("saved-courses");
+    find.set_halign(gtk::Align::Center);
+    status.set_child(Some(&find));
+    status
+}
+
 fn saved_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let rows = {
         let shell_ref = shell.borrow();
@@ -1879,16 +1928,32 @@ fn saved_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         "Courses you starred in this term. Delete removes one from the list.",
     );
     if rows.is_empty() {
-        let status = adw::StatusPage::new();
-        status.set_icon_name(Some("starred-symbolic"));
-        status.set_title("Nothing saved yet");
-        status.set_description(Some("Open a course and choose Save."));
-        status.set_vexpand(true);
-        root.append(&status);
+        root.append(&empty_saved_page());
         return root.upcast();
     }
     root.append(&course_list(shell, &rows, true, |_| {}));
     root.upcast()
+}
+
+fn professor_row(display: &str, count: usize) -> gtk::ListBoxRow {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(8);
+    row.set_margin_bottom(8);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+    let label = gtk::Label::new(Some(display));
+    label.set_hexpand(true);
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    row.append(&label);
+    let unit = if count == 1 { "course" } else { "courses" };
+    let total = format!("{count} {unit}");
+    row.append(&dim_label(&total));
+    let item = gtk::ListBoxRow::new();
+    item.set_child(Some(&row));
+    accessibility::label(&item, &format!("{display}, {total}"));
+    item
 }
 
 fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -1932,26 +1997,16 @@ fn professors_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     root.append(&entry);
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
+    accessibility::label(&list, "Professor results");
     list.set_widget_name("to-list-professors");
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
     let names: Rc<Vec<String>> = Rc::new(people.iter().map(|(name, _, _)| name.clone()).collect());
     for (name, display, count) in &people {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.set_margin_top(8);
-        row.set_margin_bottom(8);
-        row.set_margin_start(12);
-        row.set_margin_end(12);
-        let label = gtk::Label::new(Some(display));
-        label.set_hexpand(true);
-        label.set_xalign(0.0);
-        row.append(&label);
-        row.append(&dim_label(&format!("{count} courses")));
-        let item = gtk::ListBoxRow::new();
+        let item = professor_row(display, *count);
         focus::mark(&item, &format!("professor-{name}"));
-        item.set_child(Some(&row));
         attach_context_menu(
             &item,
             vec![
@@ -2005,7 +2060,13 @@ fn professor_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     back.set_halign(gtk::Align::Start);
     back.connect_clicked({
         let shell = shell.clone();
-        move |_| {
+        move |button| {
+            if let Some(detail) = button.root().and_downcast::<adw::Window>() {
+                detail.close();
+                navigate(&shell, 3);
+                shell.borrow().window.present();
+                return;
+            }
             shell.borrow().state.borrow_mut().professor = None;
             refresh(&shell);
         }
@@ -2035,7 +2096,6 @@ fn professor_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 section.schedule_summary(),
                 seat_wait_label(section)
             ));
-            row.set_subtitle_lines(2);
             group.add(&row);
         }
         root.append(&group);
@@ -2055,14 +2115,8 @@ struct RoomBar {
     label: String,
     status: String,
     free: bool,
-    free_spans: Vec<(i32, i32, bool)>,
+    free_spans: Vec<std::ops::Range<i32>>,
     classes: Vec<(i32, i32, String)>,
-}
-
-struct RoomCanvas {
-    dark: bool,
-    marker: Option<i32>,
-    rows: Vec<RoomBar>,
 }
 
 fn room_bars(shell: &Rc<RefCell<Shell>>) -> (i32, String, String, Vec<RoomBar>, Option<i32>) {
@@ -2088,7 +2142,7 @@ fn room_bars(shell: &Rc<RefCell<Shell>>) -> (i32, String, String, Vec<RoomBar>, 
             label: room.label(),
             status: status.summary(),
             free: status.is_free(),
-            free_spans: split_free(&stretches, marker),
+            free_spans: stretches,
             classes: bookings
                 .iter()
                 .map(|booking| (booking.start, booking.end, booking.course.to_string()))
@@ -2121,25 +2175,6 @@ fn today_marker(date: &str) -> Option<i32> {
         .then_some(minutes)
 }
 
-fn split_free(stretches: &[std::ops::Range<i32>], marker: Option<i32>) -> Vec<(i32, i32, bool)> {
-    let mut out = Vec::new();
-    for stretch in stretches {
-        let Some(marker) = marker else {
-            out.push((stretch.start, stretch.end, false));
-            continue;
-        };
-        if marker <= stretch.start {
-            out.push((stretch.start, stretch.end, false));
-        } else if marker >= stretch.end {
-            out.push((stretch.start, stretch.end, true));
-        } else {
-            out.push((stretch.start, marker, true));
-            out.push((marker, stretch.end, false));
-        }
-    }
-    out
-}
-
 fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
     let days = gtk::DropDown::from_strings(&[
         "Sunday",
@@ -2165,7 +2200,13 @@ fn room_date_controls(day: i32, date: &str) -> (gtk::DropDown, gtk::Entry) {
 
 fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let (day, query, date, bars, marker) = room_bars(shell);
-    let root = page_column("Free rooms", "Each bar is one room from 7:00 AM to 10:00 PM. Green is free. Gray is a class. A blue line marks the current time when the date is today.");
+    let root = page_column(
+        "Free rooms",
+        "Green shows free time, gray shows classes, and past free time is dimmed. \
+         In high contrast, gaps show free time and solid blocks show classes. \
+         Bars run from 7:00 AM to 10:00 PM. A vertical line marks the current time today. \
+         Use the arrow keys to browse rooms.",
+    );
     let controls = wrapping_box();
     let (days, date_entry) = room_date_controls(day, &date);
     days.connect_selected_notify({
@@ -2190,7 +2231,8 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         }
     });
     let search = gtk::SearchEntry::builder()
-        .placeholder_text("Building, like WVH")
+        .placeholder_text("Building code")
+        .tooltip_text("Building, like WVH")
         .text(&query)
         .build();
     focus::mark(&search, "rooms");
@@ -2216,26 +2258,31 @@ fn rooms_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     if bars.is_empty() {
         root.append(&dim_label("No rooms match. Try another building code."));
     } else {
-        let drawing = gtk::DrawingArea::new();
-        let height = 36 + bars.len() as i32 * 36;
-        drawing.set_content_height(height);
-        drawing.set_hexpand(true);
-        drawing.set_vexpand(true);
-        let dark = adw::StyleManager::default().is_dark();
-        let view = RoomCanvas {
-            dark,
-            marker,
-            rows: bars,
-        };
-        drawing.set_draw_func(move |_, cr, width, height| draw_rooms(cr, width, height, &view));
+        let results = room_list::results(bars, marker, day, &date);
         root.append(
             &gtk::ScrolledWindow::builder()
-                .child(&drawing)
+                .child(&results)
+                .hscrollbar_policy(gtk::PolicyType::Never)
                 .vexpand(true)
                 .build(),
         );
     }
     root.upcast()
+}
+
+// A single long button can push the whole start pane past its left edge,
+// hiding part of the plan list as well. Let its label use another line.
+fn plan_button(title: &str) -> gtk::Button {
+    let label = gtk::Label::builder()
+        .label(title)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .justify(gtk::Justification::Center)
+        .build();
+    let button = gtk::Button::builder().child(&label).build();
+    button.add_css_class("text-button");
+    accessibility::label(&button, title);
+    button
 }
 
 fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -2246,14 +2293,14 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     side.set_margin_top(8);
     side.set_margin_start(8);
     side.set_margin_end(8);
-    let new_button = gtk::Button::with_label("New schedule");
+    let new_button = plan_button("New schedule");
     focus::mark(&new_button, "new-schedule");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_schedule(&shell)
     });
     side.append(&new_button);
-    let plans = gtk::ListBox::new();
+    let plans = focus::browse_list();
     plans.set_widget_name("to-list-schedules");
     accessibility::label(&plans, "Schedule plans");
     plans.add_css_class("navigation-sidebar");
@@ -2264,6 +2311,8 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             if *primary { " · primary" } else { "" }
         )));
         label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         label.set_margin_top(8);
         label.set_margin_bottom(8);
         label.set_margin_start(8);
@@ -2515,7 +2564,7 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             "{} schedules",
             snapshot.total_label
         )));
-        let list = gtk::ListBox::new();
+        let list = focus::browse_list();
         list.add_css_class("boxed-list");
         list.set_widget_name("to-list-generated");
         accessibility::label(&list, "Generated schedules");
@@ -2564,25 +2613,32 @@ fn schedules_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             main.append(&dim_label(text));
         }
     }
-    let drawing = gtk::DrawingArea::builder()
-        .accessible_role(gtk::AccessibleRole::Img)
-        .build();
-    accessibility::label(&drawing, &accessibility::week_label(&snapshot.blocks));
-    drawing.set_content_height(360);
-    drawing.set_hexpand(true);
-    let blocks = snapshot.blocks.clone();
-    let show_weekends = snapshot.show_weekends;
-    let start_hour = snapshot.start_hour;
-    let end_hour = snapshot.end_hour;
-    let dark = adw::StyleManager::default().is_dark();
+    let week = accessibility::week_label(&snapshot.blocks);
+    if !snapshot.blocks.is_empty() {
+        // A complete, selectable alternative for short or narrow blocks.
+        let state = shell.borrow().state.clone();
+        let times = gtk::Expander::builder()
+            .label("Meeting times")
+            .expanded(state.borrow().meeting_times_expanded)
+            .child(&selectable(&week))
+            .build();
+        times.connect_expanded_notify(move |times| {
+            state.borrow_mut().meeting_times_expanded = times.is_expanded();
+        });
+        focus::mark(&times, "meeting-times");
+        main.append(&times);
+    }
     let view = WeekView {
-        dark,
-        show_weekends,
-        start_hour,
-        end_hour,
+        show_weekends: snapshot.show_weekends,
+        start_hour: snapshot.start_hour,
+        end_hour: snapshot.end_hour,
     };
-    drawing.set_draw_func(move |_, cr, width, height| draw_week(cr, width, height, &blocks, &view));
-    main.append(&drawing);
+    let grid = gtk::ScrolledWindow::builder()
+        .child(&week_chart(snapshot.blocks, view, &week))
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+    accessibility::label(&grid, "Weekly schedule");
+    main.append(&grid);
     let scroll = gtk::ScrolledWindow::builder().child(&main).build();
     paned.set_end_child(Some(&scroll));
     paned.upcast()
@@ -2793,26 +2849,28 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     let side = gtk::Box::new(gtk::Orientation::Vertical, 6);
     side.set_margin_top(8);
     side.set_margin_start(8);
-    let new_button = gtk::Button::with_label("New degree plan");
+    let new_button = plan_button("New degree plan");
     focus::mark(&new_button, "new-degree");
     new_button.connect_clicked({
         let shell = shell.clone();
         move |_| new_degree(&shell)
     });
-    let import = gtk::Button::with_label("Import PDF");
+    let import = plan_button("Import PDF");
     import.connect_clicked({
         let shell = shell.clone();
         move |_| import_degree(&shell)
     });
     side.append(&new_button);
     side.append(&import);
-    let list = gtk::ListBox::new();
+    let list = focus::browse_list();
     list.add_css_class("navigation-sidebar");
     list.set_widget_name("to-list-degrees");
     accessibility::label(&list, "Degree plans");
     for (id, name) in &snap.plans {
         let label = gtk::Label::new(Some(name));
         label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         label.set_margin_top(8);
         label.set_margin_bottom(8);
         label.set_margin_start(8);
@@ -2905,6 +2963,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     plan_title.add_css_class("title-1");
     plan_title.set_xalign(0.0);
     plan_title.set_wrap(true);
+    plan_title.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     main.append(&plan_title);
     main.append(&dim_label(&snap.totals));
     if !snap.checks.is_empty() {
@@ -2934,8 +2993,8 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         group.set_title("Requirements");
         for line in &snap.audit {
             let row = adw::ActionRow::new();
+            row.set_use_markup(false);
             row.set_title(line);
-            row.set_title_lines(3);
             group.add(&row);
         }
         main.append(&group);
@@ -3249,206 +3308,125 @@ fn hour_span(blocks: &[WeekBlock], start_hour: i32, end_hour: i32) -> (i32, i32)
 }
 
 struct WeekView {
-    dark: bool,
     show_weekends: bool,
     start_hour: i32,
     end_hour: i32,
 }
 
+fn week_chart(blocks: Vec<WeekBlock>, view: WeekView, label: &str) -> gtk::DrawingArea {
+    let drawing = gtk::DrawingArea::builder()
+        .accessible_role(gtk::AccessibleRole::Img)
+        .hexpand(true)
+        .build();
+    drawing.add_css_class("week-chart");
+    if visible_days(&blocks, view.show_weekends).len() > 5 {
+        drawing.add_css_class("weekends");
+    }
+    accessibility::label(&drawing, label);
+    drawing.set_draw_func(move |area, cr, width, height| {
+        draw_week(area, cr, width, height, &blocks, &view);
+    });
+    drawing
+}
+
+// Opaque fills keep the contrast against white text independent of the background.
+const WEEK_COLORS: [(f64, f64, f64); 8] = [
+    (0.12, 0.34, 0.62),
+    (0.08, 0.39, 0.26),
+    (0.62, 0.28, 0.12),
+    (0.48, 0.22, 0.55),
+    (0.60, 0.17, 0.28),
+    (0.07, 0.37, 0.42),
+    (0.43, 0.36, 0.06),
+    (0.31, 0.31, 0.36),
+];
+
 fn draw_week(
+    area: &gtk::DrawingArea,
     cr: &gtk::cairo::Context,
     width: i32,
     height: i32,
     blocks: &[WeekBlock],
     view: &WeekView,
 ) {
-    let width = width as f64;
-    let height = height as f64;
-    let WeekView {
-        dark,
-        show_weekends,
-        start_hour,
-        end_hour,
-    } = *view;
-    if dark {
-        cr.set_source_rgb(0.12, 0.12, 0.14);
-    } else {
-        cr.set_source_rgb(0.97, 0.97, 0.96);
-    }
+    let style = adw::StyleManager::default();
+    let contrast = style.is_high_contrast();
+    let dark = style.is_dark();
+    let ink = if dark { 1.0 } else { 0.0 };
+    let paper = 1.0 - ink;
+    cr.set_source_rgb(paper, paper, paper);
     let _ = cr.paint();
-    let days = visible_days(blocks, show_weekends);
-    let (start_hour, end_hour) = hour_span(blocks, start_hour, end_hour);
+    let days = visible_days(blocks, view.show_weekends);
+    let (start_hour, end_hour) = hour_span(blocks, view.start_hour, view.end_hour);
     let start = start_hour * 60;
-    let end = end_hour * 60;
-    let header = 28.0;
-    let left = 48.0;
-    let col = (width - left - 8.0) / days.len().max(1) as f64;
-    let span = (end - start).max(60) as f64;
-    if dark {
-        cr.set_source_rgb(0.75, 0.75, 0.78);
-    } else {
-        cr.set_source_rgb(0.25, 0.25, 0.28);
+    let span = ((end_hour - start_hour) * 60).max(60) as f64;
+    // GTK scales the chart height in em. Measure its current Pango line height
+    // at paint time so a text size change also updates the axes and blocks.
+    let line = f64::from(area.create_pango_layout(Some("Mg")).pixel_size().1);
+    cr.set_font_size(line * 0.78);
+    let header = line * 2.0;
+    let left = line * 2.6;
+    let col = (f64::from(width) - left - 4.0) / days.len() as f64;
+    let scale = (f64::from(height) - header - line / 2.0) / span;
+    if col <= 0.0 || scale <= 0.0 {
+        return;
     }
+    cr.set_source_rgb(ink, ink, ink);
     for hour in start_hour..=end_hour {
-        let y = header + (hour * 60 - start) as f64 / span * (height - header - 8.0);
-        cr.move_to(8.0, y);
+        let y = header + (hour * 60 - start) as f64 * scale;
+        cr.move_to(4.0, y);
         let _ = cr.show_text(&hour_axis_label(hour));
         cr.move_to(left, y);
-        cr.line_to(width - 8.0, y);
+        cr.line_to(f64::from(width) - 4.0, y);
     }
-    cr.set_line_width(1.0);
+    cr.set_line_width(if contrast { 2.0 } else { 1.0 });
     let _ = cr.stroke();
     for (index, day) in days.iter().enumerate() {
         let x = left + index as f64 * col;
-        cr.move_to(x + 6.0, 18.0);
+        cr.move_to(x + 3.0, line);
         let _ = cr.show_text(DaySet::SHORT[*day as usize]);
     }
-    let palette = [
-        (0.20, 0.45, 0.75),
-        (0.15, 0.55, 0.40),
-        (0.75, 0.40, 0.20),
-        (0.55, 0.30, 0.65),
-        (0.70, 0.25, 0.35),
-        (0.20, 0.55, 0.60),
-        (0.55, 0.50, 0.15),
-        (0.35, 0.35, 0.40),
-    ];
     for block in blocks {
         let Some(index) = days.iter().position(|day| *day == block.day) else {
             continue;
         };
-        let x = left + index as f64 * col + 3.0;
-        let y = header + (block.start - start).max(0) as f64 / span * (height - header - 8.0);
-        let h =
-            ((block.end - block.start).max(20) as f64 / span * (height - header - 8.0)).max(16.0);
-        let (r, g, b) = palette[block.color % palette.len()];
-        cr.set_source_rgba(r, g, b, 0.9);
-        cr.rectangle(x, y, col - 6.0, h);
-        let _ = cr.fill();
+        let x = left + index as f64 * col + 2.0;
+        let y = header + (block.start - start).max(0) as f64 * scale;
+        let h = ((block.end - block.start) as f64 * scale).max(1.0);
+        let (r, g, b) = if contrast {
+            (ink, ink, ink)
+        } else {
+            WEEK_COLORS[block.color % WEEK_COLORS.len()]
+        };
+        cr.set_source_rgb(r, g, b);
+        cr.rectangle(x, y, (col - 4.0).max(1.0), h);
+        let _ = cr.fill_preserve();
+        let text = if contrast { paper } else { 1.0 };
+        cr.set_source_rgb(text, text, text);
+        if contrast {
+            // Keep consecutive meetings distinct even without color.
+            let _ = cr.stroke_preserve();
+        }
         let _ = cr.save();
-        cr.rectangle(x, y, (col - 6.0).max(1.0), h);
         cr.clip();
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.move_to(x + 4.0, y + 14.0);
-        let chars = ((col - 16.0) / 7.2).floor().max(1.0) as usize;
-        let _ = cr.show_text(&short_text(&block.label, chars));
+        if h >= line {
+            let mut label = block.label.as_str();
+            let fits = |text: &str| {
+                cr.text_extents(text)
+                    .is_ok_and(|e| e.x_advance() <= col - 12.0)
+            };
+            if !fits(label) {
+                if let Some((course, _)) = label.rsplit_once(' ') {
+                    label = course;
+                }
+            }
+            if fits(label) {
+                cr.move_to(x + 4.0, y + 0.8 * line);
+                let _ = cr.show_text(label);
+            }
+        }
         let _ = cr.restore();
     }
-}
-
-fn draw_rooms(cr: &gtk::cairo::Context, width: i32, height: i32, view: &RoomCanvas) {
-    let width = width as f64;
-    let _height = height as f64;
-    if view.dark {
-        cr.set_source_rgb(0.12, 0.12, 0.14);
-    } else {
-        cr.set_source_rgb(0.98, 0.98, 0.97);
-    }
-    let _ = cr.paint();
-    let inset = 14.0;
-    let label_w = 228.0;
-    let track_x = inset + label_w + 12.0;
-    let track_w = (width - track_x - inset).max(48.0);
-    let start = rooms::Moment::FIRST_CLASS;
-    let end = rooms::Moment::LAST_CLASS;
-    let span = f64::from(end - start);
-    let x_at = |minutes: i32| {
-        let clamped = minutes.clamp(start, end);
-        track_x + track_w * f64::from(clamped - start) / span
-    };
-    if view.dark {
-        cr.set_source_rgb(0.75, 0.75, 0.78);
-    } else {
-        cr.set_source_rgb(0.35, 0.35, 0.38);
-    }
-    cr.set_font_size(11.0);
-    cr.move_to(inset, 18.0);
-    let _ = cr.show_text("Room");
-    let step = if track_w < 520.0 { 2 } else { 1 };
-    let mut hour = start / 60;
-    let last_hour = end / 60;
-    while hour <= last_hour {
-        cr.move_to(x_at(hour * 60) - 10.0, 18.0);
-        let _ = cr.show_text(&hour_axis_label(hour));
-        hour += step;
-    }
-    for (index, row) in view.rows.iter().enumerate() {
-        let y = 30.0 + index as f64 * 36.0;
-        let bar_y = y + 8.0;
-        cr.set_font_size(13.0);
-        if view.dark {
-            cr.set_source_rgb(0.92, 0.92, 0.94);
-        } else {
-            cr.set_source_rgb(0.12, 0.12, 0.14);
-        }
-        cr.move_to(inset, y + 14.0);
-        let _ = cr.show_text(&short_text(&row.label, 16));
-        cr.set_font_size(11.0);
-        if row.free {
-            cr.set_source_rgb(0.16, 0.55, 0.32);
-        } else if view.dark {
-            cr.set_source_rgb(0.70, 0.70, 0.74);
-        } else {
-            cr.set_source_rgb(0.40, 0.40, 0.44);
-        }
-        cr.move_to(inset, y + 28.0);
-        let _ = cr.show_text(&short_text(&row.status, 36));
-        cr.set_source_rgba(0.5, 0.5, 0.5, 0.16);
-        cr.rectangle(track_x, bar_y, track_w, 18.0);
-        let _ = cr.fill();
-        for (from, to, past) in &row.free_spans {
-            let x0 = x_at(*from);
-            let alpha = if *past { 0.26 } else { 0.75 };
-            cr.set_source_rgba(0.20, 0.62, 0.32, alpha);
-            cr.rectangle(x0, bar_y, (x_at(*to) - x0).max(0.0), 18.0);
-            let _ = cr.fill();
-        }
-        cr.set_source_rgba(1.0, 1.0, 1.0, if view.dark { 0.18 } else { 0.55 });
-        cr.set_line_width(0.75);
-        let mut line_hour = start / 60 + 1;
-        while line_hour < last_hour {
-            let x = x_at(line_hour * 60);
-            cr.move_to(x, bar_y);
-            cr.line_to(x, bar_y + 18.0);
-            line_hour += 1;
-        }
-        let _ = cr.stroke();
-        for (from, to, course) in &row.classes {
-            let x0 = x_at(*from);
-            let block_w = (x_at(*to) - x0).max(0.0);
-            cr.set_source_rgba(0.45, 0.45, 0.48, 0.55);
-            cr.rectangle(x0, bar_y, block_w, 18.0);
-            let _ = cr.fill();
-            if block_w >= 46.0 {
-                if view.dark {
-                    cr.set_source_rgba(0.95, 0.95, 0.96, 0.85);
-                } else {
-                    cr.set_source_rgba(0.10, 0.10, 0.12, 0.75);
-                }
-                cr.set_font_size(9.0);
-                cr.move_to(x0 + 3.0, bar_y + 12.0);
-                let chars = ((block_w - 6.0) / 6.0).floor().max(1.0) as usize;
-                let _ = cr.show_text(&short_text(course, chars));
-            }
-        }
-        if let Some(marker) = view.marker {
-            if marker >= start && marker < end {
-                let x = x_at(marker);
-                cr.set_source_rgb(0.21, 0.48, 0.86);
-                cr.rectangle(x - 1.0, bar_y - 4.0, 2.0, 26.0);
-                let _ = cr.fill();
-            }
-        }
-    }
-}
-
-fn short_text(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut trimmed: String = text.chars().take(max.saturating_sub(1)).collect();
-    trimmed.push('…');
-    trimmed
 }
 
 fn install_proportional_pane(paned: &gtk::Paned, default_share: f64) {
@@ -4736,6 +4714,7 @@ fn populate_settings(
     alerts.add(&auto);
     let minutes = adw::SpinRow::with_range(5.0, 120.0, 5.0);
     minutes.set_title("Minutes between seat checks");
+    accessibility::entry_label(&minutes, "Minutes between seat checks");
     minutes.set_value(
         shell
             .borrow()
@@ -5270,8 +5249,14 @@ fn sidebar_row(icon: &str, title: &str) -> gtk::ListBoxRow {
     row.set_margin_bottom(8);
     row.set_margin_start(10);
     row.set_margin_end(10);
-    row.append(&gtk::Image::from_icon_name(icon));
+    row.append(
+        &gtk::Image::builder()
+            .icon_name(icon)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build(),
+    );
     let label = gtk::Label::new(Some(title));
+    label.set_wrap(true);
     label.set_xalign(0.0);
     label.set_hexpand(true);
     row.append(&label);
@@ -5344,7 +5329,7 @@ fn meta_label(text: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.add_css_class("dim-label");
     label.set_xalign(1.0);
-    label.set_wrap(false);
+    label.set_wrap(true);
     label
 }
 
@@ -5679,7 +5664,7 @@ fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         clamp.set_tightening_threshold(480);
         clamp.set_vexpand(true);
         clamp.set_child(Some(&page));
-        detail.overlay.set_child(Some(&clamp));
+        focus::replace_detail_page(&detail, clamp.upcast_ref());
     }
 }
 

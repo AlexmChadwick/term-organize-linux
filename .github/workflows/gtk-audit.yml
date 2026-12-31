@@ -1,0 +1,62 @@
+name: GTK accessibility audit
+
+on:
+  pull_request:
+    paths:
+      - "crates/app/**"
+      - "tests/gtk_audit.py"
+      - ".github/workflows/gtk-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_TARGET_DIR: /tmp/gtk-target
+      CARGO_HOME: /tmp/gtk-cargo
+      CARGO_PROFILE_DEV_DEBUG: 0
+      XDG_CACHE_HOME: /tmp/gtk-cache
+      PYTHONDONTWRITEBYTECODE: 1
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Desktop and assistive tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev \
+            xvfb xauth xdotool scrot openbox pulseaudio at-spi2-core orca accerciser \
+            speech-dispatcher-espeak-ng python3-pyatspi dbus-x11
+      - name: Check keyboard traversal and speech at large text
+        run: |
+          # Check the test targets against Ubuntu 24.04 and its GTK 4.14 API.
+          cargo check --locked --workspace --all-targets
+          cargo build --locked -p termorganize
+          HOME=$(mktemp -d)
+          export HOME
+          export XDG_CONFIG_HOME="$HOME/.config"
+          mkdir -p "$XDG_CONFIG_HOME/gtk-4.0"
+          # Session settings can override gtk-font-name in settings.ini.
+          printf 'window, popover { font-size: 18pt; }\n' > "$XDG_CONFIG_HOME/gtk-4.0/gtk.css"
+          export GSK_RENDERER=cairo GDK_BACKEND=x11 ADW_DEBUG_HIGH_CONTRAST=1
+          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash -e -c '
+            pulseaudio --start
+            openbox &
+            gsettings set org.gnome.desktop.interface toolkit-accessibility true
+            gsettings set org.gnome.desktop.interface font-name "Sans 18"
+            /usr/bin/python3 -m doctest tests/gtk_audit.py
+            /usr/bin/python3 -u tests/gtk_audit.py "$CARGO_TARGET_DIR/debug/termorganize" /tmp/gtk-views
+          '
+      - name: Save the synthetic desktop for visual review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtk-high-contrast
+          path: /tmp/gtk-views/*.png
+          retention-days: 1

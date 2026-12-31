@@ -6,6 +6,46 @@ pub(super) fn mark(widget: &impl IsA<gtk::Widget>, id: &str) {
     widget.set_widget_name(&format!("to-focus-{id}"));
 }
 
+/// A list of plain rows in its own scroller. Arrow keys move within the
+/// list. Tab leaves it without stepping through hundreds of other results.
+/// Lists with interactive controls in their rows keep normal GTK traversal.
+pub(super) fn browse_list() -> gtk::ListBox {
+    let list = gtk::ListBox::new();
+    // GtkListBox gained the equivalent of GtkListView's tab behavior in 4.18.
+    if list.find_property("tab-behavior").is_some() {
+        list.set_property("tab-behavior", gtk::ListTabBehavior::Item);
+        return list;
+    }
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(|controller, key, _, modifiers| {
+        use gtk::gdk::{Key, ModifierType};
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        let direction = match key {
+            Key::Tab if modifiers.is_empty() => gtk::DirectionType::TabForward,
+            Key::ISO_Left_Tab | Key::Tab if modifiers == ModifierType::SHIFT_MASK => {
+                gtk::DirectionType::TabBackward
+            }
+            _ => return glib::Propagation::Proceed,
+        };
+        let Some(list) = controller.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        if list.focus_child().is_some_and(|row| row.has_focus()) {
+            if let Some(scroll) = list
+                .ancestor(gtk::ScrolledWindow::static_type())
+                .and_downcast::<gtk::ScrolledWindow>()
+            {
+                scroll.emit_move_focus_out(direction);
+                return glib::Propagation::Stop;
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    list.add_controller(keys);
+    list
+}
+
 fn primary(area: i32) -> &'static str {
     match area {
         0 => "to-focus-search",
@@ -27,6 +67,14 @@ pub(super) fn enter(shell: &Shell) {
         widget.grab_focus();
         if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
             entry.select_region(0, -1);
+        } else if let Some(view) = widget.downcast_ref::<gtk::ListView>() {
+            // Ctrl+3 can land on the list itself before its rows are realized.
+            // Give Enter and the row menu an actual course to act on.
+            if let Some(selection) = view.model().and_downcast::<gtk::SingleSelection>() {
+                if selection.selected() != gtk::INVALID_LIST_POSITION {
+                    view.scroll_to(selection.selected(), gtk::ListScrollFlags::FOCUS, None);
+                }
+            }
         }
     }
 }
@@ -74,6 +122,7 @@ pub(super) struct Focus {
     name: String,
     selection: Option<Selection>,
     course: Option<String>,
+    section: Option<String>,
     item: Option<String>,
     // A deleted row should leave focus on a neighbor, never on another
     // Remove button. Plan lists already select their new current plan.
@@ -82,14 +131,22 @@ pub(super) struct Focus {
 
 impl Focus {
     pub(super) fn capture(shell: &Shell) -> Option<Self> {
-        let mut widget = gtk::prelude::RootExt::focus(&shell.window)?;
-        if !widget.is_ancestor(&shell.content) {
+        let widget = gtk::prelude::RootExt::focus(&shell.window)?;
+        Self::capture_in(widget, shell.content.upcast_ref())
+    }
+
+    fn capture_in(mut widget: gtk::Widget, content: &gtk::Widget) -> Option<Self> {
+        if !widget.is_ancestor(content) {
             return None;
         }
         let mut target = None;
         let mut row = None;
-        while widget != shell.content {
+        let mut in_section_details = false;
+        while &widget != content {
             let name = widget.widget_name();
+            if name == "section-details" {
+                in_section_details = true;
+            }
             if target.is_none() && (name.starts_with("to-focus-") || widget.is::<gtk::ListView>()) {
                 target = Some((name.to_string(), widget.clone()));
             }
@@ -106,16 +163,24 @@ impl Focus {
             .dynamic_cast_ref::<gtk::Editable>()
             .map(|entry| Selection::new(entry.position(), entry.selection_bounds()));
         let item = target.downcast_ref::<gtk::ListView>().and_then(selected_id);
-        let course = if name == "section-results" {
-            find_named(shell.content.upcast_ref(), "course-results")
-                .and_then(|list| list.downcast::<gtk::ListView>().ok())
-                .and_then(|list| selected_id(&list))
+        let selected = |name: &str| {
+            let list = find_named(content, name).and_downcast::<gtk::ListView>()?;
+            selected_id(&list)
+        };
+        let course = if in_section_details || name == "section-results" {
+            selected("course-results")
+        } else {
+            None
+        };
+        let section = if in_section_details {
+            selected("section-results")
         } else {
             None
         };
         Some(Self {
             name,
             course,
+            section,
             item,
             selection,
             row,
@@ -123,10 +188,17 @@ impl Focus {
     }
 
     pub(super) fn restore(self, page: &gtk::Widget, area: i32) {
-        // Restoring the course recreates its section list. Resolve the section
-        // only after that change, and never reuse an index for a different CRN.
+        self.restore_or(page, primary(area));
+    }
+
+    fn restore_or(self, page: &gtk::Widget, fallback: &str) {
+        // Selecting the course builds its section list. Selecting the CRN
+        // creates the Copy and Watch buttons we can then focus.
         if let Some(id) = self.course {
             restore_item(page, "course-results", &id);
+        }
+        if let Some(id) = self.section {
+            restore_item(page, "section-results", &id);
         }
         if let Some(id) = self.item {
             if let Some(view) = restore_item(page, &self.name, &id) {
@@ -147,7 +219,7 @@ impl Focus {
                     .map(|row| row.upcast());
             }
         }
-        let Some(widget) = target.or_else(|| find_named(page, primary(area))) else {
+        let Some(widget) = target.or_else(|| find_named(page, fallback)) else {
             return;
         };
         if widget.grab_focus() {
@@ -157,6 +229,17 @@ impl Focus {
                 entry.select_region(selection.anchor, selection.caret);
             }
         }
+    }
+}
+
+// Banner can finish loading while the user is tabbing through the detail
+// window. Preserve that window's action or section without presenting it.
+pub(super) fn replace_detail_page(detail: &feedback::DetailWindow, page: &gtk::Widget) {
+    let focus = gtk::prelude::RootExt::focus(&detail.window)
+        .and_then(|widget| Focus::capture_in(widget, &detail.overlay.child()?));
+    detail.overlay.set_child(Some(page));
+    if let Some(focus) = focus {
+        focus.restore_or(page, "to-focus-course-save");
     }
 }
 
