@@ -456,6 +456,32 @@ mod tests {
     }
 
     #[test]
+    fn saving_and_reloading_does_not_change_a_pending_watch_identity() {
+        // The default JSON parser rounded this timestamp to the adjacent f64.
+        let time = 1_798_706_669.253_656_1;
+        let requested = [WatchItem {
+            added_at: time,
+            ..item(0, 42, Some(time))
+        }];
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let data = UserData {
+            watchlist: requested.to_vec(),
+            ..UserData::default()
+        };
+        store::save_user(&dir, &data).unwrap();
+        let (mut timer, mut stamp) = store::load_stamped_checked(&dir).unwrap();
+        assert_eq!(timer.watchlist, requested);
+        let check = fetch(&requested, "", &[], |_, _| Ok(vec![live_seat(0)]));
+        let alerts = check
+            .commit(&dir, &requested, time + 1., &mut timer, &mut stamp)
+            .unwrap()
+            .expect("watch still matches after reload");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(store::load_user_checked(&dir).unwrap(), timer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_pending_check_respects_another_readers_removal_replacement_and_opt_out() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut original = UserData::default();
