@@ -16,6 +16,7 @@ Term Organize is unofficial and is not affiliated with, endorsed by, or sponsore
 
 - Build the Flatpak from pinned sources without network access during compilation. The bundle includes Poppler's PDF text extractor.
 - Check the installed catalogs, icons, desktop entry and license texts in the Flatpak, AppImage and native tarball.
-- Install the GNOME search provider with the correct per-user executable path and preserve refreshed catalogs during a reinstall.
+- Register the optional GNOME Shell search provider system-wide and install its D-Bus service per user.
+- Preserve refreshed catalogs during a reinstall.
 
 See the [draft release notes](docs/RELEASE_NOTES_1.1.0.md) for verification and installation commands.

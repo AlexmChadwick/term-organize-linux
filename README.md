@@ -119,9 +119,14 @@ cargo clean
 install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/applications/org.termorganize.TermOrganize.desktop
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
-install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini ~/.local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-python3 packaging/install-user-service.py search-provider
 update-desktop-database ~/.local/share/applications
+```
+
+For optional GNOME Shell search, install the provider definition in a system data directory. Shell does not normally discover it under `~/.local/share`. Only the definition needs administrator privileges. The D-Bus service runs as your user and points to your own install. Sign out and back in after installing.
+
+```bash
+sudo install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini /usr/local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
+python3 packaging/install-user-service.py search-provider
 ```
 
 For optional background checks, install `notify-send` (`libnotify-bin` on Ubuntu) and enable the user timer.
@@ -153,6 +158,7 @@ Run `python3 packaging/test-third-party-licenses.py` to check the embedded notic
 For complete x86_64 builds, follow the [release checklist](docs/RELEASE_CHECKLIST.md). The Flatpak script fetches a pushed Git commit and the archives in `packaging/cargo-sources.json`, then builds with downloads disabled. The native script stages the tarball before running linuxdeploy with the GTK 4 plugin. Both scripts leave unsigned files in `dist/`.
 
 All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`. The AppImage and native tarball use the host's `pdftotext` for PDF import.
+
 ## Local MCP server
 
 `term-organize-mcp` speaks MCP over stdio (protocol `2025-06-18`) for the bundled Fall 2026 and Spring 2027 catalogs and for degree plans in the local user file. It does not use the network, and it does not return a student name or student ID. Tool names and JSON shapes are in [`docs/MCP.md`](docs/MCP.md).

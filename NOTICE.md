@@ -121,6 +121,10 @@ The `glib` crate adapts its `function_name!` macro from `stdext` (MIT). In
 `icu_provider`, the `fxhash_32` function comes from `rust-lang/rustc-hash`
 (Apache-2.0 OR MIT).
 
+The AppImage bundles GTK 4, libadwaita, GLib and other shared libraries.
+Their distribution copyright and license files are under
+`usr/share/doc/<package>/copyright` in the extracted AppImage.
+
 The Flatpak includes `pdftotext` from [Poppler](https://poppler.freedesktop.org/).
 The executable is in `/app/bin` and its author list and GPL texts are in
 `/app/share/licenses/poppler`. The Flatpak manifest identifies the exact source

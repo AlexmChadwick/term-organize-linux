@@ -36,6 +36,18 @@ expect_rejection() {
   fi
 }
 
+# Only linuxdeploy's AppImage has an AppRun and bundled GTK libraries.
+touch "$appdir/AppRun"
+for package in libgtk-4-1 libadwaita-1-0; do
+  copyright="$prefix/share/doc/$package/copyright"
+  mkdir -p "$(dirname "$copyright")"
+  touch "$copyright"
+  expect_rejection "$package" "$package/copyright"
+  echo "Fixture" > "$copyright"
+done
+packaging/verify-install.sh "$prefix"
+rm "$appdir/AppRun"
+
 sed 's/^Exec=.*/# Exec=termorganize %u\nExec=termorganize/' "$source_desktop" >"$desktop"
 expect_rejection Exec
 

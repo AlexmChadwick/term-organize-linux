@@ -19,6 +19,15 @@ require_text() {
 }
 
 test -x "$prefix/bin/termorganize"
+if [[ -f "$prefix/../AppRun" ]]; then
+  for package in libgtk-4-1 libadwaita-1-0; do
+    copyright="$share/doc/$package/copyright"
+    if [[ ! -s "$copyright" ]]; then
+      echo "Missing or empty $copyright" >&2
+      exit 1
+    fi
+  done
+fi
 desktop-file-validate "$desktop"
 # Comments, translations and separate desktop actions cannot supply these keys.
 awk -F= -v id="$id" -v notice="$notice" '

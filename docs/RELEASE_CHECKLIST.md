@@ -9,7 +9,7 @@
 | 1. Release inputs | The workspace, three local packages in the lockfile, Flatpak build version and newest AppStream entry agree on 1.1.0. Review the [changelog](../CHANGELOG.md) and [draft notes](RELEASE_NOTES_1.1.0.md). |
 | 2. [CI](../.github/workflows/ci.yml) on push and PR | Check the workspace tests, live lookups on release PRs, portal test, formatting, all targets, Clippy, ShellCheck, release build, installers, D-Bus provider activation and GTK layout. |
 | 3. Desktop and store | Verify both app IDs, icons, the active launcher and visible unofficial notices. The two reviewed 1440 x 900 screenshots match their pinned downloads and show no student personal data. |
-| 4. [Linux packages](../.github/workflows/release.yml) on this PR | The `native` job compares searches from the extracted tarball and AppImage. The `flatpak` job builds and checks the third package. The `flathub` job lints the manifest, builds locally and lints the resulting repository. |
+| 4. [Linux packages](../.github/workflows/release.yml) on this PR | The `native` job compares searches from the extracted tarball and AppImage. Check that the reported glibc minimum matches the README and release notes. The `flatpak` job builds and checks the third package. The `flathub` job lints the manifest, builds locally and lints the resulting repository. |
 
 **Alex's approval is still required.** Steps 5 through 8 cover redistribution rights and final copy, the approved source and signing key, the signed GitHub draft and a separate Flathub submission. The unsigned jobs do not test tag triggers, artifact transfer, signing, draft creation or installation on a clean desktop. Leave the existing `v1.1.0-rc.1` draft alone.
 
@@ -35,6 +35,7 @@ git rev-parse HEAD
 gh pr view 47 --json baseRefName,baseRefOid,headRefOid,isDraft
 gh run list --commit "$(git rev-parse HEAD)" --json databaseId,event,workflowName,status,conclusion
 python3 packaging/check-version.py
+python3 packaging/test-release.py
 if RELEASE_TAG=v0.0.0 python3 packaging/check-version.py; then
   echo "Release preflight accepted a mismatched tag" >&2
   exit 1
@@ -118,7 +119,7 @@ All three packages include `NOTICE.md`, the AGPL text, LZFSE license and Rust de
 - Confirm that Northeastern's terms permit redistribution of the Fall 2026 and Spring 2027 snapshots. Course data is outside the project's AGPL grant. Check the source offer, [NOTICE.md](../NOTICE.md), license texts and unofficial wording in the app, README, release notes, desktop entry and store description.
 - Check the instructor address policy. The only accepted domains are exactly `northeastern.edu` and `neu.edu`, ignoring ASCII case. Subdomains, trailing dots and whitespace fail validation.
 - Check waitlist wording against [the section model](../crates/core/src/model/section.rs). `Waitlist 2/10` shows the queue size and a positive capacity. A queue without a positive capacity shows only the count. The shared `open_seats()` helper returns zero when anyone is waiting.
-- Review the [Flatpak ID requirements](https://docs.flathub.org/docs/for-app-authors/requirements), screenshot captions and release date. The metainfo still lists 2026-10-20. Set the approved date before tagging and rerun validation.
+- Review the [Flatpak ID requirements](https://docs.flathub.org/docs/for-app-authors/requirements), screenshot captions and release date. Before tagging, set the AppStream release date to the approved UTC tag date and rerun validation. Tag builds reject a mismatch.
 - Try the [install instructions](RELEASE_NOTES_1.1.0.md) on a clean desktop. Test migration from the earlier Flatpak ID with synthetic data. Open Search offline, switch terms, check About and test notifications. Use a synthetic PDF for local import and export. PDF and JSON exports omit student name and ID by default. Folder sync omits both fields even if export includes them. Never use a student's plan.
 
 ```bash
