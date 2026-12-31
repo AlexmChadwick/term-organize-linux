@@ -435,6 +435,7 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
 
 #[cfg(test)]
 thread_local! {
+    static UNSUPPORTED_BACKUP_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PRIMARY_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PRIMARY_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_PRIMARY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -540,6 +541,14 @@ pub fn write_private_export(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn link_backup(backup: &Path, saved: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if UNSUPPORTED_BACKUP_LINK.replace(false) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    fs::hard_link(backup, saved)
+}
+
 fn publish_with_backup(
     dir: &Path,
     staged: StagedFile,
@@ -551,7 +560,7 @@ fn publish_with_backup(
         StagedFile::write(dir, "user.json.bak", previous).map_err(|error| error.to_string())?;
     // Keep the previous backup inode until the primary rename succeeds.
     // A failed rename must not need space to rewrite the recovery copy.
-    let had_backup = match fs::hard_link(&backup, &saved) {
+    let had_backup = match link_backup(&backup, &saved) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.to_string()),
@@ -1414,6 +1423,46 @@ mod tests {
     }
 
     #[test]
+    fn connecting_keeps_one_primary_schedule_per_term_and_one_degree_plan() {
+        let dir = temp_dir("term-primaries");
+        let folder = dir.join("shared");
+        let mut remote = UserData::default();
+        let fall = remote.create_plan("Shared fall", "202710");
+        remote.add_degree_plan(degree("Shared degree"));
+        save_user(&folder, &remote).unwrap();
+        let mut local = UserData::default();
+        let spring = local.create_plan("Local spring", "202730");
+        let other_fall = local.create_plan("Local fall", "202710");
+        local.add_degree_plan(degree("Local degree"));
+        save_user(&dir, &local).unwrap();
+
+        let check = |data: &UserData| {
+            let schedules: Vec<_> = data.plans.iter().map(|p| (p.id, p.is_primary)).collect();
+            assert_eq!(
+                schedules,
+                [(fall.id, true), (spring.id, true), (other_fall.id, false)]
+            );
+            let degrees: Vec<_> = data.degree_plans.iter().map(|p| p.is_primary).collect();
+            assert_eq!(degrees, [true, false]);
+        };
+        let stamp = read_stamp(&dir);
+        let (mut sync, combined) = FolderSync::configure(
+            &dir,
+            &stamp.baseline,
+            true,
+            Some(folder.display().to_string()),
+        )
+        .unwrap();
+        check(&combined);
+        let (saved, _) = save_merging(&dir, &combined, &stamp).unwrap();
+        check(&saved);
+        sync.push(&dir, &saved).unwrap();
+        check(&load_user_checked(&dir).unwrap());
+        check(&load_user_checked(&folder).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn conflicting_plan_kinds_cannot_publish_an_unreadable_merge() {
         let dir = temp_dir("id-collision");
         let folder = dir.join("shared");
@@ -2065,6 +2114,23 @@ mod tests {
         }
         TEST_HOME.set(None);
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rejecting_the_active_directory_creates_no_missing_parents() {
+        let root = temp_dir("missing-active");
+        let active = root.join("missing/parent/local");
+        let error = FolderSync::configure(
+            &active,
+            &UserData::default(),
+            true,
+            Some(active.display().to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(error, SEPARATE_FOLDER_REQUIRED);
+        assert!(!active.exists());
+        assert!(!root.join("missing").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2889,6 +2955,37 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         save_user(&dir, &data).unwrap();
         assert_eq!(fs::read(&backup).unwrap(), b);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_rotation_and_rollback_work_without_hard_links() {
+        let dir = temp_dir("no-hard-links");
+        let primary = dir.join("user.json");
+        let backup = dir.join("user.json.bak");
+        let mut data = UserData::default();
+        save_user(&dir, &data).unwrap();
+        let first = fs::read(&primary).unwrap();
+        data.search_history.push("second".into());
+        save_user(&dir, &data).unwrap();
+        let second = fs::read(&primary).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), first);
+
+        data.search_history.push("third".into());
+        UNSUPPORTED_BACKUP_LINK.set(true);
+        FAIL_PRIMARY_RENAME.set(true);
+        let error = save_user(&dir, &data).unwrap_err();
+        assert!(error.contains("injected primary rename failure"), "{error}");
+        assert_eq!(fs::read(&primary).unwrap(), second);
+        assert_eq!(fs::read(&backup).unwrap(), first);
+        assert_eq!(fs::metadata(&backup).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+
+        UNSUPPORTED_BACKUP_LINK.set(true);
+        save_user(&dir, &data).unwrap();
+        assert_eq!(load_user_checked(&dir).unwrap(), data);
+        assert_eq!(fs::read(&backup).unwrap(), second);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::remove_dir_all(dir).unwrap();
     }
 

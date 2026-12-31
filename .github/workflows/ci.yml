@@ -33,8 +33,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Folder sync and duplicate course controls
+        if: ${{ !cancelled() }}
         run: |
           TERMORGANIZE_DATA="$(mktemp -d)" GDK_BACKEND=x11 GSK_RENDERER=cairo \
             dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \

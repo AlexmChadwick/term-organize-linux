@@ -456,7 +456,49 @@ mod tests {
         path_row.emit_by_name::<()>("apply", &[]);
         assert_eq!(saved().folder_sync_path, Some(moved));
         settings.close();
+        check_watch_controls_for_reused_crn(&shell, &dir);
         shell.borrow().window.close();
+    }
+
+    fn check_watch_controls_for_reused_crn(shell: &Rc<RefCell<Shell>>, dir: &Path) {
+        let mut data = store::load_user_checked(dir).unwrap();
+        let section: CourseSection = serde_json::from_value(serde_json::json!({
+            "crn": "12345", "subject": "CS", "number": "3000"
+        }))
+        .unwrap();
+        let fall = WatchItem {
+            term_code: "202710".into(),
+            notify_on_waitlist: true,
+            ..WatchItem::seed(&section)
+        };
+        let mut spring = WatchItem {
+            term_code: "202730".into(),
+            ..WatchItem::seed(&section)
+        };
+        data.watchlist = vec![fall.clone(), spring.clone()];
+        store::save_user(dir, &data).unwrap();
+        apply_external_file(shell);
+
+        let page = watch_page(shell);
+        let list = find_named(&page, "GtkListBox")
+            .unwrap()
+            .downcast::<gtk::ListBox>()
+            .unwrap();
+        let row = list.row_at_index(1).unwrap();
+        let toggle = find_named(row.upcast_ref(), "GtkCheckButton")
+            .unwrap()
+            .downcast::<gtk::CheckButton>()
+            .unwrap();
+        let remove = find_named(row.upcast_ref(), "GtkButton")
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        let saved = || store::load_user_checked(dir).unwrap().watchlist;
+        toggle.set_active(true);
+        spring.notify_on_waitlist = true;
+        assert_eq!(saved(), [fall.clone(), spring]);
+        remove.emit_clicked();
+        assert_eq!(saved(), [fall]);
     }
 
     #[test]
@@ -550,7 +592,7 @@ mod tests {
         let published = fs::read(folder.join("user.json")).unwrap();
         let (mut sync, mut off, notice) =
             stage_folder_change(&dir, &on, FolderChange::Apply("  ")).unwrap();
-        assert_eq!(notice, Some(FOLDER_CLEARED));
+        assert_eq!(notice, Some("Folder sync is off."));
         assert_eq!(
             save_changes(&dir, &mut off, &mut stamp, &mut sync),
             Ok(None)

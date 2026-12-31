@@ -524,14 +524,21 @@ fn bare_hour_is_an_invalid_time_and_eight_am_is_parsed() {
 
 #[test]
 fn a_plan_file_that_cannot_be_read_is_a_storage_error() {
-    let dir = temp_dir("storage");
+    let marker = format!("account-{}", Uuid::new_v4());
+    let dir = temp_dir(&marker);
     let path = dir.join("user.json");
+    let check = |error: tools::ToolError, reason: &str| {
+        let response = error.to_value();
+        assert_eq!(response["error"]["code"], "storage_error");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(message.contains("user.json"));
+        assert!(message.contains(reason));
+        let serialized = response.to_string();
+        assert!(!serialized.contains(dir.to_str().unwrap()));
+        assert!(!serialized.contains(&marker));
+    };
     fs::write(&path, b"{not json").unwrap();
-    let error = tools::list_plans(&dir).unwrap_err();
-    assert_eq!(error.error, "storage_error");
-    assert!(error.message.contains(path.to_str().unwrap()));
-    assert!(error.message.contains("malformed JSON"));
-    assert!(!error.message.is_empty());
+    check(tools::list_plans(&dir).unwrap_err(), "malformed JSON");
     assert_eq!(fs::read(&path).unwrap(), b"{not json");
 
     fs::write(&path, br#"{"version": 9, "degreePlans": []}"#).unwrap();
@@ -543,12 +550,14 @@ fn a_plan_file_that_cannot_be_read_is_a_storage_error() {
         },
     )
     .unwrap_err();
-    assert_eq!(newer.error, "storage_error");
-    assert!(newer.message.contains("unknown newer version"));
+    check(newer, "unknown newer version");
     assert_eq!(
         fs::read(&path).unwrap(),
         br#"{"version": 9, "degreePlans": []}"#
     );
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    check(tools::list_plans(&dir).unwrap_err(), "could not be read");
     let _ = fs::remove_dir_all(&dir);
 }
 
