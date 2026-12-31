@@ -1040,6 +1040,7 @@ mod tests {
         local.add_degree_plan(degree("Keep this plan"));
         let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
         local.create_plan("Keep this schedule", "202710");
+        local.search_history.push("CS".into());
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some(folder.display().to_string());
         let (mut local, stamp) = save_merging(&dir, &local, &stamp).unwrap();
@@ -1124,7 +1125,15 @@ mod tests {
             let mut broken = valid.clone();
             broken[key] = serde_json::Value::Null;
             check_rejection(&broken.to_string(), &format!("{key} must be {container}"));
+            if container == "an array" {
+                broken[key] = serde_json::json!([null, 42]);
+                check_rejection(&broken.to_string(), &format!("{key} has no readable items"));
+            }
         }
+        check_rejection(
+            r#"{"searchHistory":["CS"],"saved":[{"termCode":"202710","key":{"subject":"CS","number":"2500"},"savedAt":"2026-02-30T12:00:00Z"}]}"#,
+            "saved has no readable items",
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1278,23 +1287,97 @@ mod tests {
     }
 
     #[test]
-    fn external_imports_accept_empty_lists_and_recover_across_lists() {
-        for (text, expected) in [
-            (r#"{"degreePlans":[]}"#, vec![]),
-            (
-                r#"{"degreePlans":[null],"searchHistory":["CS"]}"#,
-                vec!["CS"],
-            ),
+    fn external_imports_require_readable_items_in_each_nonempty_list() {
+        let local = UserData::default();
+        let invalid = r#"{"degreePlans":[null],"searchHistory":["CS"]}"#;
+        for error in [
+            import_json(invalid).unwrap_err(),
+            import_folder_json(invalid, &local).unwrap_err(),
         ] {
-            let local = UserData::default();
-            for data in [
-                import_json(text).unwrap(),
-                import_folder_json(text, &local).unwrap(),
-            ] {
-                assert!(data.degree_plans.is_empty());
-                assert_eq!(data.search_history, expected);
-            }
+            assert!(error.contains("degreePlans"), "{error}");
         }
+        let mixed = r#"{"degreePlans":[],"searchHistory":[null,"CS"]}"#;
+        for data in [
+            import_json(mixed).unwrap(),
+            import_folder_json(mixed, &local).unwrap(),
+        ] {
+            assert!(data.degree_plans.is_empty());
+            assert_eq!(data.search_history, ["CS"]);
+        }
+    }
+
+    #[test]
+    fn windows_export_restores_courses_schedules_and_watches_with_search_history() {
+        let dir = temp_dir("windows-export");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        let mut local = UserData::from_json_lossy(
+            r#"{
+                "saved":[{"termCode":"202710","key":{"subject":"CS","number":"3500"},"savedAt":1}],
+                "recents":[{"termCode":"202710","key":{"subject":"CS","number":"3500"},"viewedAt":2}],
+                "watchlist":[{"termCode":"202710","crn":"11111","courseKey":{"subject":"CS","number":"3500"},"addedAt":3}],
+                "searchHistory":["old"]
+            }"#,
+        );
+        local.create_plan("Old schedule", "202710");
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        let original = fs::read(dir.join("user.json")).unwrap();
+        fs::write(
+            &remote,
+            r#"{
+                "version":1,
+                "saved":[{"termCode":"202710","key":{"subject":"CS","number":"2500"},"savedAt":"2026-01-01T00:00:01Z"}],
+                "recents":[{"termCode":"202710","key":{"subject":"CS","number":"2500"},"viewedAt":"2026-01-01T00:00:02.25Z"}],
+                "plans":[{
+                    "id":"AAAAAAAA-0000-4000-8000-000000000001","name":"Fall","termCode":"202710",
+                    "courses":[{"rowId":"BBBBBBBB-0000-4000-8000-000000000002","key":{"subject":"CS","number":"2500"}}],
+                    "selectedCRNs":["22222"],"filters":{"freeDays":0},"isPrimary":true,
+                    "createdAt":"2026-01-01T00:00:03Z","updatedAt":"2026-01-01T00:00:04.1234567Z"
+                }],
+                "watchlist":[{
+                    "termCode":"202710","crn":"22222","courseKey":{"subject":"CS","number":"2500"},
+                    "addedAt":"2026-01-01T00:00:05Z","lastCheckedAt":"2026-01-01T00:00:06.5Z",
+                    "lastNotifiedAt":"2026-01-01T00:00:07Z"
+                }],
+                "searchHistory":["CS"],"degreePlans":[],"dismissedEquivalences":[]
+            }"#,
+        )
+        .unwrap();
+        set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
+        let check = |data: &UserData| {
+            assert_eq!(data.search_history, ["CS"]);
+            assert_eq!(data.saved.len(), 1);
+            assert_eq!(data.saved[0].key.number, "2500");
+            assert_eq!(data.saved[0].saved_at, 1_767_225_601.0);
+            assert_eq!(data.recents[0].viewed_at, 1_767_225_602.25);
+            let plan = &data.plans[0];
+            assert_eq!(plan.name, "Fall");
+            assert_eq!(
+                plan.courses[0].id.to_string(),
+                "bbbbbbbb-0000-4000-8000-000000000002"
+            );
+            assert_eq!(plan.selected_crns, ["22222"]);
+            assert_eq!(plan.created_at, 1_767_225_603.0);
+            assert_eq!(plan.updated_at, 1_767_225_604.123_456_7);
+            let watch = &data.watchlist[0];
+            assert_eq!(watch.crn, "22222");
+            assert_eq!(watch.added_at, 1_767_225_605.0);
+            assert_eq!(watch.last_checked_at, Some(1_767_225_606.5));
+            assert_eq!(watch.last_notified_at, Some(1_767_225_607.0));
+        };
+        let mut sync = FolderSync::default();
+        sync.pull(&dir, &mut local).unwrap();
+        check(&local);
+        assert!(local.preferences.folder_sync_enabled);
+        let (restored, _) = restore_backup(&dir, &remote, &stamp).unwrap();
+        check(&restored);
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), original);
+        assert_eq!(load_user_checked(&dir).unwrap(), restored);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
