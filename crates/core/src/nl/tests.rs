@@ -1459,3 +1459,253 @@ fn a_minimum_after_a_dash_does_not_cap_classes() {
     assert_class_minimum("3 classes a day \u{2212} at the very least");
     assert_class_minimum("3 classes a day; (minimum)");
 }
+
+#[test]
+fn an_article_before_a_standalone_minimum_does_not_cap_classes() {
+    assert_class_minimum("3 classes a day, a minimum");
+    assert_class_minimum("3 classes a day, an absolute minimum");
+    assert_class_minimum("3 classes a day (a bare minimum)");
+}
+
+#[test]
+fn a_separate_minimum_with_an_article_keeps_the_cap_before_it() {
+    let base = existing_survey();
+    let mut expected = base.clone();
+    expected.max_classes_per_day = Some(3);
+    let draft = interpret("At most 3 classes a day, a minimum of 2 hours daily").unwrap();
+    assert_eq!(draft.applied(&base), expected);
+}
+
+#[test]
+fn denied_availability_before_a_weekday_blocks_the_hours() {
+    for text in [
+        "I'm not available Tuesdays 6-8pm",
+        "I won't be available Tuesdays 6-8pm",
+        "I can't be on campus Tuesdays 6-8pm",
+        "I can't come to campus Tuesdays 6-8pm",
+        "Please don't schedule anything Tuesdays 6-8pm",
+        "I'm not available 6-8pm on Tuesdays",
+        "I can't take classes or labs Tuesdays 6-8pm",
+    ] {
+        assert_block(text, "Blocked time", DaySet::TUESDAY, 1080, 1200);
+    }
+}
+
+#[test]
+fn denied_availability_after_a_weekday_blocks_the_hours() {
+    for text in [
+        "On Tuesdays I can't be on campus 6-8pm",
+        "On Tuesdays I'm not available 6-8pm",
+        "On Tuesdays I won't be available 6-8pm",
+        "On Tuesdays please don't schedule anything 6-8pm",
+    ] {
+        assert_block(text, "Blocked time", DaySet::TUESDAY, 1080, 1200);
+    }
+}
+
+#[test]
+fn a_commitment_that_cannot_be_missed_blocks_the_hours() {
+    for text in [
+        "I can't miss choir Tuesdays 6-8pm",
+        "I never miss choir Tuesdays 6-8pm",
+        "On Tuesdays I can't miss choir 6-8pm",
+    ] {
+        assert_block(text, "choir", DaySet::TUESDAY, 1080, 1200);
+    }
+}
+
+#[test]
+fn activity_names_can_include_after_and_open() {
+    for (text, label) in [
+        ("After school job Tuesdays 6-8pm", "After school job"),
+        ("Open gym Tuesdays 6-8pm", "Open gym"),
+    ] {
+        assert_block(text, label, DaySet::TUESDAY, 1080, 1200);
+    }
+}
+
+#[test]
+fn a_denial_in_an_earlier_clause_does_not_drop_a_commitment() {
+    let base = existing_survey();
+    let mut no_mornings = base.clone();
+    no_mornings.set_band(TimeBand::EarlyMorning, TimePreference::Avoid);
+    no_mornings.set_band(TimeBand::Morning, TimePreference::Avoid);
+    let mut late_start = base.clone();
+    late_start.earliest_start = Some(TimeLimit {
+        minutes: 600,
+        strength: PreferenceStrength::Required,
+    });
+    for (text, label, expected) in [
+        (
+            "I don't like mornings because I work Tuesdays 6-8pm",
+            "work",
+            &no_mornings,
+        ),
+        (
+            "I'm not a morning person so I have choir Tuesdays 6-8pm",
+            "choir",
+            &no_mornings,
+        ),
+        (
+            "I'm not a morning person I have choir Tuesdays 6-8pm",
+            "choir",
+            &no_mornings,
+        ),
+        (
+            "I can't start before 10 because I work Tuesdays 6-8pm",
+            "work",
+            &late_start,
+        ),
+        (
+            "I can't start before 10 since I work Tuesdays 6-8pm",
+            "work",
+            &late_start,
+        ),
+    ] {
+        let mut p = interpret(text).unwrap().applied(&base);
+        assert_eq!(p.blocked_times.len(), 2, "{text}");
+        let block = p.blocked_times.pop().unwrap();
+        assert_eq!(block.label, label, "{text}");
+        assert_eq!(block.days, DaySet::TUESDAY, "{text}");
+        assert_eq!((block.start, block.end), (1080, 1200), "{text}");
+        assert_eq!(&p, expected, "{text}");
+    }
+}
+
+#[test]
+fn denied_commitments_and_open_hours_still_leave_the_slot_open() {
+    for text in [
+        "I have no lab Tuesdays 6-8pm",
+        "I can't work or study Tuesdays 6-8pm",
+        "I don't think I work Tuesdays 6-8pm",
+        "I can't be at work Tuesdays 6-8pm",
+        "I won't be working Tuesdays 6-8pm",
+        "I'm available Tuesdays 6-8pm",
+        "I'm not available except Tuesdays 6-8pm",
+        "I'm not available outside 6-8pm on Tuesdays",
+        "On Tuesdays I'm available 6-8pm",
+    ] {
+        assert_unchanged(text);
+    }
+}
+
+// Assert the exact blocks an exception leaves, and that no day off is added.
+fn assert_blocks(text: &str, day: DaySet, hours: &[(i32, i32)]) {
+    let base = existing_survey();
+    for (text, expected) in [
+        (text.to_string(), base.clone()),
+        (format!("{text}, lunch"), with_lunch(&base)),
+    ] {
+        let draft = interpret(&text).unwrap();
+        assert_eq!(draft.days_off, None, "{text}");
+        let mut p = draft.applied(&base);
+        let added = p.blocked_times.split_off(1);
+        let found: Vec<_> = added.iter().map(|b| (b.start, b.end)).collect();
+        assert_eq!(found, hours, "{text}");
+        assert!(added.iter().all(|b| b.days == day), "{text}");
+        assert_eq!(p, expected, "{text}");
+    }
+}
+
+#[test]
+fn an_exception_to_a_day_off_blocks_the_rest_of_the_day() {
+    let (monday, friday) = (DaySet::MONDAY, DaySet::FRIDAY);
+    for (text, day, start, end) in [
+        ("No classes on Mondays except 2-4pm", monday, 840, 960),
+        ("No classes on Mondays, except 2-4pm", monday, 840, 960),
+        ("No classes on Mondays (except 2-4pm)", monday, 840, 960),
+        ("No classes on Mondays besides 2-4pm", monday, 840, 960),
+        ("No classes on Mondays apart from 2-4pm", monday, 840, 960),
+        ("No classes on Fridays unless 10am-2pm", friday, 600, 840),
+        ("No classes on Monday outside 9am-5pm", monday, 540, 1020),
+        ("No classes on Monday other than 6-8pm", monday, 1080, 1200),
+        ("No Mondays except between 10am and 2pm", monday, 600, 840),
+        ("On Mondays no classes except 2-4pm", monday, 840, 960),
+        ("On Mondays no classes outside 9am-5pm", monday, 540, 1020),
+    ] {
+        assert_blocks(text, day, &[(0, start), (end, 1440)]);
+    }
+    assert_blocks(
+        "No classes on Mondays except 10am-12pm and 2-4pm",
+        monday,
+        &[(0, 600), (720, 840), (960, 1440)],
+    );
+}
+
+#[test]
+fn an_unreadable_exception_leaves_the_survey_alone() {
+    for text in [
+        "No classes on Mondays except 2:xx-4pm",
+        "No classes on Mondays except 4pm-2pm",
+        "No classes on Mondays except 10am-12pm and 4pm-2pm",
+    ] {
+        assert_unchanged(text);
+    }
+}
+
+#[test]
+fn a_reason_with_hours_keeps_the_whole_day_off() {
+    let base = existing_survey();
+    let mut expected = base.clone();
+    expected.days_off_strength = PreferenceStrength::Required;
+    for reason in ["since", "while", "as", "though", "because"] {
+        let text = format!("No classes on Friday {reason} I work 9-5");
+        let draft = interpret(&text).unwrap();
+        assert_eq!(draft.days_off, Some(vec![DraftWeekday::Friday]), "{text}");
+        assert_eq!(draft.blocked_times, None, "{text}");
+        assert_eq!(draft.applied(&base), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_whole_week_limit_after_a_weekday_limit_stays_global() {
+    let base = existing_survey();
+    let limit = |minutes| {
+        Some(TimeLimit {
+            minutes,
+            strength: PreferenceStrength::Required,
+        })
+    };
+    for (text, start, end) in [
+        (
+            "On Mondays, no classes before 10, done by 5 every day",
+            None,
+            limit(1020),
+        ),
+        (
+            "On Mondays, start after 10, no classes after 6 any day",
+            None,
+            limit(1080),
+        ),
+        (
+            "On Fridays, done by 3, no classes before 9 the rest of the week",
+            limit(540),
+            None,
+        ),
+        (
+            "No classes on Mondays before 10 and done by 5 every day",
+            None,
+            limit(1020),
+        ),
+        (
+            "On Mondays, start after 10 and done by 5 all week",
+            None,
+            limit(1020),
+        ),
+        (
+            "On Mondays, start after 10, done by 5 each day",
+            None,
+            limit(1020),
+        ),
+        (
+            "On Mondays, start after 10, done by 5 on other days",
+            None,
+            limit(1020),
+        ),
+    ] {
+        let mut expected = base.clone();
+        expected.earliest_start = start.or(expected.earliest_start);
+        expected.latest_end = end.or(expected.latest_end);
+        assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
+    }
+}
