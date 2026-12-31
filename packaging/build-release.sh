@@ -16,6 +16,7 @@ trap 'rm -rf "$build"' EXIT
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$build/target}
 export CARGO_TARGET_DIR
 cargo fetch --locked
+packaging/third-party-licenses.py --check
 base="TermOrganize-${tag}-x86_64"
 app_out="dist/$base.AppImage"
 tar_out="dist/$base.tar.gz"

@@ -27,9 +27,6 @@ jobs:
           persist-credentials: false
       - name: Install Flatpak build tools
         run: |
-          sudo mkdir -p /workspace
-          sudo touch /workspace/.native-build.lock
-          sudo chown "$USER" /workspace/.native-build.lock
           echo "CARGO_HOME=/tmp/termorganize-cargo" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder appstream desktop-file-utils file
@@ -37,7 +34,7 @@ jobs:
           flatpak install --user -y --noninteractive flathub \
             org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
       - name: Prefetch locked sources, build offline and verify the Flatpak
-        run: flock /workspace/.native-build.lock packaging/build-flatpak.sh
+        run: packaging/build-flatpak.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
@@ -62,9 +59,6 @@ jobs:
           persist-credentials: false
       - name: Install the Flathub builder
         run: |
-          sudo mkdir -p /workspace
-          sudo touch /workspace/.native-build.lock
-          sudo chown "$USER" /workspace/.native-build.lock
           sudo apt-get update
           sudo apt-get install -y flatpak dbus
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
@@ -73,7 +67,7 @@ jobs:
         run: |
           packaging/build-flatpak.sh --prepare
           cd dist/flathub
-          flock /workspace/.native-build.lock dbus-run-session -- bash -euo pipefail <<'SH'
+          dbus-run-session -- bash -euo pipefail <<'SH'
           id=io.github.alexmchadwick.term_organize_linux.TermOrganize
           flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest "$id.yml"
           flatpak run --command=flathub-build org.flatpak.Builder "$id.yml"
@@ -86,12 +80,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
       - name: System packages
         run: |
-          sudo mkdir -p /workspace
-          sudo touch /workspace/.native-build.lock
-          sudo chown "$USER" /workspace/.native-build.lock
           echo "CARGO_HOME=/tmp/termorganize-cargo" >> "$GITHUB_ENV"
           sudo apt-get update
           sudo apt-get install -y \
@@ -99,10 +92,10 @@ jobs:
             dpkg-dev librsvg2-bin librsvg2-dev gobject-introspection \
             patchelf file curl ca-certificates desktop-file-utils pkg-config
       - name: Build and test the AppImage and native archive
-        run: flock /workspace/.native-build.lock packaging/build-release.sh --native
+        run: packaging/build-release.sh --native
       - name: Clean the isolated target directory
         if: always()
-        run: flock /workspace/.native-build.lock cargo clean
+        run: cargo clean
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:

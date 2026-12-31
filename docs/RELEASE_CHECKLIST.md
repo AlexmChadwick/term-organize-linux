@@ -2,12 +2,12 @@
 
 **Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.**
 
-**Unreleased.** [Draft #47](https://github.com/AlexmChadwick/term-organize-linux/pull/47) is stacked on [#44](https://github.com/AlexmChadwick/term-organize-linux/pull/44) (`test/linux-flatpak-appimage-verify`). Use the [checks for the current PR head](https://github.com/AlexmChadwick/term-organize-linux/pull/47/checks) and compare the SHA before signing off. Expect five successful jobs across three runs. The tag-only `draft` job is skipped on PRs.
+**Unreleased.** [Draft #47](https://github.com/AlexmChadwick/term-organize-linux/pull/47) is stacked on [#44](https://github.com/AlexmChadwick/term-organize-linux/pull/44) (`test/linux-flatpak-appimage-verify`). Use the [checks for the current PR head](https://github.com/AlexmChadwick/term-organize-linux/pull/47/checks) and compare the SHA before signing off. All applicable checks on the release commit must pass. The tag-only `draft` job is skipped on PRs.
 
 | Check | What to verify |
 | --- | --- |
 | 1. Release inputs | The workspace, three local packages in the lockfile, Flatpak build version and newest AppStream entry agree on 1.1.0. Review the [changelog](../CHANGELOG.md) and [draft notes](RELEASE_NOTES_1.1.0.md). |
-| 2. [CI](../.github/workflows/ci.yml) on push and PR | Both run 632 workspace tests and one separate D-Bus portal test. The release PR adds two live lookups for **635 distinct Rust tests**. Check formatting, all targets, Clippy, ShellCheck, release build, installers, D-Bus provider activation and GTK layout. |
+| 2. [CI](../.github/workflows/ci.yml) on push and PR | Check the workspace tests, live lookups on release PRs, portal test, formatting, all targets, Clippy, ShellCheck, release build, installers, D-Bus provider activation and GTK layout. |
 | 3. Desktop and store | Verify both app IDs, icons, the active launcher and visible unofficial notices. The two reviewed 1440 x 900 screenshots match their pinned downloads and show no student personal data. |
 | 4. [Linux packages](../.github/workflows/release.yml) on this PR | The `native` job compares searches from the extracted tarball and AppImage. The `flatpak` job builds and checks the third package. The `flathub` job lints the manifest, builds locally and lints the resulting repository. |
 
@@ -27,7 +27,6 @@ sudo apt-get install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev
 rustup component add clippy rustfmt
 export CARGO_HOME="$(mktemp -d /tmp/termorganize-cargo.XXXXXXXX)"
 export CARGO_TARGET_DIR="$(mktemp -d /tmp/termorganize-target.XXXXXXXX)"
-export BUILD_LOCK=/workspace/.native-build.lock
 export RELEASE_TAG=v1.1.0
 native_id=org.termorganize.TermOrganize
 id=io.github.alexmchadwick.term_organize_linux.TermOrganize
@@ -45,15 +44,14 @@ packaging/write-release-notes.sh "$RELEASE_TAG" | cmp - docs/RELEASE_NOTES_1.1.0
 cmp LICENSE data/legal/LICENSE.txt
 ```
 
-Use the shared lock above in the build workspace. Keep the target directory exclusive to this checkout. Stop native builds if free disk falls below 5 GB. If the lock is busy, use GitHub CI and leave no jobs waiting. On a standalone developer machine without that workspace set `export BUILD_LOCK=/tmp/termorganize-native.lock`.
-
 The Flatpak source list covers 203 registry archives across the workspace. If dependencies change, regenerate with `python3 packaging/cargo-sources.py > packaging/cargo-sources.json` and review the diff. Never edit catalog snapshots by hand.
 
 ## 2. Run tests and linters
 
 ```bash
-flock -n "$BUILD_LOCK" bash -euo pipefail <<'SH'
-trap 'cargo clean' EXIT
+cargo fetch --locked
+packaging/third-party-licenses.py --check
+python3 packaging/test-third-party-licenses.py
 cargo fmt --all -- --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
@@ -66,23 +64,14 @@ dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
   cargo test --locked -p termorganize -- --ignored --test-threads=1
 TERMORGANIZE_DATA="$(mktemp -d)" GDK_BACKEND=x11 GSK_RENDERER=cairo \
   xvfb-run -a -s "-screen 0 1440x900x24" "$CARGO_TARGET_DIR/release/termorganize" --smoke
-SH
 gh pr checks 47 --watch
 ```
 
-The workspace run leaves three tests ignored. The block above runs the portal regression separately. CI also runs the following two tests on PRs from `release/` branches. They contact public Banner and academic catalog services. Run them separately with network access.
+The live lookups contact public Banner and academic catalog services. CI runs them on PRs from `release/` branches.
 
 ```bash
-flock -n "$BUILD_LOCK" bash -euo pipefail <<'SH'
-trap 'cargo clean' EXIT
 cargo test --locked -p termorganize-core --lib -- --ignored --test-threads=1
-SH
 ```
-
-Count the 632 workspace passes once. [The locale test](../crates/core/src/search/tests.rs) repeats in two child processes. Adding every Rust summary gives 637 passes on the release PR, including those two repeats. The push run covers 633 distinct tests. Installer and shell checks are separate from Rust totals.
-
-- [The Python installer test](../packaging/test-install.py) checks the same 142 Rust dependencies in three staged layouts, compares license texts, verifies both catalogs, tests missing inputs and reinstalls, and exercises the installed search provider over D-Bus.
-- [The shell test](../packaging/test-install.sh) stages a valid AppDir and checks six invalid cases. Five cover the active desktop command, icon and comment. The sixth hides the unofficial notice inside an XML comment in the AppStream description.
 
 ## 3. Verify AppStream and screenshots
 
@@ -97,32 +86,26 @@ For an offline metadata check add `--no-net` to `appstreamcli validate`. The ver
 Only when replacing screenshots, use the bundled catalog and the capture script's temporary profile. Inspect each PNG for personal data, legibility and the unofficial notice. Commit approved PNGs first, then pin the metainfo URLs to their full Git commit.
 
 ```bash
-flock -n "$BUILD_LOCK" bash -euo pipefail <<'SH'
-trap 'cargo clean' EXIT
 cargo build --locked --release -p termorganize
 shots=$(mktemp -d /tmp/termorganize-screenshots.XXXXXXXX)
 dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" \
   packaging/capture-screenshots.sh "$shots"
 echo "Review the screenshots in $shots"
-SH
 ```
 
 ## 4. Build and verify unsigned packages
 
-The checked-in [Flatpak manifest](../packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml) pins the [source with the updated notices](https://github.com/AlexmChadwick/term-organize-linux/commit/a25a55d355a98324f0bbe85a701d2be07b845fed). Run `packaging/build-flatpak.sh --prepare` to generate the manifest and Cargo sources in `dist/flathub/` for the current HEAD without compiling. The full build fetches that commit from GitHub, so push it first. A tag build also records its tag.
+The checked-in [Flatpak manifest](../packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml) pins a Git source revision. Run `packaging/build-flatpak.sh --prepare` to generate the manifest and Cargo sources in `dist/flathub/` for the current HEAD without compiling. The full build fetches that commit from GitHub, so push it first. A tag build also records its tag.
 
-The Flatpak script prefetches the source, Poppler and the locked crates, then compiles with `--disable-download --sandbox` and offline Cargo. The native script uses the checkout and downloads checksum-verified linuxdeploy tools. For only the native packages use `packaging/build-release.sh --native` inside the locked block and skip the Flatpak steps.
+The Flatpak script prefetches the source, Poppler and the locked crates, then compiles with `--disable-download --sandbox` and offline Cargo. The native script uses the checkout and downloads checksum-verified linuxdeploy tools. For only the native packages use `packaging/build-release.sh --native` and skip the Flatpak steps.
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user -y flathub org.gnome.Platform//51 org.gnome.Sdk//51 \
   org.freedesktop.Sdk.Extension.rust-stable//26.08
 export FLATPAK_STATE_DIR="$(mktemp -d /tmp/termorganize-flatpak.XXXXXXXX)"
-flock -n "$BUILD_LOCK" bash -euo pipefail <<'SH'
-trap 'cargo clean' EXIT
 packaging/build-release.sh
-SH
-OFFLINE=1 flock -n "$BUILD_LOCK" packaging/build-flatpak.sh
+OFFLINE=1 packaging/build-flatpak.sh
 ls -lh dist/TermOrganize-v1.1.0-x86_64.{AppImage,tar.gz,flatpak}
 ```
 
@@ -183,7 +166,7 @@ Follow the [signature and install checks](RELEASE_NOTES_1.1.0.md) in the downloa
 
 ## 8. Separate Flathub handoff
 
-The [Flathub requirements](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy) prohibit AI-assisted submission manifests. The tagged `flatpak-build-inputs` artifact is for reproducing the GitHub build only. Alex must independently author the submission manifest, disclose generated material and its approximate extent, and handle the submission and review personally. This preparation involved the Linux packaging scripts, CI, metadata, release documentation and app ID integration. Generate dependency inputs from the approved lockfile using independently selected upstream tooling.
+The [Flathub requirements](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy) prohibit AI-assisted submission manifests. The tagged `flatpak-build-inputs` artifact is for reproducing the GitHub build only. Alex must independently author the submission manifest, disclose the affected parts and approximate extent of generated material across the whole application and its packaging, and handle submission and review personally. Generate dependency inputs from the approved lockfile using independently selected upstream tooling.
 
 The PR tests the GitHub build with Flathub tools. To repeat those checks on the tagged build inputs, confirm the Git source contains both `tag: v1.1.0` and the reviewed commit.
 
@@ -195,7 +178,7 @@ flatpak install --user -y flathub org.flatpak.Builder
   grep -F "commit: $APPROVED_SHA" "$id.yml"
   grep -F 'tag: v1.1.0' "$id.yml"
   flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest "$id.yml"
-  flock -n "$BUILD_LOCK" flatpak run --command=flathub-build org.flatpak.Builder "$id.yml"
+  flatpak run --command=flathub-build org.flatpak.Builder "$id.yml"
   flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo
 )
 ```

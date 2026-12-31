@@ -19,7 +19,7 @@ if [[ "$id" != "$native" ]]; then
   install -Dm644 "packaging/$native.SearchProvider.service" "$service"
   sed -i "s/$native/$id/g; s|/usr/bin/termorganize|/app/bin/termorganize|g" \
     "$share/applications/$id.desktop" "$share/metainfo/$id.metainfo.xml" "$provider" "$service"
-  install -Dm644 LICENSE "$share/termorganize/"{LICENSE-LZFSE,RUST-NOTICES}.txt \
+  install -Dm644 LICENSE "$share/termorganize/"{LICENSE-LZFSE,THIRD-PARTY-LICENSES}.txt \
     -t "$share/licenses/$id/termorganize"
   install -Dm644 "$share/licenses/poppler/"{AUTHORS,COPYING,COPYING3} -t "$share/licenses/$id/poppler"
 fi

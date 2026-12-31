@@ -87,7 +87,7 @@ cargo clean
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-CI runs formatting, locked workspace checks, tests, Clippy with warnings denied, a release build, installation checks and a GTK layout smoke test under Xvfb. See the [release checklist](docs/RELEASE_CHECKLIST.md) for the commands.
+CI runs formatting, locked workspace checks, tests, Clippy with warnings denied and a release build. It checks the packaging scripts with ShellCheck, parses the Flatpak manifest, verifies the installation and runs GTK layout and D-Bus tests under Xvfb. See the [release checklist](docs/RELEASE_CHECKLIST.md) for the commands.
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. Native builds also check `~/.var/app/<ID>/data/termorganize/user.json` for the current Flatpak ID and the earlier `org.termorganize.TermOrganize` ID. The newest accessible file wins. See the [upgrade instructions](docs/RELEASE_NOTES_1.1.0.md#flatpak) before opening a new Flatpak for the first time. The app and `term-organize-mcp` share this file.
 
@@ -108,7 +108,7 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-The native installation and all three packages use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/RUST-NOTICES.txt` under the install prefix.
+The native installation and all three packages use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/THIRD-PARTY-LICENSES.txt` under the install prefix.
 
 For a per-user install, run these commands from the repository root. The installer requires both bundled catalog files before it starts the build. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service installer quotes the executable path for D-Bus and systemd, including home directories with spaces or ampersands.
 
@@ -146,10 +146,13 @@ packaging/test-install.sh
 cargo clean
 ```
 
+After changing `Cargo.lock`, run `cargo fetch --locked` and then `packaging/third-party-licenses.py` with Python 3.9 or newer. Commit the updated [Rust crate notices](THIRD-PARTY-LICENSES.txt). The generator works offline after the fetch. CI and the release build run `packaging/third-party-licenses.py --check` to catch stale notices.
+
+Run `python3 packaging/test-third-party-licenses.py` to check the embedded notices in `glib` and `icu_provider`, the license text references for `fxhash_32` and the ICU copyright summaries. CI runs these checks after verifying the generated file.
+
 For complete x86_64 builds, follow the [release checklist](docs/RELEASE_CHECKLIST.md). The Flatpak script fetches a pushed Git commit and the archives in `packaging/cargo-sources.json`, then builds with downloads disabled. The native script stages the tarball before running linuxdeploy with the GTK 4 plugin. Both scripts leave unsigned files in `dist/`.
 
 All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`. The AppImage and native tarball use the host's `pdftotext` for PDF import.
-
 ## Local MCP server
 
 `term-organize-mcp` speaks MCP over stdio (protocol `2025-06-18`) for the bundled Fall 2026 and Spring 2027 catalogs and for degree plans in the local user file. It does not use the network, and it does not return a student name or student ID. Tool names and JSON shapes are in [`docs/MCP.md`](docs/MCP.md).

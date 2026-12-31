@@ -13,6 +13,15 @@ packaging/install-app.sh "$prefix"
 packaging/verify-install.sh "$prefix"
 appstreamcli validate-tree --no-net "$appdir"
 
+licenses="$prefix/share/termorganize/THIRD-PARTY-LICENSES.txt"
+printf 'Incomplete notices\n' >"$licenses"
+if packaging/verify-install.sh "$prefix" >"$appdir/result" 2>&1; then
+  echo "Verifier accepted changed third-party licenses" >&2
+  exit 1
+fi
+grep -Fq 'THIRD-PARTY-LICENSES.txt' "$appdir/result" || { cat "$appdir/result" >&2; exit 1; }
+cp THIRD-PARTY-LICENSES.txt "$licenses"
+
 expect_rejection() {
   local key=$1 expected=${2:-"Invalid $1 in [Desktop Entry]"}
   # These entries must pass generic syntax validation.

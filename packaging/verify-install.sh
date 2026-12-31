@@ -69,12 +69,13 @@ if [[ -n ${2:-} ]]; then
   require_text "BusName=$id.SearchProvider" "$provider"
   require_text "Name=$id.SearchProvider" "$service"
   require_text "Exec=/app/bin/termorganize --search-provider" "$service"
+  cmp THIRD-PARTY-LICENSES.txt "$share/licenses/$id/termorganize/THIRD-PARTY-LICENSES.txt"
   cmp LICENSE "$share/licenses/$id/termorganize/LICENSE"
   cmp "$share/licenses/poppler/COPYING" "$share/licenses/$id/poppler/COPYING"
 fi
-test -s "$data/RUST-NOTICES.txt"
 cmp LICENSE "$data/LICENSE.txt"
 cmp NOTICE.md "$data/NOTICE.md"
+cmp THIRD-PARTY-LICENSES.txt "$data/THIRD-PARTY-LICENSES.txt"
 cmp crates/core/vendor/lzfse/LICENSE "$data/LICENSE-LZFSE.txt"
 require_text "$notice" "$data/NOTICE.md"
 for catalog in data/catalog/term-*.catalog; do
