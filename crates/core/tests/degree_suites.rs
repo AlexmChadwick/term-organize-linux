@@ -1485,6 +1485,7 @@ fn attributes_of(table: &[(&str, Vec<NuPath>)], loading: &[&str]) -> DegreeCours
             .map(|(code, paths)| (key(code), paths.iter().copied().collect()))
             .collect(),
         loading: loading.iter().map(|code| key(code)).collect(),
+        unresolved: HashSet::new(),
     }
 }
 
@@ -1696,6 +1697,80 @@ fn withoutACoopAnExperienceCourseCounts() {
         nupath_item(nupath_of(&audit), NuPath::Ex).unwrap().courses,
         ["CS 4535"]
     );
+}
+
+#[test]
+fn coop_retry_only_includes_unresolved_courses_that_could_count() {
+    let requirements = program_parser::requirements_from_html(
+        NOTES_PAGE,
+        CatalogYear::new(2024),
+        nupath_program(),
+    )
+    .unwrap();
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 4535", 4.0, ""), course("CS 4100", 0.0, "")],
+        ..DegreePlan::default()
+    };
+    let mut attributes = attributes_of(&[("CS 4535", vec![])], &[]);
+    attributes.unresolved.insert(key("CS 4100"));
+    let check = |plan: &DegreePlan, attributes: &DegreeCourseAttributes, expected, retry| {
+        let audit = run_attr(plan, &requirements, attributes);
+        let coop = audit
+            .note_checks
+            .iter()
+            .find(|check| matches!(check.kind, NoteKind::Coop))
+            .unwrap();
+        assert_eq!(coop.status, expected);
+        assert_eq!(coop.counts, expected != AuditStatus::Unknown);
+        assert_eq!(audit.retry_nupaths, retry);
+    };
+    check(&plan, &attributes, AuditStatus::Missing, HashSet::new());
+
+    plan.completed.push(course("CS 4200", 4.0, ""));
+    attributes.unresolved.insert(key("CS 4200"));
+    check(
+        &plan,
+        &attributes,
+        AuditStatus::Unknown,
+        HashSet::from([key("CS 4200")]),
+    );
+
+    attributes
+        .nupaths
+        .insert(key("CS 4535"), HashSet::from([NuPath::Ex]));
+    check(&plan, &attributes, AuditStatus::Complete, HashSet::new());
+    attributes.nupaths.insert(key("CS 4535"), HashSet::new());
+    plan.completed.push(course("COOP 3946", 0.0, ""));
+    check(&plan, &attributes, AuditStatus::Complete, HashSet::new());
+}
+
+#[test]
+fn withdrawn_experience_course_cannot_satisfy_the_coop_note_or_nupath() {
+    let requirements = nupath_requirements(None);
+    let attributes = attributes_of(&[("CS 4535", vec![NuPath::Ex])], &[]);
+    let check = |plan: &DegreePlan, expected, courses: &[&str]| {
+        let audit = run_attr(plan, &requirements, &attributes);
+        let coop = audit
+            .note_checks
+            .iter()
+            .find(|check| matches!(check.kind, NoteKind::Coop))
+            .unwrap();
+        let ex = nupath_item(nupath_of(&audit), NuPath::Ex).unwrap();
+        assert_eq!(ex.status, Some(expected));
+        assert_eq!(ex.courses, courses);
+        assert_eq!(coop.status, expected);
+    };
+
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 4535", 0.0, "")],
+        ..DegreePlan::default()
+    };
+    check(&plan, AuditStatus::Missing, &[]);
+
+    let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+    term.courses.push(course("CS 4535", 4.0, ""));
+    plan.terms.push(term);
+    check(&plan, AuditStatus::Planned, &["CS 4535 (2)"]);
 }
 
 #[test]
@@ -2105,6 +2180,9 @@ impl FakeSections {
 
 impl AttributeSource for FakeSections {
     fn terms(&self) -> Result<Vec<Term>, String> {
+        if self.failing.borrow().contains("terms") {
+            return Err("503".into());
+        }
         Ok([
             "202710", "202655", "202650", "202630", "202610", "202560", "202550", "202540",
             "202530", "202510",
@@ -2218,6 +2296,10 @@ fn searchesRecentTermsUntilACourseHasSections() {
         key("ZZZZ 9999"),
     ];
     let mut repository = AttributeRepository::new(banner.clone(), &directory);
+    let local = repository.local_answers(&keys, &[loaded_index()]);
+    assert_eq!(local.len(), 1);
+    assert!(local.contains_key(&key("ENGW 1111")));
+    assert!(banner.calls.borrow().is_empty());
     let results = repository.lookup(&keys, &[loaded_index()]);
     assert_eq!(
         results.get(&key("ENGW 1111")),
@@ -2266,9 +2348,67 @@ fn searchesRecentTermsUntilACourseHasSections() {
     );
     let mut again = AttributeRepository::new(banner.clone(), &directory);
     let call_count = banner.calls.borrow().len();
+    assert_eq!(again.local_answers(&keys, &[loaded_index()]), results);
     assert_eq!(again.lookup(&keys, &[loaded_index()]), results);
     assert_eq!(banner.calls.borrow().len(), call_count);
     let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn anExplicitRetryRechecksOnlyTheRequestedMissingCourse() {
+    let directory = std::env::temp_dir().join(format!("attributes-{}", Uuid::new_v4()));
+    let keys = [key("CS 4100"), key("CS 4200"), key("CS 4535")];
+    let first = FakeSections::new(&[("202710", &[("CS 4535", &[])])]);
+    let mut repo = AttributeRepository::new(first, &directory);
+    let answers = repo.lookup(&keys, &[]);
+    assert_eq!(answers[&keys[0]], AttributeLookup::NotFound);
+    assert_eq!(answers[&keys[1]], AttributeLookup::NotFound);
+
+    let healthy = FakeSections::new(&[("202710", &[("CS 4100", &["NCEX"])])]);
+    let mut retry = AttributeRepository::new(healthy.clone(), &directory);
+    assert_eq!(retry.local_answers(&keys, &[]), answers);
+    retry.forget_missing(&[keys[0].clone(), keys[2].clone()]);
+    let recovered = retry.lookup(&keys, &[]);
+    assert_eq!(
+        recovered[&keys[0]],
+        AttributeLookup::Found {
+            codes: HashSet::from(["NCEX".into()]),
+            term: "202710".into(),
+        }
+    );
+    assert_eq!(recovered[&keys[1]], AttributeLookup::NotFound);
+    assert_eq!(recovered[&keys[2]], answers[&keys[2]]);
+    assert_eq!(
+        *healthy.calls.borrow(),
+        vec![("202710".into(), vec![keys[0].clone()])]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn aWaitingLookupReloadsAnswersSavedByAnotherWorker() {
+    let directory = std::env::temp_dir().join(format!("attributes-{}", Uuid::new_v4()));
+    let keys = [key("CS 4100"), key("CS 4200")];
+    let source =
+        FakeSections::new(&[("202710", &[("CS 4100", &["NCEX"]), ("CS 4200", &["NCCE"])])]);
+    let mut waiting = AttributeRepository::new(source.clone(), &directory);
+    assert!(waiting.local_answers(&keys, &[]).is_empty());
+    let saved = AttributeRepository::new(source.clone(), &directory).lookup(&keys[..1], &[]);
+
+    waiting.reload();
+    let answers = waiting.lookup_unlisted(&keys, &[]);
+    assert_eq!(answers[&keys[0]], saved[&keys[0]]);
+    // The second request names only the course that is still unanswered.
+    assert_eq!(
+        *source.calls.borrow(),
+        vec![
+            ("202710".into(), vec![keys[0].clone()]),
+            ("202710".into(), vec![keys[1].clone()]),
+        ]
+    );
+    let mut fresh = AttributeRepository::new(source, &directory);
+    assert_eq!(fresh.local_answers(&keys, &[]), answers);
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -2277,6 +2417,12 @@ fn failuresAreNotCached() {
     banner.failing.borrow_mut().insert("202650".into());
     let directory = std::env::temp_dir().join(format!("attributes-{}", Uuid::new_v4()));
     let mut repository = AttributeRepository::new(banner.clone(), &directory);
+    banner.failing.borrow_mut().insert("terms".into());
+    assert_eq!(
+        repository.lookup(&[key("HIST 1130")], &[loaded_index()]),
+        HashMap::from([(key("HIST 1130"), AttributeLookup::Failed)])
+    );
+    banner.failing.borrow_mut().remove("terms");
     assert_eq!(
         repository.lookup(&[key("HIST 1130")], &[]),
         HashMap::from([(key("HIST 1130"), AttributeLookup::Failed)])
@@ -4314,4 +4460,317 @@ fn findsPlanCoursesByCodeOrTitle() {
         ["MATH 1341"]
     );
     assert!(editing::matching_choices(&choices, "chemistry").is_empty());
+}
+
+#[test]
+fn withdrawal_cannot_fill_a_requirement_or_hide_a_planned_retake() {
+    let option = CourseOption {
+        alternatives: vec![vec![key("CS 3000")]],
+    };
+    let requirements = requirements_of(vec![
+        simple_rule("required", RuleKind::Required(option.clone())),
+        simple_rule(
+            "choice",
+            RuleKind::Choose {
+                count: Some(1),
+                hours: None,
+                options: vec![option],
+                ranges: vec![],
+            },
+        ),
+    ]);
+    let withdrawn = course("CS 3000", 0.0, "");
+    let mut plan = DegreePlan {
+        completed: vec![withdrawn.clone()],
+        ..DegreePlan::default()
+    };
+    assert_eq!(run(&plan, &requirements).satisfied_count(), 0);
+
+    let mut term = DegreePlanTerm::new(PlanSeason::Spring, 2027);
+    let retake = course("CS 3000", 4.0, "");
+    term.courses.push(retake.clone());
+    plan.terms = vec![term];
+    plan.substitutions.push(sub(
+        "choice",
+        "choice",
+        SubstitutionChange::count_row(key("CS 3000"), withdrawn.id),
+        "",
+    ));
+    let audit = run(&plan, &requirements);
+    let required = audit.result_for("required").unwrap();
+    assert_eq!(required.status, AuditStatus::Planned);
+    assert_eq!(required.used[0].row_id, retake.id);
+    assert_eq!(audit.planned_hours, 4.0);
+    assert_eq!(status_of(&audit, "choice"), Some(AuditStatus::Missing));
+    assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+}
+
+#[test]
+fn zero_credit_attempts_neither_supply_nupath_nor_delay_a_shortfall() {
+    let mut plan = nupath_plan();
+    plan.completed[0].credits = 0.0;
+    plan.completed.push(course("CS 9999", 0.0, ""));
+    let audit = run_attr(
+        &plan,
+        &nupath_requirements(None),
+        &attributes_of(&nupath_table(), &["CS 9999"]),
+    );
+    let check = nupath_of(&audit);
+    assert!(check.unwrap().counts);
+    assert_eq!(
+        nupath_item(check, NuPath::Wf).unwrap().status,
+        Some(AuditStatus::Missing)
+    );
+    assert_eq!(
+        nupath_item(check, NuPath::Ex).unwrap().status,
+        Some(AuditStatus::Complete)
+    );
+}
+
+#[test]
+fn repeated_options_in_one_rule_do_not_inflate_course_demand() {
+    let option = |code| CourseOption {
+        alternatives: vec![vec![key(code)]],
+    };
+    let requirements = requirements_of(vec![simple_rule(
+        "choice",
+        RuleKind::Choose {
+            count: Some(1),
+            hours: None,
+            options: vec![option("CS 3000"), option("CS 3100"), option("CS 3000")],
+            ranges: vec![],
+        },
+    )]);
+    let plan = DegreePlan {
+        completed: vec![course("CS 3000", 4.0, ""), course("CS 3100", 4.0, "")],
+        ..DegreePlan::default()
+    };
+    let audit = run(&plan, &requirements);
+    assert_eq!(
+        audit.result_for("choice").unwrap().used[0].key,
+        key("CS 3000")
+    );
+}
+
+#[test]
+fn petition_and_waiver_follow_accented_titles_across_years() {
+    let saved_title = "SE\u{301}MINAIRE";
+    let saved_source = "ÉTUDES AVANCE\u{301}ES";
+    let requirements = requirements_of(vec![
+        simple_rule(
+            "Séminaire",
+            RuleKind::Required(CourseOption {
+                alternatives: vec![vec![key("CS 4000")]],
+            }),
+        ),
+        simple_rule(
+            "E\u{301}tudes avancées",
+            RuleKind::Choose {
+                count: Some(1),
+                hours: None,
+                options: vec![],
+                ranges: vec![CourseRange {
+                    subject: "CS".into(),
+                    lowest: 2500,
+                    highest: None,
+                    except: vec![],
+                    label: "CS 2500 or higher".into(),
+                }],
+            },
+        ),
+    ]);
+    let mut plan = DegreePlan {
+        completed: vec![course("CS 2386", 4.0, "")],
+        substitutions: vec![sub(
+            "old-target",
+            saved_title,
+            replace(Some(1), Some("old-source"), saved_source, None),
+            "",
+        )],
+        ..DegreePlan::default()
+    };
+    let questions = petition::questions(&plan, &requirements, &CourseEquivalences::none(), None);
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].rule_id, "Séminaire");
+    assert_eq!(questions[0].courses, [key("CS 2386")]);
+
+    plan.substitutions.insert(
+        0,
+        sub("old-target", saved_title, SubstitutionChange::Waive, ""),
+    );
+    let audit = run(&plan, &requirements);
+    let waived = audit.result_for("Séminaire").unwrap();
+    assert_eq!(waived.status, AuditStatus::Waived);
+    assert!(waived.used.is_empty());
+    assert!(petition::questions(
+        &plan,
+        &requirements,
+        &CourseEquivalences::none(),
+        Some(&audit)
+    )
+    .is_empty());
+}
+
+#[test]
+fn canonically_equivalent_rule_titles_require_an_exact_id() {
+    let mut requirements = requirements_of(vec![
+        simple_rule("first", RuleKind::GeneralElectives { hours: 4.0 }),
+        simple_rule("second", RuleKind::GeneralElectives { hours: 4.0 }),
+    ]);
+    requirements.sections[0].groups[0].title = Some("Études".into());
+    requirements.sections[0].groups[1].title = Some("E\u{301}tudes".into());
+    let mut plan = DegreePlan {
+        substitutions: vec![sub("old", "ÉTUDES", SubstitutionChange::Waive, "")],
+        ..DegreePlan::default()
+    };
+
+    let by_title = requirements.degree_rule(Some("old"), Some("ÉTUDES"));
+    assert!(by_title.is_none());
+    let audit = run(&plan, &requirements);
+    assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+    assert!(audit.placements.is_empty());
+    assert_eq!(audit.satisfied_count(), 0);
+
+    plan.substitutions[0].rule_id = "second".into();
+    assert_eq!(
+        requirements.degree_rule(Some("second"), Some("ÉTUDES")),
+        requirements.rule("second")
+    );
+    let audit = run(&plan, &requirements);
+    assert_eq!(status_of(&audit, "first"), Some(AuditStatus::Missing));
+    assert_eq!(status_of(&audit, "second"), Some(AuditStatus::Waived));
+}
+
+#[test]
+fn only_an_absent_generic_elective_source_can_accept_any_course() {
+    let restricted = |id| {
+        simple_rule(
+            id,
+            RuleKind::Required(CourseOption {
+                alternatives: vec![vec![key("CS 4000")]],
+            }),
+        )
+    };
+    let mut requirements = requirements_of(vec![
+        restricted("target"),
+        restricted("first"),
+        restricted("second"),
+    ]);
+    let groups = &mut requirements.sections[0].groups;
+    groups[1].title = Some("General Electives Études".into());
+    groups[2].title = Some("General Electives E\u{301}tudes".into());
+    let check = |id, title: &str, expected, unmatched| {
+        let plan = DegreePlan {
+            completed: vec![course("MATH 1341", 4.0, "")],
+            substitutions: vec![sub(
+                "target",
+                "target",
+                replace(Some(1), Some(id), title, None),
+                "",
+            )],
+            ..DegreePlan::default()
+        };
+        let audit = run(&plan, &requirements);
+        let target = audit.result_for("target").unwrap();
+        assert_eq!(target.status, expected, "{id} / {title}");
+        if unmatched {
+            assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+        } else {
+            assert!(audit.unmatched_substitutions.is_empty());
+        }
+        let Some(RuleKind::Choose { options, .. }) = &target.effective_kind else {
+            panic!("expected a replacement");
+        };
+        options
+            .iter()
+            .flat_map(CourseOption::all_courses)
+            .collect::<Vec<_>>()
+    };
+
+    let title = "General Electives Études";
+    let ambiguous = check("stale", title, AuditStatus::Missing, true);
+    assert!(ambiguous.is_empty());
+    let exact = check("second", title, AuditStatus::Missing, false);
+    assert_eq!(exact, [key("CS 4000")]);
+    check(
+        "stale",
+        "General Electives Arts",
+        AuditStatus::Missing,
+        true,
+    );
+    check("stale", "GENERAL ELECTIVES", AuditStatus::Complete, false);
+
+    // Even the literal legacy label cannot override two active restricted groups.
+    for group in &mut requirements.sections[0].groups[1..] {
+        group.title = Some("General Electives".into());
+    }
+    let plan = DegreePlan {
+        completed: vec![course("MATH 1341", 4.0, "")],
+        substitutions: vec![sub(
+            "target",
+            "target",
+            replace(Some(1), None, "General Electives", None),
+            "",
+        )],
+        ..DegreePlan::default()
+    };
+    let audit = run(&plan, &requirements);
+    assert_eq!(status_of(&audit, "target"), Some(AuditStatus::Missing));
+    assert_eq!(audit.unmatched_substitutions, plan.substitutions);
+}
+
+#[test]
+fn petition_questions_use_the_range_resolved_for_the_selected_concentration() {
+    let mut requirements = requirements();
+    let source = &mut requirements.sections[0].groups[2];
+    source.title = Some("Études".into());
+    let source_id = source.rules[0].id.clone();
+    let other = requirements.sections.last_mut().unwrap();
+    other.groups[0].title = Some("E\u{301}tudes".into());
+    let other_id = other.groups[0].rules[0].id.clone();
+    let software = other.id.clone();
+    let target = rule_prefix(&requirements, "Complete two courses");
+    let mut plan = DegreePlan {
+        concentration_id: Some("concentration-in-human-centered-computing".into()),
+        completed: vec![course("CS 2386", 4.0, "")],
+        substitutions: vec![sub(
+            &target.id,
+            "Science Requirement",
+            replace(Some(1), Some("old-source"), "Études", None),
+            "",
+        )],
+        ..DegreePlan::default()
+    };
+    let equivalences = CourseEquivalences::none();
+    let audit = run(&plan, &requirements);
+    let questions = petition::questions(&plan, &requirements, &equivalences, Some(&audit));
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].courses, [key("CS 2386")]);
+    assert_eq!(questions[0].ranges[0].lowest, 2500);
+    assert_eq!(
+        questions[0].satisfied_without_minimum,
+        audit.satisfied_count() + 1
+    );
+    let mut answered = plan.clone();
+    answered.set_course_numbers(Some(CourseNumberLimit::AnyNumber), questions[0].id());
+    assert_eq!(
+        run(&answered, &requirements)
+            .result_for(&target.id)
+            .unwrap()
+            .status,
+        AuditStatus::Complete
+    );
+
+    plan.concentration_id = Some(software);
+    let ambiguous = run(&plan, &requirements);
+    assert_eq!(ambiguous.unmatched_substitutions, plan.substitutions);
+    assert!(petition::questions(&plan, &requirements, &equivalences, Some(&ambiguous)).is_empty());
+
+    plan.substitutions[0].change = replace(Some(1), Some(&source_id), "Études", None);
+    assert_eq!(
+        petition::questions(&plan, &requirements, &equivalences, None).len(),
+        1
+    );
+    plan.substitutions[0].change = replace(Some(1), Some(&other_id), "Études", None);
+    assert!(petition::questions(&plan, &requirements, &equivalences, None).is_empty());
 }

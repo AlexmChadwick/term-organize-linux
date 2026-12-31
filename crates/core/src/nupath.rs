@@ -102,20 +102,23 @@ pub fn satisfied_through_coop(note: &str) -> Option<NuPath> {
         return None;
     }
     let lower = note.to_ascii_lowercase();
-    if lower.contains("integrating knowledge")
+    if lower.contains("integrating knowledge and skills through experience")
         || lower.contains("integration experience")
         || lower.contains("integration of experience")
     {
         return Some(NuPath::Ex);
     }
-    if lower.contains("capstone") {
+    if lower.contains("demonstrating thought and action in a capstone")
+        || lower.contains("capstone experience")
+    {
         return Some(NuPath::Ce);
     }
-    NuPath::ALL.into_iter().find(|p| {
-        let short = p.short().to_ascii_lowercase();
-        lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| w == short)
+    // Short codes are case-sensitive whole words in catalog notes.
+    let words = regex::Regex::new(r"\w+").unwrap();
+    NuPath::ALL.into_iter().find(|path| {
+        words
+            .find_iter(note)
+            .any(|word| word.as_str() == path.short())
     })
 }
 
@@ -242,6 +245,20 @@ pub trait AttributeSource {
     ) -> Result<HashMap<CourseKey, HashSet<String>>, String>;
 }
 
+impl<T: AttributeSource + ?Sized> AttributeSource for std::sync::Arc<T> {
+    fn terms(&self) -> Result<Vec<Term>, String> {
+        (**self).terms()
+    }
+
+    fn section_attributes(
+        &self,
+        term: &str,
+        courses: &[CourseKey],
+    ) -> Result<HashMap<CourseKey, HashSet<String>>, String> {
+        (**self).section_attributes(term, courses)
+    }
+}
+
 /// Attributes of a course's sections, or why they weren't found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttributeLookup {
@@ -302,56 +319,109 @@ impl<F: AttributeSource> AttributeRepository<F> {
         }
     }
 
-    pub fn lookup(
+    /// Drop the in-memory cache so the next call reads what another worker saved.
+    pub fn reload(&mut self) {
+        self.entries.clear();
+        self.loaded = false;
+        self.dirty = false;
+    }
+
+    /// An explicit retry can bypass the week-long negative cache for these keys
+    /// without discarding any confirmed attributes or other courses' results.
+    pub fn forget_missing(&mut self, keys: &[CourseKey]) {
+        self.load();
+        for key in keys {
+            let name = key.to_string();
+            if self
+                .entries
+                .get(&name)
+                .is_some_and(|entry| entry.codes.is_none())
+            {
+                self.entries.remove(&name);
+                self.dirty = true;
+            }
+        }
+        self.save();
+    }
+
+    /// Answers available before starting any network requests.
+    pub fn local_answers(
         &mut self,
         keys: &[CourseKey],
         indexes: &[CatalogIndex],
     ) -> HashMap<CourseKey, AttributeLookup> {
         self.load();
+        keys.iter()
+            .filter_map(|key| {
+                let answer = from_loaded(key, indexes).or_else(|| self.cached(key))?;
+                Some((key.clone(), answer))
+            })
+            .collect()
+    }
+
+    pub fn lookup(
+        &mut self,
+        keys: &[CourseKey],
+        indexes: &[CatalogIndex],
+    ) -> HashMap<CourseKey, AttributeLookup> {
+        let mut results = self.local_answers(keys, indexes);
+        let remaining: Vec<_> = keys
+            .iter()
+            .filter(|key| !results.contains_key(key))
+            .cloned()
+            .collect();
+        let loaded: Vec<_> = indexes
+            .iter()
+            .map(|index| index.catalog.term.clone())
+            .collect();
+        results.extend(self.lookup_unlisted(&remaining, &loaded));
+        results
+    }
+
+    /// Answers for courses that no loaded schedule lists, from the cache and then
+    /// Banner. `loaded` names the schedules already checked, so Banner skips them.
+    pub fn lookup_unlisted(
+        &mut self,
+        keys: &[CourseKey],
+        loaded: &[Term],
+    ) -> HashMap<CourseKey, AttributeLookup> {
+        let mut results = self.local_answers(keys, &[]);
         let mut seen = HashSet::new();
         let mut remaining = Vec::new();
         for key in keys {
-            if seen.insert(key.clone()) {
+            if !results.contains_key(key) && seen.insert(key.clone()) {
                 remaining.push(key.clone());
             }
         }
-        let mut results = HashMap::new();
-        remaining.retain(|key| {
-            if let Some(found) = from_loaded(key, indexes) {
-                results.insert(key.clone(), found);
-                return false;
-            }
-            if let Some(cached) = self.cached(key) {
-                results.insert(key.clone(), cached);
-                return false;
-            }
-            true
-        });
         if remaining.is_empty() {
             return results;
         }
         let mut terms = self.fetcher.terms().unwrap_or_default();
-        terms.retain(|term| term.college() == College::Neu);
-        for index in indexes {
-            if index.catalog.term.college() == College::Neu
-                && !terms
-                    .iter()
-                    .any(|term| term.code == index.catalog.term.code)
-            {
-                terms.push(index.catalog.term.clone());
-            }
-        }
-        let window = attribute_window(&terms, self.window_months);
-        if window.is_empty() {
+        terms.retain(|term| {
+            // Banner uses YYYY, season (1 through 6), then college (0 for
+            // semester). Term::college defaults to Neu even for unknown codes.
+            let code = term.code.as_bytes();
+            code.len() == 6
+                && code[..4].iter().all(u8::is_ascii_digit)
+                && !code.starts_with(b"0000")
+                && matches!(code[4], b'1'..=b'6')
+                && code[5] == b'0'
+        });
+        // An empty or unusable Banner response cannot establish a negative result.
+        // Check before adding local terms, which the search below skips.
+        if terms.is_empty() {
             for key in remaining {
                 results.insert(key, AttributeLookup::Failed);
             }
             return results;
         }
-        let loaded: HashSet<String> = indexes
-            .iter()
-            .map(|index| index.catalog.term.code.clone())
-            .collect();
+        for term in loaded {
+            if term.college() == College::Neu && !terms.iter().any(|have| have.code == term.code) {
+                terms.push(term.clone());
+            }
+        }
+        let window = attribute_window(&terms, self.window_months);
+        let loaded: HashSet<String> = loaded.iter().map(|term| term.code.clone()).collect();
         for term in window.iter().filter(|term| !loaded.contains(&term.code)) {
             let mut start = 0;
             while start < remaining.len() {
@@ -474,26 +544,32 @@ impl<F: AttributeSource> AttributeRepository<F> {
         if let Some(parent) = self.file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(&self.file, bytes);
+        // Another worker may read this file while it is being replaced.
+        let tmp = self.file.with_extension("json.tmp");
+        let _ = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.file));
     }
 }
 
-/// Newest loaded term that has sections of `key`, using the course's attribute codes.
+/// Pick the newest schedule with sections for this key, regardless of the open
+/// search term. For duplicate terms keep the first (live) schedule.
 pub fn from_loaded(key: &CourseKey, indexes: &[CatalogIndex]) -> Option<AttributeLookup> {
-    for index in indexes {
-        if index.sections_for(key).is_empty() {
-            continue;
-        }
-        let codes = index
-            .course(key)
-            .map(|course| course.attributes.iter().cloned().collect())
-            .unwrap_or_default();
-        return Some(AttributeLookup::Found {
-            codes,
-            term: index.catalog.term.code.clone(),
-        });
-    }
-    None
+    let index = indexes
+        .iter()
+        .filter(|index| {
+            index
+                .sections_by_course
+                .get(key)
+                .is_some_and(|rows| !rows.is_empty())
+        })
+        .min_by_key(|index| std::cmp::Reverse(&index.catalog.term.code))?;
+    let codes = index
+        .course(key)
+        .map(|course| course.attributes.iter().cloned().collect())
+        .unwrap_or_default();
+    Some(AttributeLookup::Found {
+        codes,
+        term: index.catalog.term.code.clone(),
+    })
 }
 
 fn attribute_window(terms: &[Term], months: i32) -> Vec<Term> {
@@ -507,4 +583,30 @@ fn attribute_window(terms: &[Term], months: i32) -> Vec<Term> {
         .into_iter()
         .filter(|term| crate::offering::month_index(&term.code) >= oldest)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coop_requires_a_catalog_name_or_standalone_uppercase_code() {
+        for name in [
+            "Capstone preparation",
+            "Integrating knowledge",
+            "ex",
+            "EX_lab",
+        ] {
+            let note = format!("{name} is satisfied through co-op.");
+            assert_eq!(satisfied_through_coop(&note), None, "{note}");
+        }
+        assert_eq!(
+            satisfied_through_coop("The capstone experience is satisfied by a co-op."),
+            Some(NuPath::Ce)
+        );
+        assert_eq!(
+            satisfied_through_coop("Experience (EX) is satisfied with co-op."),
+            Some(NuPath::Ex)
+        );
+    }
 }

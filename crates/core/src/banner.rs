@@ -1558,6 +1558,34 @@ impl crate::offering::OfferingSource for BannerClient {
     }
 }
 
+impl crate::nupath::AttributeSource for BannerClient {
+    fn terms(&self) -> Result<Vec<Term>, String> {
+        self.fetch_terms(120)
+    }
+
+    fn section_attributes(
+        &self,
+        term: &str,
+        courses: &[CourseKey],
+    ) -> Result<HashMap<CourseKey, HashSet<String>>, String> {
+        let mut found = HashMap::new();
+        for key in courses {
+            let sections = self.fetch_course_sections(term, key)?;
+            // An offered course with no attributes is a known answer. With no
+            // sections the repository should keep looking in earlier terms.
+            if !sections.is_empty() {
+                let codes = sections
+                    .into_iter()
+                    .flat_map(|s| s.section_attributes.unwrap_or_default())
+                    .map(|a| a.code)
+                    .collect();
+                found.insert(key.clone(), codes);
+            }
+        }
+        Ok(found)
+    }
+}
+
 impl crate::course_info::CourseInfoSource for BannerClient {
     fn terms(&self) -> Result<Vec<Term>, String> {
         self.fetch_terms(120)
@@ -1829,6 +1857,94 @@ mod tests {
             recorded
         });
         (client, server)
+    }
+
+    #[test]
+    fn unusable_banner_terms_do_not_cache_missing_attributes() {
+        use crate::index::CatalogIndex;
+        use crate::nupath::{AttributeLookup, AttributeRepository};
+        use std::collections::HashSet;
+
+        let directory = std::env::temp_dir().join(format!("attributes-{}", uuid::Uuid::new_v4()));
+        let loaded = CatalogIndex::build(
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "term": {"code": "202710", "bannerDescription": "Fall"},
+                "courses": [], "sections": [], "subjects": [], "attributes": [], "campuses": []
+            }))
+            .unwrap(),
+        );
+        let keys = [CourseKey::parse("CS 4535").unwrap()];
+        for response in [
+            "[]",
+            r#"[{"code":"202735"},{"code":"202732"}]"#,
+            r#"[{},{"code":""},{"code":"broken"}]"#,
+            r#"[{"code":"000010"},{"code":"202790"},{"code":"202739"}]"#,
+        ] {
+            let (client, server) = tcp_fixture([("200 OK", "", response)]);
+            let mut repo = AttributeRepository::new(client, &directory);
+            let answers = repo.lookup(&keys, std::slice::from_ref(&loaded));
+            assert_eq!(answers[&keys[0]], AttributeLookup::Failed, "{response}");
+            assert!(repo.local_answers(&keys, &[]).is_empty());
+            assert!(!directory.join("course-attributes.json").exists());
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+
+        let (client, server) = tcp_fixture([
+            ("200 OK", "", r#"[{"code":"202710"},{"code":"202630"}]"#),
+            ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}"),
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[{"courseReferenceNumber":"1","subject":"CS","courseNumber":"4535","sectionAttributes":[{"code":"NCEX"}]}]}"#,
+            ),
+        ]);
+        let mut retry = AttributeRepository::new(client, &directory);
+        assert_eq!(
+            retry.lookup(&keys, &[loaded])[&keys[0]],
+            AttributeLookup::Found {
+                codes: HashSet::from(["NCEX".into()]),
+                term: "202630".into(),
+            }
+        );
+        assert_eq!(server.join().unwrap().len(), 3);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn audit_attributes_combine_exact_sections_and_distinguish_empty_from_absent() {
+        use crate::nupath::AttributeSource;
+        use std::collections::HashSet;
+
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let (client, server) = tcp_fixture([
+            session,
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[
+                {"courseReferenceNumber":"1","subject":"CS","courseNumber":"4535","sectionAttributes":[{"code":"NCEX"}]},
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"4535","sectionAttributes":[{"code":"NCCE"}]},
+                {"courseReferenceNumber":"3","subject":"CS","courseNumber":"45350","sectionAttributes":[{"code":"NCWI"}]}
+            ]}"#,
+            ),
+            session,
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"data":[{"courseReferenceNumber":"4","subject":"CS","courseNumber":"4000"}]}"#,
+            ),
+            session,
+            ("200 OK", "", r#"{"success":true,"data":[]}"#),
+        ]);
+        let keys = ["CS 4535", "CS 4000", "CS 9999"].map(|s| CourseKey::parse(s).unwrap());
+        let found = client.section_attributes("202710", &keys).unwrap();
+        assert_eq!(
+            found[&keys[0]],
+            HashSet::from(["NCEX".into(), "NCCE".into()])
+        );
+        assert!(found[&keys[1]].is_empty());
+        assert!(!found.contains_key(&keys[2]));
+        server.join().unwrap();
     }
 
     #[test]

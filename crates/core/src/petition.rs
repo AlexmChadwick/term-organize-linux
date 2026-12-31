@@ -1,7 +1,7 @@
 //! Questions a petition still has to answer, and courses that nearly fit a range.
 //! Port of `DegreePetitionQuestions.swift`.
 
-use crate::degree_audit::{AuditStatus, CourseUse, DegreeAudit};
+use crate::degree_audit::{last_replacement, rule_title_key, AuditStatus, CourseUse, DegreeAudit};
 use crate::model::*;
 use crate::CourseEquivalences;
 use uuid::Uuid;
@@ -90,16 +90,16 @@ impl ProgramRequirements {
                 return Some(rule);
             }
         }
-        let name = name?.to_ascii_lowercase();
+        let name = rule_title_key(name?);
         let matches: Vec<&RequirementRule> = self
             .all_rules()
             .into_iter()
             .filter(|rule| {
                 self.degree_short_name(&rule.id)
-                    .is_some_and(|text| text.to_ascii_lowercase() == name)
+                    .is_some_and(|text| rule_title_key(&text) == name)
                     || self
                         .title_of_rule(&rule.id)
-                        .is_some_and(|text| text.to_ascii_lowercase() == name)
+                        .is_some_and(|text| rule_title_key(&text) == name)
             })
             .collect();
         if matches.len() == 1 {
@@ -253,7 +253,7 @@ impl DegreePetitionQuestion {
         }
         let gained = self.satisfied_without_minimum - self.satisfied;
         let effect = if self.satisfied_without_minimum >= self.total {
-            "every requirement is met".to_string()
+            "every checked requirement is met".to_string()
         } else if gained == 1 {
             "1 more requirement is met".into()
         } else {
@@ -291,7 +291,7 @@ pub fn questions(
     let candidates: Vec<&RequirementSubstitution> = plan
         .substitutions
         .iter()
-        .filter(|item| is_unanswered(item, requirements))
+        .filter(|item| pending_replacement(item).is_some())
         .collect();
     if candidates.is_empty() {
         return vec![];
@@ -322,28 +322,25 @@ pub fn question_about(
     equivalences: &CourseEquivalences,
     audit: &DegreeAudit,
 ) -> Option<DegreePetitionQuestion> {
-    let rule_id = audit
-        .placements
-        .get(&substitution.id)
-        .cloned()
-        .unwrap_or_else(|| substitution.rule_id.clone());
-    if !is_unanswered(substitution, requirements) {
+    let replacement = pending_replacement(substitution)?;
+    let rule_id = audit.placements.get(&substitution.id)?;
+    let result = audit.result_for(rule_id)?;
+    // The audit already resolved the source by ID or by title in the active sections.
+    // Only the effective replacement can ask about its original minimum.
+    if last_replacement(&result.substitutions)?.0.id != substitution.id {
         return None;
     }
-    let SubstitutionChange::Replace(replacement) = &substitution.change else {
+    let RuleKind::Choose { ranges, .. } = result.effective_kind.as_ref()? else {
         return None;
     };
-    audit.result_for(&rule_id)?;
+    if !ranges.iter().any(|range| range.lowest > 0) {
+        return None;
+    }
     let mut relaxed = plan.clone();
     relaxed.set_course_numbers(Some(CourseNumberLimit::AnyNumber), substitution.id);
     let without = DegreeAudit::run(&relaxed, requirements, equivalences, &audit.attributes);
-    let ranges: Vec<CourseRange> = replacement
-        .like_ranges(requirements)
-        .into_iter()
-        .cloned()
-        .collect();
     let newly = without
-        .result_for(&rule_id)
+        .result_for(rule_id)
         .map(|result| {
             result
                 .used
@@ -370,10 +367,10 @@ pub fn question_about(
         substitution: substitution.clone(),
         rule_id: rule_id.clone(),
         rule_title: requirements
-            .title_of_rule(&rule_id)
+            .title_of_rule(rule_id)
             .unwrap_or_else(|| substitution.rule_title.clone()),
         like_title,
-        ranges,
+        ranges: ranges.clone(),
         courses: newly,
         satisfied: audit.satisfied_count(),
         satisfied_without_minimum: without.satisfied_count(),
@@ -381,14 +378,19 @@ pub fn question_about(
     })
 }
 
+fn pending_replacement(substitution: &RequirementSubstitution) -> Option<&RequirementReplacement> {
+    match &substitution.change {
+        SubstitutionChange::Replace(r) if r.course_numbers.is_none() => Some(r),
+        _ => None,
+    }
+}
+
+/// Catalog-wide check for callers without a plan. Use `questions` for a selected concentration.
 pub fn is_unanswered(
     substitution: &RequirementSubstitution,
     requirements: &ProgramRequirements,
 ) -> bool {
-    let SubstitutionChange::Replace(replacement) = &substitution.change else {
-        return false;
-    };
-    replacement.course_numbers.is_none() && replacement.asks_for_course_numbers(requirements)
+    pending_replacement(substitution).is_some_and(|r| r.asks_for_course_numbers(requirements))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -442,6 +444,7 @@ impl DegreeAudit {
 
 pub fn status_label(status: AuditStatus) -> &'static str {
     match status {
+        AuditStatus::Unknown => "Unknown",
         AuditStatus::Missing => "Missing",
         AuditStatus::Partial => "Partial",
         AuditStatus::Planned => "Planned",

@@ -589,12 +589,28 @@ impl<F: OfferingSource> OfferingRepository<F> {
 
 /// Catalogs used to describe when a course was offered.
 ///
-/// The open term comes first and wins if the same term is also bundled or cached.
+/// Keep one schedule per term. The open index includes any live updates, and a
+/// downloaded schedule on disk takes precedence over the bundled snapshot.
 /// Every shipped catalog is included, so a course placed in Spring 2027 is not
 /// described from the Fall 2026 snapshot alone.
 pub fn indexes_for_history(selected: &CatalogIndex) -> Vec<CatalogIndex> {
+    let bundled = crate::archive::bundled_catalog_paths()
+        .into_iter()
+        .filter_map(|path| {
+            let mut catalog = crate::archive::read(&path).ok()?;
+            catalog.recompute_postreqs();
+            Some(CatalogIndex::build(catalog))
+        });
+    merge_indexes(selected, crate::catalog::indexes_on_disk(), bundled)
+}
+
+fn merge_indexes(
+    selected: &CatalogIndex,
+    cached: Vec<CatalogIndex>,
+    bundled: impl IntoIterator<Item = CatalogIndex>,
+) -> Vec<CatalogIndex> {
     let mut indexes = vec![selected.clone()];
-    for extra in bundled_and_cached_indexes() {
+    for extra in cached.into_iter().chain(bundled) {
         if indexes
             .iter()
             .any(|have| have.catalog.term.code == extra.catalog.term.code)
@@ -603,19 +619,6 @@ pub fn indexes_for_history(selected: &CatalogIndex) -> Vec<CatalogIndex> {
         }
         indexes.push(extra);
     }
-    indexes
-}
-
-fn bundled_and_cached_indexes() -> Vec<CatalogIndex> {
-    let mut indexes = Vec::new();
-    for path in crate::archive::bundled_catalog_paths() {
-        let Ok(mut catalog) = crate::archive::read(&path) else {
-            continue;
-        };
-        catalog.recompute_postreqs();
-        indexes.push(CatalogIndex::build(catalog));
-    }
-    indexes.extend(crate::catalog::indexes_on_disk());
     indexes
 }
 
@@ -653,6 +656,55 @@ mod history_indexes {
         );
         repo.history(std::slice::from_ref(key), indexes)
             .summary(key)
+    }
+
+    #[test]
+    fn attributes_prefer_the_newest_cached_schedule_and_live_updates_on_ties() {
+        use crate::catalog::{apply_course_refresh, BannerSection};
+        use crate::nupath::{from_loaded, AttributeLookup};
+
+        let key = CourseKey::parse("CS 4535").unwrap();
+        let schedule = |term: &str, codes: &[&str]| {
+            CatalogIndex::build(serde_json::from_value(serde_json::json!({
+                "version": 1, "term": {"code": term, "bannerDescription": "Example"},
+                "courses": [{"subject": "CS", "number": "4535", "title": "Practicum", "attributes": codes}],
+                "sections": [{"crn": "1", "subject": "CS", "number": "4535", "attributes": codes}],
+                "subjects": [], "attributes": [], "campuses": []
+            })).unwrap())
+        };
+        let open = schedule("202710", &[]);
+        let cached = schedule("202740", &["NCEX"]);
+        let bundled = schedule("202730", &[]);
+        let indexes = merge_indexes(&open, vec![cached.clone()], [bundled]);
+        let expected = Some(AttributeLookup::Found {
+            codes: HashSet::from(["NCEX".into()]),
+            term: "202740".into(),
+        });
+        assert_eq!(from_loaded(&key, &indexes), expected);
+
+        let stale = schedule("202740", &[]);
+        let indexes = merge_indexes(&open, vec![cached.clone()], [stale.clone()]);
+        assert_eq!(from_loaded(&key, &indexes), expected);
+        let mut live = cached.catalog.clone();
+        assert!(apply_course_refresh(
+            &mut live,
+            &key,
+            &[BannerSection {
+                course_reference_number: "1".into(),
+                subject: "CS".into(),
+                course_number: "4535".into(),
+                ..BannerSection::default()
+            }],
+            1.0
+        ));
+        let indexes = merge_indexes(&CatalogIndex::build(live), vec![cached], [stale]);
+        assert_eq!(
+            from_loaded(&key, &indexes),
+            Some(AttributeLookup::Found {
+                codes: HashSet::new(),
+                term: "202740".into(),
+            })
+        );
     }
 
     #[test]

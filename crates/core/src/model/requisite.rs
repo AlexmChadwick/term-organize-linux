@@ -180,10 +180,10 @@ impl<'de> Deserialize<'de> for Requisite {
                     match key.as_str() {
                         "s" => subject = Some(map.next_value()?),
                         "n" => number = Some(map.next_value()?),
-                        "test" => test = Some(map.next_value()?),
-                        "score" => score = Some(map.next_value()?),
-                        "and" => and = Some(map.next_value()?),
-                        "or" => or = Some(map.next_value()?),
+                        "test" => test = map.next_value()?,
+                        "score" => score = map.next_value()?,
+                        "and" => and = map.next_value()?,
+                        "or" => or = map.next_value()?,
                         _ => {
                             let _ = map.next_value::<de::IgnoredAny>()?;
                         }
@@ -205,5 +205,26 @@ impl<'de> Deserialize<'de> for Requisite {
             }
         }
         deserializer.deserialize_map(V)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_fields_preserve_nested_test_alternatives() {
+        let tree: Requisite = serde_json::from_str(
+            r#"{"and":[{"s":"CS","n":"1000","test":null},
+                {"and":null,"or":[{"s":"CS","n":"2000"},{"test":"Placement","score":null}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tree.summary(), "CS 1000 and (CS 2000 or Placement)");
+        let courses = tree.referenced_courses();
+        let first = [courses[0].clone()].into();
+        assert!(!tree.is_satisfied(&first, false));
+        assert!(tree.is_satisfied(&first, true));
+        assert!(!tree.is_satisfied(&Default::default(), true));
+        assert!(tree.is_satisfied(&courses.into_iter().collect(), false));
     }
 }

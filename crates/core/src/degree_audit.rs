@@ -8,7 +8,7 @@
 use crate::model::{
     apply_number_limit, CourseEquivalence, CourseKey, CourseNumberLimit, CourseOption, CourseRange,
     DegreePlan, DegreePlanCourse, ProgramRequirements, RequirementReplacement, RequirementRule,
-    RequirementSection, RuleKind, SubstitutionChange,
+    RequirementSection, RequirementSubstitution, RuleKind, SubstitutionChange,
 };
 use crate::nupath::{self, NuCourse};
 use crate::NuPath;
@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuditStatus {
+    Unknown = -1,
     Missing = 0,
     Partial = 1,
     Planned = 2,
@@ -173,6 +174,9 @@ impl NoteCheck {
 pub struct DegreeCourseAttributes {
     pub nupaths: HashMap<CourseKey, HashSet<NuPath>>,
     pub loading: HashSet<CourseKey>,
+    /// Lookups finished without an answer. An empty set in `nupaths` means
+    /// the course was offered and is known to carry no NUpath codes.
+    pub unresolved: HashSet<CourseKey>,
 }
 
 impl DegreeCourseAttributes {
@@ -180,7 +184,7 @@ impl DegreeCourseAttributes {
         Self::default()
     }
     pub fn is_empty(&self) -> bool {
-        self.nupaths.is_empty() && self.loading.is_empty()
+        self.nupaths.is_empty() && self.loading.is_empty() && self.unresolved.is_empty()
     }
 }
 
@@ -197,6 +201,8 @@ pub struct DegreeAudit {
     pub placements: HashMap<uuid::Uuid, String>,
     pub needs_concentration: bool,
     pub note_checks: Vec<NoteCheck>,
+    /// Failed or missing lookups that could resolve an excluded check.
+    pub retry_nupaths: HashSet<CourseKey>,
     pub attributes: DegreeCourseAttributes,
 }
 
@@ -353,10 +359,36 @@ fn english_list(items: &[String]) -> String {
     }
 }
 
+/// Swift compares canonically equivalent strings as equal after lowercasing.
+pub(crate) fn rule_title_key(title: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(&title.to_lowercase())
+        .into_owned()
+}
+
 #[derive(Clone, Debug)]
 enum Effective {
     Waived,
     Kind { kind: RuleKind, any_course: bool },
+}
+
+enum ReplacementSource<'a> {
+    Rule(&'a RuleKind),
+    GeneralElectives,
+    ExplicitCoursesOnly,
+    Unresolved,
+}
+
+pub(crate) fn last_replacement(
+    substitutions: &[RequirementSubstitution],
+) -> Option<(&RequirementSubstitution, &RequirementReplacement)> {
+    substitutions
+        .iter()
+        .rev()
+        .find_map(|sub| match &sub.change {
+            SubstitutionChange::Replace(replacement) => Some((sub, replacement)),
+            _ => None,
+        })
 }
 
 #[derive(Clone)]
@@ -408,7 +440,7 @@ impl AuditEngine {
             .flatten()
             {
                 rules_by_name
-                    .entry(name.to_ascii_lowercase())
+                    .entry(rule_title_key(&name))
                     .or_default()
                     .insert(rule.id.clone());
             }
@@ -417,21 +449,17 @@ impl AuditEngine {
         let mut by_rule: HashMap<String, Vec<_>> = HashMap::new();
         let mut unplaced = vec![];
         for substitution in &plan.substitutions {
-            if ids.contains(&substitution.rule_id) {
+            let id = ids.get(&substitution.rule_id).or_else(|| {
+                rules_by_name
+                    .get(&rule_title_key(&substitution.rule_title))
+                    .filter(|ids| ids.len() == 1)
+                    .and_then(|ids| ids.iter().next())
+            });
+            if let Some(id) = id {
                 by_rule
-                    .entry(substitution.rule_id.clone())
+                    .entry(id.clone())
                     .or_default()
                     .push(substitution.clone());
-            } else if rules_by_name
-                .get(&substitution.rule_title.to_ascii_lowercase())
-                .is_some_and(|n| n.len() == 1)
-            {
-                let id = rules_by_name[&substitution.rule_title.to_ascii_lowercase()]
-                    .iter()
-                    .next()
-                    .unwrap()
-                    .clone();
-                by_rule.entry(id).or_default().push(substitution.clone());
             } else {
                 unplaced.push(substitution.clone());
             }
@@ -476,44 +504,13 @@ impl AuditEngine {
                 crn: course.crn.clone(),
                 row_id: course.id,
             };
-            let earlier: Vec<CourseUse> = engine
-                .instances
-                .get(&key)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(|id| engine.pool.get(id).cloned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            // A row with no credit still folds into an earlier copy. Two rows that
-            // both have credit stay, including a warned repeat.
-            if use_.credits <= 0.0 || earlier.iter().any(|prior| prior.credits <= 0.0) {
-                if let Some(repeated) = earlier.iter().find(|prior| {
-                    if crate::planlogic::same_chosen_crn(use_.crn.as_deref(), prior.crn.as_deref())
-                    {
-                        return true;
-                    }
-                    if crate::planlogic::distinct_chosen_crns(
-                        use_.crn.as_deref(),
-                        prior.crn.as_deref(),
-                    ) {
-                        return false;
-                    }
-                    !counts_separately(&use_.title, use_.credits, &prior.title, prior.credits)
-                }) {
-                    let better = if repeated.is_completed() == use_.is_completed() {
-                        use_.credits > repeated.credits
-                    } else {
-                        use_.is_completed()
-                    };
-                    if better {
-                        use_.instance = repeated.instance;
-                        engine.pool.insert(use_.id(), use_);
-                    }
-                    return;
-                }
+            // Keep the first zero-credit row for co-op notes, but never let it
+            // replace a later attempt with credit or absorb that attempt's row ID.
+            let instance = engine.instances.get(&key).map_or(0, Vec::len);
+            if course.credits <= 0.0 && instance > 0 {
+                return;
             }
-            use_.instance = earlier.len() as i32;
+            use_.instance = instance as i32;
             let id = use_.id();
             engine.instances.entry(key).or_default().push(id.clone());
             engine.pool.insert(id, use_);
@@ -678,6 +675,20 @@ impl AuditEngine {
                 placements.insert(sub.id, rule_id.clone());
             }
         }
+        let note_checks = self.note_checks();
+        let retry_nupaths = if !self.attributes.unresolved.is_empty()
+            && note_checks.iter().any(|check| {
+                !check.counts && matches!(check.kind, NoteKind::Nupath | NoteKind::Coop)
+            }) {
+            self.pool
+                .values()
+                .filter(|course| course.credits > 0.0 && self.nupaths_of(course).is_none())
+                .flat_map(|course| self.equivalences.group_of(&course.key))
+                .filter(|key| self.attributes.unresolved.contains(key))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         DegreeAudit {
             requirements: self.requirements.clone(),
             sections: results,
@@ -697,7 +708,8 @@ impl AuditEngine {
             unmatched_substitutions: self.unmatched.clone(),
             placements,
             needs_concentration: self.concentrations_nonempty && !concentration_chosen,
-            note_checks: self.note_checks(),
+            note_checks,
+            retry_nupaths,
             attributes: self.attributes.clone(),
         }
     }
@@ -715,12 +727,14 @@ impl AuditEngine {
                 .any(|s| matches!(s.change, SubstitutionChange::Waive))
             {
                 self.effective.insert(rule.id.clone(), Effective::Waived);
-            } else if let Some(replacement) = subs.iter().rev().find_map(|s| match &s.change {
-                SubstitutionChange::Replace(r) => Some(r.clone()),
-                _ => None,
-            }) {
-                self.effective
-                    .insert(rule.id.clone(), self.replacement_kind(&replacement));
+            } else if let Some((sub, replacement)) = last_replacement(&subs) {
+                let source = self.replacement_source(replacement);
+                let unresolved = matches!(source, ReplacementSource::Unresolved);
+                let kind = Self::replacement_kind(replacement, source);
+                if unresolved {
+                    self.unmatched.push(sub.clone());
+                }
+                self.effective.insert(rule.id.clone(), kind);
             } else {
                 self.effective.insert(
                     rule.id.clone(),
@@ -742,13 +756,45 @@ impl AuditEngine {
                 }
                 RuleKind::GeneralElectives { .. } => vec![],
             };
-            for key in listed {
+            for key in listed.into_iter().collect::<HashSet<_>>() {
                 *self.demand.entry(key).or_default() += 1;
             }
         }
     }
 
-    fn replacement_kind(&self, replacement: &RequirementReplacement) -> Effective {
+    fn replacement_source(&self, replacement: &RequirementReplacement) -> ReplacementSource<'_> {
+        if let Some(rule) = replacement
+            .like_rule_id
+            .as_deref()
+            .and_then(|id| self.requirements.rule(id))
+        {
+            return ReplacementSource::Rule(&rule.kind);
+        }
+        let Some(title) = replacement.like_rule_title.as_deref().map(rule_title_key) else {
+            return if replacement.like_rule_id.is_none() {
+                ReplacementSource::ExplicitCoursesOnly
+            } else {
+                ReplacementSource::Unresolved
+            };
+        };
+        match self.rules_by_name.get(&title) {
+            Some(ids) if ids.len() == 1 => ids
+                .iter()
+                .next()
+                .and_then(|id| self.requirements.rule(id))
+                .map_or(ReplacementSource::Unresolved, |rule| {
+                    ReplacementSource::Rule(&rule.kind)
+                }),
+            // A legacy generic label can stand alone. A collision is never generic.
+            None if title == "general electives" => ReplacementSource::GeneralElectives,
+            _ => ReplacementSource::Unresolved,
+        }
+    }
+
+    fn replacement_kind(
+        replacement: &RequirementReplacement,
+        source: ReplacementSource<'_>,
+    ) -> Effective {
         let mut options: Vec<CourseOption> = replacement
             .courses
             .iter()
@@ -758,47 +804,24 @@ impl AuditEngine {
             .collect();
         let mut ranges = vec![];
         let mut any_course = false;
-        let named = replacement
-            .like_rule_title
-            .as_ref()
-            .and_then(|t| self.rules_by_name.get(&t.to_ascii_lowercase()))
-            .filter(|s| s.len() == 1)
-            .and_then(|s| s.iter().next().cloned());
-        let like_by_id = replacement
-            .like_rule_id
-            .as_ref()
-            .and_then(|id| self.requirements.rule(id).cloned());
-        if like_by_id.is_none()
-            && named.is_none()
-            && replacement
-                .like_rule_title
-                .as_ref()
-                .is_some_and(|t| t.to_ascii_lowercase().starts_with("general electives"))
-        {
-            any_course = true;
-        }
-        if let Some(like) = like_by_id.or_else(|| {
-            named
-                .as_ref()
-                .and_then(|id| self.requirements.rule(id).cloned())
-        }) {
-            match like.kind {
-                RuleKind::Required(option) => options.insert(0, option),
-                RuleKind::Choose {
-                    options: like_options,
-                    ranges: like_ranges,
-                    ..
-                } => {
-                    let mut combined = like_options;
-                    combined.extend(options);
-                    options = combined;
-                    ranges = like_ranges
-                        .iter()
-                        .map(|r| apply_number_limit(r, replacement.course_numbers.as_ref()))
-                        .collect();
-                }
-                RuleKind::GeneralElectives { .. } => any_course = true,
+        match source {
+            ReplacementSource::Rule(RuleKind::Required(option)) => {
+                options.insert(0, option.clone())
             }
+            ReplacementSource::Rule(RuleKind::Choose {
+                options: like_options,
+                ranges: like_ranges,
+                ..
+            }) => {
+                options.splice(..0, like_options.iter().cloned());
+                ranges = like_ranges
+                    .iter()
+                    .map(|r| apply_number_limit(r, replacement.course_numbers.as_ref()))
+                    .collect();
+            }
+            ReplacementSource::Rule(RuleKind::GeneralElectives { .. })
+            | ReplacementSource::GeneralElectives => any_course = true,
+            ReplacementSource::ExplicitCoursesOnly | ReplacementSource::Unresolved => {}
         }
         let count = replacement.count.or(if replacement.hours.is_none() {
             Some(1)
@@ -1122,7 +1145,7 @@ impl AuditEngine {
         else {
             return None;
         };
-        if count.is_none() && use_.credits <= 0.0 {
+        if use_.credits <= 0.0 {
             return None;
         }
         let counted: HashSet<CourseKey> = self
@@ -1146,7 +1169,7 @@ impl AuditEngine {
                 }
             }
         }
-        if use_.credits <= 0.0 || (count.is_some() && use_.credits < 2.0) {
+        if count.is_some() && use_.credits < 2.0 {
             return None;
         }
         if *any_course {
@@ -1285,7 +1308,7 @@ impl AuditEngine {
 
     fn row_use(&self, row: Uuid) -> Option<String> {
         self.pool.iter().find_map(|(id, use_)| {
-            if use_.row_id == row && self.available.contains(id) {
+            if use_.row_id == row && use_.credits > 0.0 && self.available.contains(id) {
                 Some(id.clone())
             } else {
                 None
@@ -1294,7 +1317,9 @@ impl AuditEngine {
     }
 
     fn stand_in(&self, required: &CourseKey, claimed: &HashSet<String>) -> Option<String> {
-        let free = |id: &String| self.available.contains(id) && !claimed.contains(id);
+        let free = |id: &String| {
+            self.available.contains(id) && !claimed.contains(id) && self.pool[id].credits > 0.0
+        };
         if let Some(own) = self
             .instances
             .get(required)
@@ -1631,14 +1656,20 @@ impl AuditEngine {
         };
         if coops.is_empty() {
             if let Some(path) = nupath::satisfied_through_coop(note) {
-                let mut courses: Vec<CourseUse> = self
+                let mut unknown = false;
+                let substitute = self
                     .pool
                     .values()
-                    .filter(|u| self.nupaths_of(u).is_some_and(|p| p.contains(&path)))
-                    .cloned()
-                    .collect();
-                courses.sort_by_key(|u| (if u.is_completed() { 0 } else { 1 }, u.order));
-                if let Some(course) = courses.first() {
+                    .filter(|u| u.credits > 0.0)
+                    .filter(|u| match self.nupaths_of(u) {
+                        Some(paths) => paths.contains(&path),
+                        None => {
+                            unknown = true;
+                            false
+                        }
+                    })
+                    .min_by_key(|u| (!u.is_completed(), u.order));
+                if let Some(course) = substitute {
                     status = if course.is_completed() {
                         AuditStatus::Complete
                     } else {
@@ -1654,6 +1685,12 @@ impl AuditEngine {
                         course.key,
                         path.short()
                     );
+                } else if unknown && !self.attributes.is_empty() {
+                    status = AuditStatus::Unknown;
+                    detail = format!(
+                        "Missing NUpath data for a possible {} substitute",
+                        path.short()
+                    );
                 }
             }
         }
@@ -1664,7 +1701,7 @@ impl AuditEngine {
             status,
             detail,
             items: vec![],
-            counts: true,
+            counts: status != AuditStatus::Unknown,
         }
     }
 
@@ -1694,6 +1731,9 @@ impl AuditEngine {
         let mut courses = vec![];
         let mut unknown = vec![];
         for use_ in &uses {
+            if use_.credits <= 0.0 && !is_coop(use_) {
+                continue;
+            }
             match self.nupaths_of(use_) {
                 Some(paths) if !paths.is_empty() => courses.push(NuCourse {
                     id: use_.id(),
@@ -2305,7 +2345,10 @@ impl AuditEngine {
                 candidates.extend(engine.instances.get(&eq).cloned().unwrap_or_default());
             }
             for id in candidates {
-                if !free_set.contains(id.as_str()) || claimed.contains(&id) {
+                if !free_set.contains(id.as_str())
+                    || claimed.contains(&id)
+                    || engine.pool[&id].credits <= 0.0
+                {
                     continue;
                 }
                 current.push((key.clone(), id.clone()));
