@@ -166,12 +166,12 @@ fn refresh_remote_terms(shell: &Rc<RefCell<Shell>>) {
 }
 
 pub fn index_for_code(code: &str) -> Option<CatalogIndex> {
-    if let Some(mut catalog) = catalog::load_cached(code) {
-        catalog.recompute_postreqs();
-        return Some(CatalogIndex::build(catalog));
-    }
-    let path = archive::bundled_catalog_path_for(code)?;
-    let mut catalog = archive::read(&path).ok()?;
+    let mut catalog = catalog::load_cached(code).or_else(|| {
+        let path = archive::bundled_catalog_path_for(code)?;
+        archive::read(&path)
+            .ok()
+            .filter(|catalog| catalog.term.code == code)
+    })?;
     catalog.recompute_postreqs();
     Some(CatalogIndex::build(catalog))
 }
@@ -309,9 +309,7 @@ fn course_index<'a>(
     if active.catalog.term.code == term {
         Some(std::borrow::Cow::Borrowed(active))
     } else {
-        index_for_code(term)
-            .filter(|index| index.catalog.term.code == term)
-            .map(std::borrow::Cow::Owned)
+        index_for_code(term).map(std::borrow::Cow::Owned)
     }
 }
 
@@ -2855,6 +2853,70 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
 mod tests {
     use super::*;
 
+    fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut widgets = Vec::new();
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            widgets.extend(descendants(&widget));
+            widgets.push(widget);
+        }
+        widgets
+    }
+
+    fn watch_controls_name_the_course_term_and_crn(shell: &Rc<RefCell<Shell>>) {
+        let page = watch_page(shell);
+        let controls: Vec<_> = descendants(&page)
+            .into_iter()
+            .filter(|widget| {
+                widget.is::<gtk::CheckButton>()
+                    || widget
+                        .downcast_ref::<gtk::Button>()
+                        .is_some_and(|button| button.label().as_deref() == Some("Remove"))
+            })
+            .collect();
+        assert_eq!(controls.len(), 4);
+        for (row, term) in controls.chunks_exact(2).zip(["202710", "202730"]) {
+            for (control, action) in row.iter().zip(["Waitlist", "Remove"]) {
+                let expected =
+                    std::ffi::CString::new(format!("{action}, CS 3000, term {term}, CRN 1"))
+                        .unwrap();
+                // GTK's variadic test helper has no safe Rust wrapper. Label takes
+                // one string, live for the call. GTK owns no part of the input.
+                let mismatch: Option<glib::GString> = unsafe {
+                    glib::translate::from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
+                        control.upcast_ref::<gtk::Accessible>().as_ptr(),
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                        expected.as_ptr(),
+                    ))
+                };
+                assert_eq!(mismatch, None, "expected {expected:?}");
+            }
+        }
+    }
+
+    fn mismatched_watch_cache_leaves_the_schedule_alone(shell: &Rc<RefCell<Shell>>) {
+        let wrong = catalog::cache_path("209910");
+        std::fs::copy(catalog::cache_path("202710"), &wrong).unwrap();
+        let before = store::load();
+        let windows = shell.borrow().windows.borrow().len();
+        let plan = schedule_snapshot(shell).plan;
+        let watch = WatchItem {
+            term_code: "209910".into(),
+            ..WatchItem::seed(&crate::ui::watch_tests::index("209910", 1).catalog.sections[0])
+        };
+        open_watch(shell, &watch);
+        assert!(index_for_code("209910").is_none());
+        assert_eq!(shell.borrow().windows.borrow().len(), windows);
+        assert_eq!(
+            shell.borrow().state.borrow().index.catalog.term.code,
+            "202730"
+        );
+        assert_eq!(schedule_snapshot(shell).plan, plan);
+        assert_eq!(store::load(), before);
+        std::fs::remove_file(wrong).unwrap();
+    }
+
     #[test]
     fn course_windows_keep_their_term_through_refresh_and_close() {
         // GTK owns the process main context. Isolate it and the two test
@@ -2873,6 +2935,7 @@ mod tests {
                 .env("TERMORGANIZE_WINDOW_TEST", id)
                 .env("GDK_BACKEND", "x11")
                 .env("GSK_RENDERER", "cairo")
+                .env("GTK_A11Y", "test")
                 .status();
             if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                 eprintln!("Install xvfb to run the course window test");
@@ -2928,10 +2991,12 @@ mod tests {
                     ("202730|1".into(), counts[1])
                 ]
             );
+            watch_controls_name_the_course_term_and_crn(&shell);
             for watch in saved.watchlist {
                 remove_watch(&shell, &watch.id());
             }
         };
+        mismatched_watch_cache_leaves_the_schedule_alone(&shell);
         watch_both([1, 2]);
         install_course_refresh(&shell, b, &key, index(b, 3).catalog)
             .unwrap()

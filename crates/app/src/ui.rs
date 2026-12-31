@@ -3031,12 +3031,22 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         );
         text.append(&dim_label(&seats));
         row.append(&text);
+        let section = format!(
+            "{}, term {}, CRN {}",
+            watch.course_key, watch.term_code, watch.crn
+        );
         let toggle = gtk::CheckButton::with_label("Waitlist");
+        toggle.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Waitlist, {section}"
+        ))]);
         toggle.set_active(watch.notify_on_waitlist);
         let shell_t = shell.clone();
         let toggle_id = id.clone();
         toggle.connect_toggled(move |b| set_waitlist(&shell_t, &toggle_id, b.is_active()));
         let remove = gtk::Button::with_label("Remove");
+        remove.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Remove, {section}"
+        ))]);
         let shell_r = shell.clone();
         let remove_id = id.clone();
         remove.connect_clicked(move |_| remove_watch(&shell_r, &remove_id));

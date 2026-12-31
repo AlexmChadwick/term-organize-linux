@@ -693,7 +693,9 @@ pub fn save_cached(catalog: &TermCatalog) -> Result<(), String> {
 }
 
 pub fn load_cached(term_code: &str) -> Option<TermCatalog> {
-    archive::read(&cache_path(term_code)).ok()
+    archive::read(&cache_path(term_code))
+        .ok()
+        .filter(|catalog| catalog.term.code == term_code)
 }
 
 pub fn cached_catalogs() -> Vec<TermCatalog> {
