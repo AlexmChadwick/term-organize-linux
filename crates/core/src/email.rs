@@ -127,6 +127,11 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
             out.push_str(address);
         } else {
             changed = true;
+            // Trim only when the removed address touched the punctuation.
+            // Trimming elsewhere could join fragments like "x@neu .edu".
+            if text[end..].starts_with([',', '.', ';', ':']) {
+                out.truncate(out.trim_end_matches(' ').len());
+            }
             if let Some(domain) = domain_of(address) {
                 *scan.removed_by_domain.entry(domain).or_default() += 1;
             }
@@ -135,10 +140,15 @@ fn redact_text(text: &str, scan: &mut AddressRedaction) -> String {
     }
     out.push_str(&text[last..]);
     if changed {
-        tidy_gap(&out)
-    } else {
-        text.to_string()
+        // Keep a single space between words for the next plan name check.
+        let mut space = false;
+        out.retain(|ch| {
+            let duplicate = space && ch == ' ';
+            space = ch == ' ';
+            !duplicate
+        });
     }
+    out
 }
 
 fn note(scan: &mut AddressRedaction, address: &str) {
@@ -158,26 +168,6 @@ fn domain_of(address: &str) -> Option<String> {
     } else {
         Some(domain.to_ascii_lowercase())
     }
-}
-
-fn tidy_gap(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for ch in text.chars() {
-        if ch == ' ' {
-            if !space {
-                out.push(' ');
-            }
-            space = true;
-            continue;
-        }
-        if matches!(ch, ',' | '.' | ';' | ':') && out.ends_with(' ') {
-            out.pop();
-        }
-        space = false;
-        out.push(ch);
-    }
-    out
 }
 
 // Recognize lookalike separators when finding text to remove. Only the

@@ -17,7 +17,7 @@ SHARED CONTRACT
 
 `term-organize-mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io) server. It speaks JSON-RPC 2.0 over stdin and stdout, protocol version `2025-06-18`, one JSON object per line. It does not use Content-Length framing. It reads the bundled Fall 2026 (`202710`) and Spring 2027 (`202730`) catalogs only. It can also read and update degree plans in the same `user.json` the Term Organize app loads.
 
-The server does not use the network, does not log in, and does not return the stored student name or student ID fields. Those fields can sit in the file after a PDF import. They stay there for the app. The paragraphs below cover copies of those values in other text.
+The server does not use the network, does not log in, and does not return the stored student name or student ID fields. Those fields can sit in the file after a PDF import. They stay there for the app.
 
 Instructor addresses pass through the app's filter (`crates/core/src/email.rs`). Only the exact domains `northeastern.edu` and `neu.edu` qualify, regardless of ASCII case. Multiple qualifying addresses share one space-separated field. If none qualify, the field is omitted. The server also filters addresses in free text before creating the two copies of each tool result. It removes addresses with a quoted local part, such as `"test alias"@example.org`, even on an allowed domain.
 
@@ -121,11 +121,11 @@ No parameters.
 
 Newest term first.
 
-Use a season with a four-digit year or a six-digit Banner code. A different college's code cannot select a bundled catalog that happens to share its season and year.
-
 ### search_courses
 
 `term` (name or Banner code), optional `query`, `subject`, `number`, `attribute`, `limit` (default 25, at most 100), `no_prerequisites`, `no_corequisites`, and `level`.
+
+Use a season with a four-digit year or a six-digit Banner code. A different college's code cannot select a bundled catalog that happens to share its season and year.
 
 `no_prerequisites` and `no_corequisites` default to false. When one is true, a course is kept only when its details were loaded and that requisite was omitted. A course whose details were not loaded is unknown, so it stays out. An empty requisite group counts as none once the details are loaded.
 
