@@ -532,34 +532,41 @@ pub fn keep_one_primary(data: &mut UserData) {
     }
 }
 
-pub fn export_json(data: &UserData, include_student: bool) -> String {
+/// Both manual exports and folder sync use this copy. Device paths and
+/// student fields from older local plans stay in the local file.
+pub fn export_json(data: &UserData) -> String {
     let mut copy = data.clone();
-    if !include_student {
-        for plan in &mut copy.degree_plans {
-            plan.student_name = None;
-            plan.student_id = None;
-        }
+    copy.preferences.folder_sync_path = None;
+    copy.preferences.folder_sync_enabled = false;
+    for plan in &mut copy.degree_plans {
+        crate::sync::strip_device_fields(plan);
     }
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn import_json(text: &str) -> UserData {
+fn import_json(text: &str) -> UserData {
     let mut data = UserData::from_json_lossy(text);
     keep_one_primary(&mut data);
     data
 }
 
-/// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores `student_name`/`student_id` from the local plan with the same id.
-pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let mut data = import_json(text);
+/// Import a shared or manually selected file. Older exports could include
+/// private fields and another computer's folder settings.
+pub fn import_folder_json(text: &str, local: &UserData) -> Result<UserData, String> {
+    let mut data = parse_user_text(text)?;
+    data.preferences.folder_sync_enabled = local.preferences.folder_sync_enabled;
+    data.preferences
+        .folder_sync_path
+        .clone_from(&local.preferences.folder_sync_path);
     for plan in &mut data.degree_plans {
+        crate::sync::strip_device_fields(plan);
         if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
-            plan.student_name = mine.student_name.clone().or(plan.student_name.take());
-            plan.student_id = mine.student_id.clone().or(plan.student_id.take());
+            plan.student_name.clone_from(&mine.student_name);
+            plan.student_id.clone_from(&mine.student_id);
+            plan.imported_from.clone_from(&mine.imported_from);
         }
     }
-    data
+    Ok(data)
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -668,8 +675,8 @@ mod tests {
         };
         let mut shared = local.clone();
         shared.degree_plans.push(folder_only.clone());
-        let folder = export_json(&shared, false);
-        let imported = import_folder_json(&folder, &local);
+        let folder = export_json(&shared);
+        let imported = import_folder_json(&folder, &local).unwrap();
         let find = |id: &uuid::Uuid| {
             imported
                 .degree_plans
@@ -686,27 +693,34 @@ mod tests {
     }
 
     #[test]
-    fn folder_import_keeps_folder_student_info_when_local_has_none() {
-        let mut plan = student_plan("Plan", Some(("Folder", "F-1")));
-        let folder = export_json(
-            &UserData {
-                degree_plans: vec![plan.clone()],
-                ..UserData::default()
-            },
-            true,
-        );
-        plan.student_name = None;
-        plan.student_id = None;
-        let local = UserData {
-            degree_plans: vec![plan],
-            ..UserData::default()
-        };
-        let imported = import_folder_json(&folder, &local);
+    fn importing_an_older_export_cannot_replace_device_settings_or_add_student_fields() {
+        let mut local = UserData::default();
+        local.preferences.folder_sync_path = Some("LOCAL_FOLDER".into());
+        let mut other = UserData::default();
+        other.preferences.folder_sync_enabled = true;
+        other.preferences.folder_sync_path = Some("FOREIGN_FOLDER".into());
+        other
+            .degree_plans
+            .push(student_plan("Plan", Some(("NAME_SENTINEL", "ID_SENTINEL"))));
+        other.degree_plans[0].imported_from = Some("SOURCE_SENTINEL".into());
+        for record in crate::sync::export_snapshot(&other) {
+            let json = record.payload.to_string();
+            assert!(!json.contains("FOREIGN_FOLDER"));
+            assert!(!json.contains("SENTINEL"));
+        }
+        assert!(import_folder_json(r#"{"plans":[{"id":"broken"}]}"#, &local).is_err());
+        let old = serde_json::to_string(&other).unwrap();
+        let imported = import_folder_json(&old, &local).unwrap();
         assert_eq!(
-            imported.degree_plans[0].student_name.as_deref(),
-            Some("Folder")
+            imported.preferences.folder_sync_path,
+            local.preferences.folder_sync_path
         );
-        assert_eq!(imported.degree_plans[0].student_id.as_deref(), Some("F-1"));
+        assert!(!imported.preferences.folder_sync_enabled);
+        let plan = &imported.degree_plans[0];
+        assert_eq!(plan.name, "Plan");
+        assert_eq!(plan.student_name, None);
+        assert_eq!(plan.student_id, None);
+        assert_eq!(plan.imported_from, None);
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {

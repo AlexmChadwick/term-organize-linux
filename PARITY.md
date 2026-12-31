@@ -70,7 +70,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `DegreeAudit.swift` greedy fill, substitutions, petitions, waivers, rebalance, NUpath, minimums | `degree_audit.rs` and `nupath.rs`. Petition questions (`petition.rs`) are a section on the degree plan: same-as-requirement, any number, or a different minimum, plus near misses | ported |
 | Equivalences, renumbered courses, title match | `equivalences.rs` groups, `titles_alike`, `cross_list_equivalent`. Degree Plans asks “Does CS 2510 count as CS 2100?” for a plan course the term does not list (`suggestions.rs`). Yes declares an equivalence. No is remembered in `dismissed-equivalences.txt` | ported |
 | Older-term offering history and catalog entries | `offering.rs` and `course_info.rs`. Degree Plans → Check older terms asks Banner, caches the answers, shows offering summaries, and suggests semester moves (`reorder.rs`) | ported |
-| Student name and ID | Kept only when present in an import. Left out of exports and folder sync unless Settings includes them | ported |
+| Student name and ID | Skipped on import and omitted from exports and folder sync | differs |
 
 ## Seats, rooms, professors, Up Next
 
@@ -89,8 +89,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | --- | --- | --- |
 | `termorganize://` and `neuclasssearch://` | `links.rs`, opened from the command line and the `.desktop` MimeType | ported |
 | PDF Open With | `MimeType=application/pdf` and a path argument | ported |
-| User data JSON, export and import | `store.rs`. Export omits the student unless the setting is on | ported |
-| iCloud / CloudKit merge | `sync.rs` last-write-wins folder sync. Device-only fields (color scheme, seat interval) stay local. No CloudKit | substituted |
+| User data JSON, export and import | `store.rs`. Import retains the local sync folder. Export omits the sync path and source PDF filename | ported |
+| iCloud / CloudKit merge | Desktop saves write a folder copy when enabled. Launch reads a newer copy and retains the local color scheme, seat interval and folder settings. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
 | Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |
 

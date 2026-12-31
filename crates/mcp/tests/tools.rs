@@ -529,7 +529,8 @@ fn a_plan_file_that_cannot_be_read_is_a_storage_error() {
     fs::write(&path, b"{not json").unwrap();
     let error = tools::list_plans(&dir).unwrap_err();
     assert_eq!(error.error, "storage_error");
-    assert!(error.message.contains(path.to_str().unwrap()));
+    assert!(error.message.contains("user.json"));
+    assert!(!error.message.contains(dir.to_str().unwrap()));
     assert!(error.message.contains("malformed JSON"));
     assert!(!error.message.is_empty());
     assert_eq!(fs::read(&path).unwrap(), b"{not json");
@@ -545,6 +546,7 @@ fn a_plan_file_that_cannot_be_read_is_a_storage_error() {
     .unwrap_err();
     assert_eq!(newer.error, "storage_error");
     assert!(newer.message.contains("unknown newer version"));
+    assert!(!newer.message.contains(dir.to_str().unwrap()));
     assert_eq!(
         fs::read(&path).unwrap(),
         br#"{"version": 9, "degreePlans": []}"#

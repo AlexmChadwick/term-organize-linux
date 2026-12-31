@@ -360,9 +360,6 @@ pub struct AppPreferences {
     /// `default`, `light`, or `dark`. Missing means follow the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<String>,
-    /// Student name and ID stay out of exports unless this is on.
-    #[serde(default)]
-    pub include_student_in_export: bool,
 }
 
 fn hour8() -> i32 {
@@ -390,7 +387,6 @@ impl Default for AppPreferences {
             folder_sync_enabled: false,
             folder_sync_path: None,
             color_scheme: None,
-            include_student_in_export: false,
         }
     }
 }

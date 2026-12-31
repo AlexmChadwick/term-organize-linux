@@ -4000,9 +4000,8 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let Some(plan) = state.data.degree_plans.iter().find(|p| p.id == id) else {
             return;
         };
-        let include = state.data.preferences.include_student_in_export;
         (
-            degree_format::pdf(plan, degree_format::now_unix(), include),
+            degree_format::pdf(plan, degree_format::now_unix()),
             format!("{}.pdf", plan.name),
         )
     };
@@ -4013,10 +4012,7 @@ fn export_user(shell: &Rc<RefCell<Shell>>) {
     let text = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        store::export_json(
-            &state.data,
-            state.data.preferences.include_student_in_export,
-        )
+        store::export_json(&state.data)
     };
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
@@ -4300,8 +4296,7 @@ fn import_pdf(path: &std::path::Path) -> Result<DegreePlan, String> {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let name = path.file_name().and_then(|s| s.to_str());
-    degree_format::parse(&text, name)
+    degree_format::parse(&text, None)
         .map(|r| r.plan)
         .map_err(|e| e.to_string())
 }
@@ -4615,29 +4610,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
-    let include = adw::SwitchRow::new();
-    include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
-    include.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .include_student_in_export,
-    );
-    include.connect_active_notify({
-        let shell = shell.clone();
-        move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.include_student_in_export = row.is_active();
-            persist(&mut state);
-        }
-    });
-    data_group.add(&include);
+    data_group.set_description(Some("Folder sync copies your data to a folder you choose. On launch the app reads the folder copy if it is newer."));
     let sync_on = adw::SwitchRow::new();
     sync_on.set_title("Sync with a folder");
     sync_on.set_active(
@@ -4771,7 +4744,14 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
-        let imported = store::import_json(&text);
+        let imported = store::import_folder_json(&text, &shell.borrow().state.borrow().data);
+        let imported = match imported {
+            Ok(data) => data,
+            Err(error) => {
+                toast(&shell, &format!("Could not import data ({error})"));
+                return;
+            }
+        };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
@@ -5040,7 +5020,7 @@ fn sync_folder(data: &UserData) {
         if let Some(dir) = &data.preferences.folder_sync_path {
             let dir = PathBuf::from(dir);
             let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(data, false);
+            let text = store::export_json(data);
             let _ = std::fs::write(dir.join("user.json"), text);
         }
     }
@@ -5134,14 +5114,14 @@ fn pull_folder(data: &mut UserData) {
     let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
     if store::should_pull_folder(remote_time, local_time) {
         if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
+            let Ok(imported) = store::import_folder_json(&text, data) else {
+                return;
+            };
             let scheme = data.preferences.color_scheme.clone();
             let minutes = data.preferences.seat_check_minutes;
             *data = imported;
             data.preferences.color_scheme = scheme;
             data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
         }
     }
 }
@@ -5756,11 +5736,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
                 .degree
                 .and_then(|id| state.data.degree_plans.iter().find(|p| p.id == id))
             {
-                lines.push(degree_format::text(
-                    plan,
-                    degree_format::now_unix(),
-                    state.data.preferences.include_student_in_export,
-                ));
+                lines.push(degree_format::text(plan, degree_format::now_unix()));
             }
         }
         _ => {
@@ -6035,7 +6011,8 @@ mod watch_tests {
         assert!(!dir.join("user.json.bak").exists());
 
         desktop.data =
-            store::import_folder_json(&fs::read_to_string(&remote).unwrap(), &desktop.data);
+            store::import_folder_json(&fs::read_to_string(&remote).unwrap(), &desktop.data)
+                .unwrap();
         // A missing section in the same response is a valid observation.
         let mixed = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![omitted(&requested[0])]));
         assert_eq!(mixed.errors.len(), 1);
@@ -6057,11 +6034,17 @@ mod watch_tests {
     #[test]
     fn failed_seat_write_keeps_the_baseline_flags_and_folder_until_retry() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let folder = dir.join("sync");
+        let folder = dir.join("private-sync-sentinel");
         let index = index("202710", 0);
         let mut data = UserData::default();
         data.preferences.folder_sync_enabled = true;
         data.preferences.folder_sync_path = Some(folder.display().to_string());
+        data.add_degree_plan(DegreePlan {
+            student_name: Some("NAME_SENTINEL".into()),
+            student_id: Some("ID_SENTINEL".into()),
+            imported_from: Some("SOURCE_SENTINEL.pdf".into()),
+            ..DegreePlan::default()
+        });
         let first = WatchItem {
             term_code: "202710".into(),
             is_missing: true,
@@ -6108,6 +6091,26 @@ mod watch_tests {
             store::load_user_checked(&folder).unwrap().watchlist,
             saved.watchlist
         );
+        let shared = std::fs::read_to_string(folder.join("user.json")).unwrap();
+        for sentinel in [
+            "private-sync-sentinel",
+            "NAME_SENTINEL",
+            "ID_SENTINEL",
+            "SOURCE_SENTINEL",
+        ] {
+            assert!(!shared.contains(sentinel));
+        }
+        let json: serde_json::Value = serde_json::from_str(&shared).unwrap();
+        assert!(json["preferences"].get("folderSyncPath").is_none());
+        let plan = &json["degreePlans"][0];
+        assert!(plan.get("studentName").is_none());
+        assert!(plan.get("studentId").is_none());
+        assert!(plan.get("importedFrom").is_none());
+        assert_eq!(
+            saved.preferences.folder_sync_path,
+            original.preferences.folder_sync_path
+        );
+        assert_eq!(saved.degree_plans, original.degree_plans);
         let requested = saved.watchlist.clone();
         let mut restarted = initial_state(state.index, saved, stamp);
         assert!(commit_seat_check(&dir, &mut restarted, &requested, &result)
