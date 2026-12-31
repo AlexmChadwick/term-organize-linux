@@ -1284,12 +1284,13 @@ fn a_weekday_end_request_preserves_an_earlier_lunch_request() {
 
 #[test]
 fn a_range_after_a_weekday_band_still_creates_a_block() {
-    let draft = interpret("before 10 on Monday mornings 6-8pm").unwrap();
-    let p = draft.applied(&SchedulePreferences::default());
-    assert_eq!(p.blocked_times.len(), 1);
-    let block = &p.blocked_times[0];
-    assert_eq!(block.days, DaySet::MONDAY);
-    assert_eq!((block.start, block.end), (1080, 1200));
+    assert_block(
+        "before 10 on Monday mornings 6-8pm",
+        "Blocked time",
+        DaySet::MONDAY,
+        1080,
+        1200,
+    );
 }
 
 #[test]
@@ -1310,11 +1311,24 @@ fn cant_work_without_an_apostrophe_leaves_the_slot_open() {
 #[test]
 fn denied_work_before_the_weekday_leaves_the_slot_open() {
     assert_unchanged("I can't work 6-8pm on Tuesdays");
+    assert_unchanged("I can't work Tuesdays 6-8pm");
 }
 
 #[test]
 fn no_work_leaves_the_slot_open() {
     assert_unchanged("On Tuesdays I have no work 6-8pm");
+}
+
+#[test]
+fn denied_activities_after_scheduling_verbs_leave_the_slot_open() {
+    for text in [
+        "On Tuesdays I can't do my shift 6-8pm",
+        "On Tuesdays I can not attend practice 6-8pm",
+        "On Tuesdays I cannot make the club meeting 6-8pm",
+        "On Tuesdays I have no lab 6-8pm",
+    ] {
+        assert_unchanged(text);
+    }
 }
 
 #[test]
@@ -1346,6 +1360,23 @@ fn a_comma_can_join_limits_under_a_weekday_heading() {
 #[test]
 fn my_classes_can_continue_a_weekday_limit() {
     assert_unchanged("On Mondays, I start after 10 and my classes should be done by 5");
+}
+
+#[test]
+fn a_new_personal_request_ends_a_weekday_limit() {
+    let base = existing_survey();
+    let mut expected = base.clone();
+    expected.latest_end = Some(TimeLimit {
+        minutes: 1020,
+        strength: PreferenceStrength::Required,
+    });
+    for text in [
+        "No classes on Monday before 10 and I need to be done by 5",
+        "On Mondays, no classes before 10, I need to be done by 5",
+        "On Mondays, I start after 10 and my job means I must be done by 5",
+    ] {
+        assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
+    }
 }
 
 #[test]
@@ -1381,6 +1412,27 @@ fn at_can_introduce_an_exclusion_after_a_weekday() {
     );
 }
 
+#[test]
+fn unexpected_qualifiers_and_invalid_ranges_do_not_require_a_day_off() {
+    assert_block(
+        "No classes on Monday during the hours 6-8pm",
+        "Blocked time",
+        DaySet::MONDAY,
+        1080,
+        1200,
+    );
+    let base = existing_survey();
+    for text in [
+        "No classes on Monday morning (8-10:xx)",
+        "No classes on Monday at 8pm-6pm",
+        "No classes on Monday during the hours 6:xx-8pm",
+    ] {
+        assert_unchanged(text);
+        let draft = interpret(&format!("{text}, Fridays off")).unwrap();
+        assert_eq!(draft.applied(&base), base, "{text}");
+    }
+}
+
 fn assert_class_minimum(text: &str) {
     assert_unchanged(text);
     let base = existing_survey();
@@ -1403,4 +1455,7 @@ fn a_minimum_after_a_semicolon_does_not_cap_classes() {
 #[test]
 fn a_minimum_after_a_dash_does_not_cap_classes() {
     assert_class_minimum("3 classes a day \u{2013} at the very least");
+    assert_class_minimum("3 classes a day \u{2014} (at an absolute minimum)");
+    assert_class_minimum("3 classes a day \u{2212} at the very least");
+    assert_class_minimum("3 classes a day; (minimum)");
 }
