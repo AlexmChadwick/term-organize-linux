@@ -4989,8 +4989,7 @@ fn persist(state: &mut State) -> bool {
     }
 }
 
-const READ_ONLY_NOTICE: &str =
-    "Changes are blocked until user.json is repaired. Nothing was changed.";
+const READ_ONLY_NOTICE: &str = "Changes are blocked until user.json is repaired.";
 
 fn install_save_error_hook(shell: &Rc<RefCell<Shell>>) {
     let weak = Rc::downgrade(shell);
@@ -5918,6 +5917,47 @@ mod watch_tests {
         assert_eq!(state.data.watchlist[0].last_checked_at, Some(3.));
         assert!(!state.data.watchlist[0].is_missing);
         assert!(state.data.watchlist[1].is_missing);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_discarded_plan_blocks_desktop_and_timer_writes() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = dir.join("user.json");
+        let mut data = UserData::default();
+        data.create_plan("Fall", "202710");
+        data.add_degree_plan(DegreePlan::default());
+        data.watchlist.push(WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&index("202710", 0).catalog.sections[0])
+        });
+        store::save_user(&dir, &data).unwrap();
+        let (original, stamp) = store::load_stamped_checked(&dir).unwrap();
+        let requested = &original.watchlist;
+        let result = watchlist::fetch(requested, "", &[], |_, _| Ok(vec![]));
+        for field in ["plans", "degreePlans"] {
+            let mut file = serde_json::to_value(&original).unwrap();
+            let mut bad = file[field][0].clone();
+            bad["id"] = serde_json::json!("invalid-uuid");
+            file[field].as_array_mut().unwrap().push(bad);
+            let damaged = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &damaged).unwrap();
+
+            let (shown, _, error) = store::load_readable(&dir);
+            assert_eq!(shown, original);
+            assert!(error.unwrap().contains(field));
+            assert!(store::load_stamped_checked(&dir).is_err());
+            // Both callers may have read the good file before it was damaged.
+            let mut desktop = initial_state(index("202710", 0), original.clone(), stamp.clone());
+            assert!(commit_seat_check(&dir, &mut desktop, requested, &result).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            let (mut timer, mut baseline) = (original.clone(), stamp.clone());
+            assert!(result
+                .commit(&dir, requested, 2., &mut timer, &mut baseline)
+                .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            assert!(!dir.join("user.json.bak").exists());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

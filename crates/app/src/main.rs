@@ -117,7 +117,7 @@ fn seat_watch() -> i32 {
     let alerts = match result.commit(&dir, &watched, now, &mut data, &mut stamp) {
         Ok(alerts) => alerts,
         Err(error) => {
-            eprintln!("termorganize: could not save seat check ({error})");
+            eprintln!("termorganize: could not save seat check to user.json ({error})");
             return 1;
         }
     };

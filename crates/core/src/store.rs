@@ -156,41 +156,37 @@ pub fn load_user(dir: &Path) -> UserData {
 /// Read `user.json` for a plan tool.
 ///
 /// A missing file is an empty user. A file that exists but cannot be read,
-/// is not JSON, or has a newer `version` than this build understands is an
-/// error. Callers must not replace that file.
+/// is not JSON, has unsupported version information or drops plans or watches
+/// during decoding is an error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
     Ok(inspect(dir)?.checked()?.data.unwrap_or_default())
 }
 
-fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
+fn parse_user_text(text: &str) -> Result<UserData, String> {
     let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
+        .map_err(|error| format!("user.json is malformed JSON ({error})"))?;
     let Some(object) = value.as_object() else {
-        return Err(format!(
-            "{} is malformed JSON (expected an object)",
-            path.display()
-        ));
+        return Err("user.json is malformed JSON (expected an object)".into());
     };
     if let Some(version) = object.get("version") {
         let Some(version) = version.as_i64() else {
-            return Err(format!(
-                "{} is malformed JSON (version is not an integer)",
-                path.display()
-            ));
+            return Err("user.json is malformed JSON (version is not an integer)".into());
         };
         if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(format!(
-                "{} has unknown newer version {version}",
-                path.display()
-            ));
+            return Err(format!("user.json has unknown newer version {version}"));
         }
     }
     let mut data = UserData::from_json_lossy(text);
-    // Lossy decoding can silently drop invalid watches. Never treat a
-    // partially decoded list as the baseline for a write.
-    if let Some(watches) = object.get("watchlist") {
-        if watches.as_array().map(Vec::len) != Some(data.watchlist.len()) {
-            return Err(format!("{} has an invalid watchlist", path.display()));
+    // A partial list is useful for display but cannot be a baseline for writes.
+    for (field, decoded) in [
+        ("watchlist", data.watchlist.len()),
+        ("plans", data.plans.len()),
+        ("degreePlans", data.degree_plans.len()),
+    ] {
+        if let Some(records) = object.get(field) {
+            if records.as_array().map(Vec::len) != Some(decoded) {
+                return Err(format!("user.json has invalid {field}"));
+            }
         }
     }
     keep_one_primary(&mut data);
@@ -365,11 +361,11 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
                 parse_error: None,
             });
         }
-        Err(error) => return Err(format!("{} could not be read ({error})", path.display())),
+        Err(error) => return Err(format!("user.json could not be read ({error})")),
     };
     let parsed = std::str::from_utf8(&bytes)
-        .map_err(|error| format!("{} is not UTF-8 ({error})", path.display()))
-        .and_then(|text| parse_user_text(&path, text));
+        .map_err(|error| format!("user.json is not UTF-8 ({error})"))
+        .and_then(parse_user_text);
     let (data, parse_error) = match parsed {
         Ok(data) => (Some(data), None),
         Err(error) => (
