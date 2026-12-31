@@ -76,6 +76,8 @@ struct State {
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
     folder_sync: store::FolderSync,
+    sync_row: glib::WeakRef<adw::SwitchRow>,
+    sync_toast: glib::WeakRef<adw::Toast>,
     /// Carries notices out of `persist`, which has no window to report to.
     toasts: adw::ToastOverlay,
 }
@@ -279,6 +281,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         missing_watch: HashSet::new(),
         stamp,
         folder_sync,
+        sync_row: glib::WeakRef::new(),
+        sync_toast: glib::WeakRef::new(),
         toasts: adw::ToastOverlay::new(),
     }));
     load_saved_requirements(&state);
@@ -453,9 +457,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.set_default_size(1440, 900);
     }
     window.present();
-    if let Some(error) = folder_error {
-        toast.add_toast(folder_paused_toast(&error));
-    }
+    update_folder_notice(&shell.borrow().state.borrow(), folder_error.as_deref());
     if smoke {
         let app = app.clone();
         let window = window.clone();
@@ -4541,15 +4543,14 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let sync_on = adw::SwitchRow::new();
     sync_on.set_widget_name("folder-sync");
     sync_on.set_title("Sync with a folder");
-    sync_on.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_enabled,
-    );
+    sync_on.set_use_markup(false);
+    {
+        let shell = shell.borrow();
+        let state = shell.state.borrow();
+        sync_on.set_active(state.data.preferences.folder_sync_enabled);
+        state.sync_row.set(Some(&sync_on));
+        update_folder_notice(&state, None);
+    }
     sync_on.connect_active_notify({
         let shell = shell.clone();
         move |row| {
@@ -4707,6 +4708,7 @@ fn import_user(shell: &Rc<RefCell<Shell>>, parent: &adw::PreferencesWindow) {
             let mut state = shell.state.borrow_mut();
             state.data = data;
             state.stamp = stamp;
+            update_folder_notice(&state, None);
         }
         window.close();
         refresh(&shell);
@@ -4888,19 +4890,41 @@ fn persist(state: &mut State) {
         state.data = data;
         state.stamp = stamp;
     }
-    if let Some(error) = state.folder_sync.take_notice() {
-        let toast = folder_paused_toast(&error);
-        toast.set_timeout(0);
-        state.toasts.add_toast(toast);
-    }
+    let notice = state.folder_sync.take_notice();
+    update_folder_notice(state, notice.as_deref());
 }
 
 fn folder_paused_toast(error: &str) -> adw::Toast {
-    adw::Toast::new(&folder_paused_message(error))
+    let toast = adw::Toast::new(&folder_paused_message(error));
+    toast.set_use_markup(false);
+    toast.set_timeout(0);
+    toast
 }
 
 fn folder_paused_message(error: &str) -> String {
     format!("Folder sync paused. {error}. Reopen the app to retry.")
+}
+
+fn update_folder_notice(state: &State, new_error: Option<&str>) {
+    let message = state
+        .folder_sync
+        .pause_reason(&state.data)
+        .map(folder_paused_message);
+    if let Some(row) = state.sync_row.upgrade() {
+        row.set_subtitle(message.as_deref().unwrap_or_default());
+    }
+    // Do not leave a persistent warning for the previous folder behind Settings.
+    if let Some(toast) = state.sync_toast.upgrade() {
+        if toast.title().as_deref() == message.as_deref() {
+            return;
+        }
+        toast.dismiss();
+    }
+    if let Some(error) = new_error {
+        let toast = folder_paused_toast(error);
+        state.sync_toast.set(Some(&toast));
+        state.toasts.add_toast(toast);
+    }
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -4979,6 +5003,7 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         let mut state = shell.state.borrow_mut();
         state.data = data;
         state.stamp = stamp;
+        update_folder_notice(&state, None);
     }
     refresh(shell);
 }

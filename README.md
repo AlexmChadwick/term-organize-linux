@@ -18,7 +18,7 @@ A degree-audit PDF can contain a student name and ID. The app keeps those fields
 
 Restoring a backup turns off folder sync and student details in exports. Backups and folder copies can contain empty lists. For each nonempty list, the app keeps the entries it can read. If it cannot read any entry in a list, it names that list and rejects the whole file. Saved courses, recent courses, schedules and watched sections accept both Unix seconds and the ISO 8601 timestamps in Windows version 1 exports.
 
-The app checks the folder copy at startup and before each write. If the copy fails to load, the app pauses writes to that folder and keeps saving locally. Fix the folder copy and reopen the app to retry.
+The app checks the folder copy at startup and before each write. If the copy fails to load, the app pauses writes to that folder and keeps saving locally. Settings shows the reason under "Sync with a folder". Fix the folder copy and reopen the app to retry.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 

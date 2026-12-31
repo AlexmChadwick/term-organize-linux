@@ -9,7 +9,7 @@
 use crate::merge;
 use crate::model::{DegreePlan, UserData};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -572,11 +572,16 @@ fn sync_folder(data: &UserData) -> Option<&Path> {
 /// A rejected copy must survive later local edits, including preference changes.
 #[derive(Default)]
 pub struct FolderSync {
-    paused: BTreeSet<PathBuf>,
+    paused: BTreeMap<PathBuf, String>,
     notice: Option<String>,
 }
 
 impl FolderSync {
+    /// Settings can reopen or switch back to a paused folder after the toast is gone.
+    pub fn pause_reason(&self, data: &UserData) -> Option<&str> {
+        self.paused.get(sync_folder(data)?).map(String::as_str)
+    }
+
     pub fn pull(&mut self, dir: &Path, data: &mut UserData) -> Result<(), String> {
         let Some(folder) = sync_folder(data).map(Path::to_owned) else {
             return Ok(());
@@ -594,7 +599,7 @@ impl FolderSync {
                 Ok(())
             }
             Err(error) => {
-                self.paused.insert(folder);
+                self.paused.insert(folder, error.clone());
                 Err(error)
             }
         }
@@ -608,7 +613,8 @@ impl FolderSync {
         stamp: &FileStamp,
     ) -> Result<(UserData, FileStamp), String> {
         let (data, stamp) = save_merging(dir, local, stamp)?;
-        if let Some(folder) = sync_folder(&data).filter(|folder| !self.paused.contains(*folder)) {
+        if let Some(folder) = sync_folder(&data).filter(|folder| !self.paused.contains_key(*folder))
+        {
             // Check before every write. Sync may have been enabled after launch,
             // or a newer client may have replaced the copy since the last save.
             match read_folder(folder, &data) {
@@ -617,7 +623,7 @@ impl FolderSync {
                     let _ = std::fs::write(folder.join("user.json"), export_json(&data, false));
                 }
                 Err(error) => {
-                    self.paused.insert(folder.to_owned());
+                    self.paused.insert(folder.to_owned(), error.clone());
                     self.notice = Some(error);
                 }
             }
@@ -1146,6 +1152,7 @@ mod tests {
             .pull(&dir, &mut local)
             .unwrap_err()
             .contains("newer version"));
+        assert!(sync.pause_reason(&local).unwrap().contains("newer version"));
         local.preferences.include_student_in_export = true;
         let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
         assert_eq!(load_user_checked(&dir).unwrap(), local);
@@ -1160,12 +1167,14 @@ mod tests {
         let other = dir.join("other");
         local.preferences.folder_sync_path = Some(other.display().to_string());
         let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(sync.pause_reason(&local), None);
         assert_eq!(
             fs::read_to_string(other.join("user.json")).unwrap(),
             export_json(&local, false)
         );
         local.preferences.folder_sync_path = Some(folder.display().to_string());
         let (local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert!(sync.pause_reason(&local).unwrap().contains("newer version"));
         assert_eq!(fs::read(&remote).unwrap(), rejected);
 
         let repaired = r#"{"degreePlans":[{"name":"Recovered"}]}"#;
@@ -1175,6 +1184,7 @@ mod tests {
         set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
         sync.pull(&dir, &mut local).unwrap();
         assert_eq!(names(&local), ["Recovered"]);
+        assert_eq!(sync.pause_reason(&local), None);
         local.preferences.show_weekends = true;
         let (saved, _) = sync.save(&dir, &local, &stamp).unwrap();
         assert_eq!(
@@ -1230,6 +1240,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&remote).unwrap(), rejected);
         assert_eq!(load_user_checked(&dir).unwrap(), local);
         assert!(sync.take_notice().unwrap().contains("newer version"));
+        assert!(sync.pause_reason(&local).unwrap().contains("newer version"));
 
         // The pause holds and is reported once.
         local.preferences.show_weekends = true;
