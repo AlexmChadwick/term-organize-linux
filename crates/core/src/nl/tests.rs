@@ -1709,3 +1709,14 @@ fn a_whole_week_limit_after_a_weekday_limit_stays_global() {
         assert_eq!(interpret(text).unwrap().applied(&base), expected, "{text}");
     }
 }
+
+#[test]
+fn an_exception_to_open_time_blocks_only_the_named_hours() {
+    for text in [
+        "I'm free Mondays except 2-4pm",
+        "I can take classes any time except Mondays 2-4pm",
+        "On Mondays I'm available except 2-4pm",
+    ] {
+        assert_block(text, "Blocked time", DaySet::MONDAY, 840, 960);
+    }
+}
