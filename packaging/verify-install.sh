@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Check the staged installation before publishing either package.
+set -euo pipefail
+
+prefix=${1:?expected install prefix}
+id=org.termorganize.TermOrganize
+share="$prefix/share"
+data="$share/termorganize"
+desktop="$share/applications/$id.desktop"
+metainfo="$share/metainfo/$id.metainfo.xml"
+icon="$share/icons/hicolor/scalable/apps/$id.svg"
+notice="Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox."
+
+require_text() {
+  if ! grep -Fq -- "$1" "$2"; then
+    echo "Missing '$1' in $2" >&2
+    exit 1
+  fi
+}
+
+test -x "$prefix/bin/termorganize"
+desktop-file-validate "$desktop"
+# Comments, translations and separate desktop actions cannot supply these keys.
+awk -F= -v id="$id" -v notice="$notice" '
+  function invalid(key) {
+    print "Invalid " key " in [Desktop Entry] of " FILENAME
+    exit 1
+  }
+  /^[[:space:]]*\[/ { entry = ($0 == "[Desktop Entry]"); next }
+  entry { fields[$1] = $0 }
+  END {
+    if (fields["Exec"] != "Exec=termorganize %u") invalid("Exec")
+    if (fields["Icon"] != "Icon=" id) invalid("Icon")
+    if (!index(fields["Comment"], notice)) invalid("Comment")
+  }
+' "$desktop" >&2
+
+appstreamcli validate --no-net "$metainfo"
+require_text "<id>$id</id>" "$metainfo"
+require_text "<launchable type=\"desktop-id\">$id.desktop</launchable>" "$metainfo"
+require_text "<project_license>AGPL-3.0-only</project_license>" "$metainfo"
+require_text "$notice" "$metainfo"
+
+cmp "packaging/$id.svg" "$icon"
+for size in 64 128 256; do
+  png="$share/icons/hicolor/${size}x${size}/apps/$id.png"
+  if ! LC_ALL=C file -b "$png" | grep -q "^PNG image data, $size x $size,"; then
+    echo "Invalid or missing icon $png" >&2
+    exit 1
+  fi
+done
+
+cmp LICENSE "$data/LICENSE.txt"
+cmp NOTICE.md "$data/NOTICE.md"
+cmp THIRD-PARTY-LICENSES.txt "$data/THIRD-PARTY-LICENSES.txt"
+cmp crates/core/vendor/lzfse/LICENSE "$data/LICENSE-LZFSE.txt"
+require_text "$notice" "$data/NOTICE.md"
+for catalog in data/catalog/term-*.catalog; do
+  cmp "$catalog" "$data/catalog/${catalog##*/}"
+done

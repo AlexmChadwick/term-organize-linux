@@ -29,15 +29,29 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus xdg-desktop-portal xdg-desktop-portal-gtk
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev poppler-utils pkg-config xvfb dbus \
+            xdg-desktop-portal xdg-desktop-portal-gtk appstream desktop-file-utils \
+            flatpak-builder librsvg2-bin file shellcheck
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Check third-party licenses against Cargo.lock
+        run: |
+          cargo fetch --locked
+          packaging/third-party-licenses.py --check
+          python3 packaging/test-third-party-licenses.py
       - name: Tests
         run: cargo test --workspace
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Release build
         run: cargo build --release
+      - name: Package layout and metadata
+        run: |
+          shellcheck packaging/*.sh
+          flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
+          packaging/test-install.sh target/release/termorganize
       - name: Layout smoke
         run: |
           mkdir -p /tmp/termorganize-smoke

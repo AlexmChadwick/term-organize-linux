@@ -1,12 +1,10 @@
 # Flatpak manifest. Application version 1.1.0 (TERMORGANIZE_VERSION below).
 # Keep it equal to [workspace.package].version and the newest metainfo <release>.
 #
-# Build from a clean tree (no target/). Vendor crates first so the sandbox can
-# build offline; packaging/build-release.sh does that.
-#   flatpak-builder --user --disable-rofiles-fuse --force-clean build-dir packaging/org.termorganize.TermOrganize.yml
+# packaging/build-release.sh prepares a clean source tree with vendored crates.
 id: org.termorganize.TermOrganize
 runtime: org.gnome.Platform
-runtime-version: "47"
+runtime-version: "51"
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -21,6 +19,22 @@ finish-args:
   - --talk-name=org.freedesktop.portal.Desktop
   - --talk-name=org.freedesktop.portal.Background
 modules:
+  # The runtime cannot use the host's pdftotext for degree plan imports.
+  - name: poppler
+    buildsystem: simple
+    build-commands:
+      - >-
+        cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/app
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DRUN_GPERF_IF_PRESENT=OFF
+        -DENABLE_QT5=OFF -DENABLE_QT6=OFF -DENABLE_GLIB=OFF -DENABLE_CPP=OFF
+        -DENABLE_BOOST=OFF -DENABLE_LIBCURL=OFF -DENABLE_GPGME=OFF -DENABLE_NSS3=OFF
+      - cmake --build build --target pdftotext --parallel "$FLATPAK_BUILDER_N_JOBS"
+      - install -Dm755 build/utils/pdftotext /app/bin/pdftotext
+      - install -Dm644 AUTHORS COPYING COPYING3 -t /app/share/licenses/poppler
+    sources:
+      - type: archive
+        url: https://poppler.freedesktop.org/poppler-26.12.0.tar.xz
+        sha256: 1c15f3b4ce790e30bc3c4d32d98efb068a4d48701820ea377d257ced083be024
   - name: termorganize
     buildsystem: simple
     build-options:
@@ -31,14 +45,8 @@ modules:
     build-commands:
       # flatpak-builder's dir source can skip dotfiles, so write the vendor config here.
       - mkdir -p .cargo && cp packaging/cargo-vendor.config.toml .cargo/config.toml
-      - cargo build --release --locked --offline --manifest-path Cargo.toml
-      - install -Dm755 target/release/termorganize /app/bin/termorganize
-      - install -Dm644 data/catalog/term-202710.catalog /app/share/termorganize/catalog/term-202710.catalog
-      - install -Dm644 data/catalog/term-202730.catalog /app/share/termorganize/catalog/term-202730.catalog
-      - install -Dm644 data/legal/LICENSE.txt /app/share/termorganize/LICENSE.txt
-      - install -Dm644 packaging/org.termorganize.TermOrganize.desktop /app/share/applications/org.termorganize.TermOrganize.desktop
-      - install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml /app/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
-      - install -Dm644 packaging/org.termorganize.TermOrganize.svg /app/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
+      - cargo build --release --locked --offline -p termorganize
+      - packaging/install-app.sh target/release/termorganize /app
       - install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini /app/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
       - install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service /app/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
       - install -Dm644 packaging/termorganize-seat-watch.service /app/lib/systemd/user/termorganize-seat-watch.service

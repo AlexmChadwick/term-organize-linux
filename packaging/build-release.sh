@@ -45,6 +45,7 @@ PY
 
 echo "Fetching crates for ${tag}"
 cargo fetch --locked
+packaging/third-party-licenses.py --check
 
 src=$(mktemp -d)
 repo=$(mktemp -d)
@@ -52,13 +53,7 @@ build=$(mktemp -d)
 trap 'rm -rf "$src" "$repo" "$build"' EXIT
 
 echo "Vendoring crates into a clean tree"
-rsync -a \
-  --exclude /target \
-  --exclude /.git \
-  --exclude /dist \
-  --exclude /vendor \
-  --exclude /.flatpak-builder \
-  ./ "$src/"
+rsync -a Cargo.toml Cargo.lock LICENSE NOTICE.md THIRD-PARTY-LICENSES.txt crates data packaging "$src/"
 test -f "$src/crates/core/vendor/lzfse/src/lzfse_decode.c"
 (
   cd "$src"
@@ -73,14 +68,17 @@ echo "Building ${flatpak_out}"
 flatpak-builder --user --disable-rofiles-fuse --force-clean --delete-build-dirs \
   --repo="$repo" --arch=x86_64 \
   "$build" "$src/packaging/org.termorganize.TermOrganize.yml"
+packaging/verify-install.sh "$build/files"
+test -x "$build/files/bin/pdftotext"
+test -s "$build/files/share/licenses/poppler/COPYING"
 flatpak build-bundle --arch=x86_64 "$repo" "$flatpak_out" org.termorganize.TermOrganize
 
 echo "Building the host release binary"
-cargo build --release --locked --offline
+cargo build --release --locked --offline -p termorganize
 
 app_out="dist/TermOrganize-${tag}-x86_64.AppImage"
 echo "Building ${app_out}"
-tools="dist/.tools"
+tools="$root/dist/.tools"
 mkdir -p "$tools"
 linuxdeploy="$tools/linuxdeploy-x86_64.AppImage"
 gtk_plugin="$tools/linuxdeploy-plugin-gtk.sh"
@@ -95,42 +93,39 @@ if [[ ! -x "$gtk_plugin" ]]; then
   chmod +x "$gtk_plugin"
 fi
 
-appdir="dist/AppDir"
+appdir="$root/dist/AppDir"
+id=org.termorganize.TermOrganize
 rm -rf "$appdir"
-mkdir -p \
-  "$appdir/usr/bin" \
-  "$appdir/usr/share/termorganize/catalog" \
-  "$appdir/usr/share/icons/hicolor/scalable/apps" \
-  "$appdir/usr/share/applications" \
-  "$appdir/usr/share/metainfo"
-install -Dm755 target/release/termorganize "$appdir/usr/bin/termorganize"
-install -Dm644 data/catalog/term-*.catalog -t "$appdir/usr/share/termorganize/catalog/"
-install -Dm644 data/legal/LICENSE.txt "$appdir/usr/share/termorganize/LICENSE.txt"
-install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml \
-  "$appdir/usr/share/metainfo/org.termorganize.TermOrganize.metainfo.xml"
-install -Dm644 packaging/org.termorganize.TermOrganize.svg \
-  "$appdir/usr/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg"
+packaging/install-app.sh "${CARGO_TARGET_DIR:-target}/release/termorganize" "$appdir/usr"
+ln -s "usr/share/icons/hicolor/256x256/apps/$id.png" "$appdir/$id.png"
+ln -s "$id.png" "$appdir/.DirIcon"
+
+# appimagetool looks for the old .appdata.xml name. Validate the installed
+# .metainfo.xml and its desktop entry together with AppStream instead.
+appstreamcli validate-tree --no-net "$appdir"
+export LDAI_NO_APPSTREAM=1
 
 # linuxdeploy expects the plugin name on PATH.
 export PATH="$tools:$PATH"
 export ARCH=x86_64
-export VERSION="$tag"
+export LINUXDEPLOY_OUTPUT_VERSION="$tag"
 export DEPLOY_GTK_VERSION=4
 export APPIMAGE_EXTRACT_AND_RUN=1
 export LDAI_OUTPUT="$root/$app_out"
-rm -f "$app_out" TermOrganize*.AppImage Term_Organize*.AppImage ./*.AppImage
+rm -f "$app_out"
 (
-  cd "$root"
+  # Keep any default-named output separate from other local builds.
+  cd "$build"
   "$linuxdeploy" --appimage-extract-and-run \
-    --appdir "$root/$appdir" \
-    --executable "$root/$appdir/usr/bin/termorganize" \
-    --desktop-file "$root/packaging/org.termorganize.TermOrganize.desktop" \
-    --icon-file "$root/packaging/org.termorganize.TermOrganize.svg" \
+    --appdir "$appdir" \
+    --executable "$appdir/usr/bin/termorganize" \
+    --desktop-file "$root/packaging/$id.desktop" \
+    --icon-file "$root/packaging/$id.svg" \
     --plugin gtk \
     --output appimage
 )
 if [[ ! -f "$app_out" ]]; then
-  found=$(find "$root" -maxdepth 2 -name '*.AppImage' ! -path '*/.tools/*' -print -quit)
+  found=$(find "$build" -maxdepth 1 -name '*.AppImage' -print -quit)
   if [[ -z "$found" ]]; then
     echo "linuxdeploy did not write an AppImage" >&2
     exit 1
@@ -138,6 +133,13 @@ if [[ ! -f "$app_out" ]]; then
   mv "$found" "$app_out"
 fi
 chmod +x "$app_out"
+packaging/verify-install.sh "$appdir/usr"
+test -x "$appdir/AppRun"
+cmp "$appdir/.DirIcon" "$appdir/usr/share/icons/hicolor/256x256/apps/$id.png"
+desktop-file-validate "$appdir/$id.desktop"
+# appimagetool adds the package version to the top-level desktop entry.
+grep -Fxq "X-AppImage-Version=$tag" "$appdir/$id.desktop"
+grep -v '^X-AppImage-Version=' "$appdir/$id.desktop" | cmp - "$appdir/usr/share/applications/$id.desktop"
 
 echo "Built:"
 ls -lh "$flatpak_out" "$app_out"

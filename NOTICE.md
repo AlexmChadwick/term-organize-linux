@@ -13,18 +13,14 @@ version 3 (SPDX: `AGPL-3.0-only`).
 This program is distributed in the hope that it will be useful, but **WITHOUT ANY
 WARRANTY**; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. See the GNU Affero General Public License for more details. The full
-license text is in [`LICENSE`](LICENSE); the same text ships inside the app and can be read
-under **Settings › Acknowledgements & Licenses**.
+license text is in `LICENSE` in the source tree and in `share/termorganize/LICENSE.txt`
+alongside this notice in the Flatpak and AppImage.
 
-If you distribute this app (for example through TestFlight or the App Store) you must make
-its complete corresponding source code available to recipients under the same license
-(AGPL-3.0 §6). Before distributing, set `LegalText.sourceCodeURL`
-(`NEUClassSearch/Logic/Settings/LegalText.swift`) to where the source can be downloaded;
-the app's About and Licenses screens then show that link in their source-code offer. Note
-that app-store terms may impose restrictions that conflict with the AGPL; only the
-copyright holders (including SearchNEU's) can grant an exception for their code.
+If you distribute this app you must make its complete corresponding source code available
+to recipients under the same license (AGPL-3.0 §6). The Linux About window and Settings
+use `SOURCE_CODE_URL` in `crates/core/src/legal.rs` for the source link.
 
-## Based on SearchNEU
+## Swift sources behind the Linux port
 
 This app is a modified work based on **SearchNEU** (<https://github.com/sandboxnu/searchneu>).
 SearchNEU is copyright (C) Sandbox at Northeastern University and the SearchNEU contributors
@@ -64,15 +60,17 @@ affiliated with, endorsed by, or sponsored by Sandbox or Northeastern University
 Course, section, seat and instructor information is retrieved from Northeastern
 University's public class search (<https://nubanner.neu.edu/StudentRegistrationSsb>),
 the same source SearchNEU uses. Course titles, descriptions and other catalog content are
-© Northeastern University. The bundled snapshot
-(`NEUClassSearch/Resources/Catalog/term-202710.catalog`) was generated on 2026-10-03 with
-`Tools/build-catalog-snapshot.sh`. It includes the instructor names and the
-`northeastern.edu` and `neu.edu` addresses (including their subdomains) that
-Northeastern publishes in its class search. Any other address Banner had stored
-in those fields was removed from the bundled snapshot. This data belongs to Northeastern
-University and is **not** covered by this project's AGPL license grant. "Northeastern
-University" and "NUpath" are used only descriptively; no Northeastern logos or other marks
-are included.
+© Northeastern University. This data is **not** covered by this project's AGPL license
+grant. The app uses "Northeastern University" and "NUpath" only descriptively and
+includes no Northeastern logos or other marks.
+
+The original Swift project generated its Fall 2026 snapshot on 2026-10-03 with
+`Tools/build-catalog-snapshot.sh`.
+
+Linux ships the Fall 2026 and Spring 2027 snapshots from `data/catalog`. They include
+public instructor names and retain instructor email addresses only when the ASCII domain
+matches `northeastern.edu` or `neu.edu` exactly, ignoring ASCII case. Subdomains,
+trailing dots and whitespace are rejected.
 
 SearchNEU's separate cache repository (`sandboxnu/searchneu-cache`) was **not** used or
 redistributed, because it does not carry a license.
@@ -84,14 +82,15 @@ of it is bundled with the app, and it is shown only to the user who looked it up
 
 ### Degree audit plans
 
-The degree plan importer reads, and the exporter reproduces, the text layout of the PDF that
-Northeastern's degree audit planner creates with *View Plan* (header fields, “Completed
-Courses”, semester headings and course lines, on A4 pages in Helvetica). The layout was
-reimplemented from a sample export; no code, templates or other material from the degree
-audit system are included, and the PDF library that system uses is not used here (exports
-are drawn with Apple's UIKit). Imported plans stay on the device.
+Term Organize reads and writes the layout of Northeastern's *View Plan* PDF. The layout
+was reimplemented from a sample export without including any code or templates from
+the degree audit system.
 
-## Third-party software
+Linux processes PDFs locally. It uses `pdftotext` for import and writes PDFs in Rust.
+If you enable folder sync, the app also writes degree plans to the folder you choose.
+It omits the student name and ID fields from the synced copy.
+
+## Software in the original Apple app
 
 No third-party libraries or assets are used; the only third-party code is the
 SearchNEU-derived code listed above. The app uses only Apple system frameworks (such as
@@ -107,13 +106,22 @@ The GNOME build in this tree (`crates/core`, `crates/app`) is a further modifica
 Swift sources above, released under the same AGPL-3.0-only terms. Search, schedule generation,
 degree audit, NUpath matching, requisite parsing, and seat comparison follow those Swift
 files, which themselves follow SearchNEU where the table says so. The window uses GTK 4 and
-libadwaita. iCloud is a folder of JSON. Spotlight is a GNOME Shell search provider. Schedule
+libadwaita. Folder sync uses a JSON file. The app provides GNOME Shell search. Schedule
 descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sent to a model.
 
 The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library in
 `crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
-(`crates/core/vendor/lzfse/LICENSE`). HTTP uses the `ureq` crate. Neither is covered by the
-SearchNEU grant; both are separate third-party components.
+(`crates/core/vendor/lzfse/LICENSE`). Both packages include the full Apple notice in
+`share/termorganize/LICENSE-LZFSE.txt`. HTTP uses the `ureq` crate. Neither is covered by the
+SearchNEU grant. Both packages list the app's Rust dependencies, versions, copyright
+notices and license texts in `share/termorganize/THIRD-PARTY-LICENSES.txt`.
+The `glib` crate adapts its `function_name!` macro from `stdext` (MIT). In
+`icu_provider`, the `fxhash_32` function comes from `rust-lang/rustc-hash`
+(Apache-2.0 OR MIT).
 
-The unofficial notice is unchanged: this program is not affiliated with, endorsed by, or
-sponsored by Northeastern University or Sandbox.
+The Flatpak includes `pdftotext` from [Poppler](https://poppler.freedesktop.org/).
+Its author list and GPL texts are in `share/licenses/poppler`. The Flatpak manifest
+identifies the exact source archive and build options. The AppImage uses the host's
+`pdftotext` when installed.
+
+Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.
