@@ -1497,6 +1497,19 @@ mod tests {
     }
 
     #[test]
+    fn address_cleanup_keeps_an_allowed_address_that_ends_a_sentence() {
+        let fields = private_fields(&[]);
+        assert_eq!(
+            plan_text(&fields, "Ask a@neu.edu. drop@outside.test."),
+            "Ask a@neu.edu."
+        );
+        assert_eq!(
+            plan_text(&fields, "Ask a@neu.edu: drop@outside.test:"),
+            "Ask a@neu.edu:"
+        );
+    }
+
+    #[test]
     fn address_cleanup_and_name_matching_cannot_undo_each_other() {
         let plans = named("Jane Doe");
         let fields = private_fields(&plans);

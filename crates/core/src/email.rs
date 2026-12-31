@@ -350,6 +350,43 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_address_leaves_the_kept_address_before_it_intact() {
+        for (stored, shown) in [
+            ("Ask a@neu.edu. drop@outside.test.", "Ask a@neu.edu."),
+            ("Ask a@neu.edu: drop@outside.test:", "Ask a@neu.edu:"),
+            ("Ask a@neu.edu. drop@outside.test: hi", "Ask a@neu.edu. hi"),
+            ("Ask a@neu.edu: drop@outside.test. Hi", "Ask a@neu.edu: Hi"),
+            ("a@neu.edu. b@outside.test. c@outside.test.", "a@neu.edu."),
+        ] {
+            let mut value = serde_json::json!(stored);
+            redact_json_emails(&mut value);
+            assert_eq!(value, shown, "{stored}");
+            redact_json_emails(&mut value);
+            assert_eq!(value, shown, "second pass: {stored}");
+        }
+    }
+
+    #[test]
+    fn prose_treats_one_trailing_colon_as_punctuation() {
+        for (stored, shown) in [
+            ("send drop@outside.test: hi", "send: hi"),
+            ("send \"a b\"@outside.test: hi", "send: hi"),
+            (
+                "Email x@neu.edu: office hours",
+                "Email x@neu.edu: office hours",
+            ),
+            ("see x@neu.edu:: now", "see: now"),
+            ("see x@neu.edu:8080 now", "see now"),
+        ] {
+            let mut value = serde_json::json!(stored);
+            redact_json_emails(&mut value);
+            assert_eq!(value, shown, "{stored}");
+        }
+        // Email fields stay strict.
+        assert!(retain_northeastern_addresses("x@neu.edu:").is_none());
+    }
+
+    #[test]
     fn quoted_locals_are_removed_as_one_address_without_exposing_inner_text() {
         let quoted = r#""test alias"@outside.test"#;
         let escaped = r#""a \"quoted\" alias, inner@neu.edu"@second.test"#;

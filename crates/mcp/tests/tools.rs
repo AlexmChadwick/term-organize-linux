@@ -441,6 +441,9 @@ fn read_only_hides_writes_and_annotations_match_the_spec() {
     assert!(!names.contains(&"delete_plan"));
     assert!(!names.contains(&"set_credits"));
     assert!(INSTRUCTIONS.contains("Not affiliated"));
+    assert!(INSTRUCTIONS.contains("does not return the stored student name or student ID fields"));
+    let get_plan = tool("get_plan").description.as_deref().unwrap();
+    assert!(get_plan.contains("Omits the stored student name and student ID fields."));
     assert_eq!(
         resolve_mcp_data_dir(Some(dir.as_path()), Some("/tmp/ignored")),
         dir
