@@ -3034,7 +3034,7 @@ mod tests {
         let a = CourseKey::parse("CS 4535").unwrap();
         let b = CourseKey::parse("CS 4700").unwrap();
         let mut plan = PlanHistory::default();
-        assert_eq!(plan.request(vec![a.clone()]), [a.clone()]);
+        assert_eq!(plan.request(vec![a.clone()]), std::slice::from_ref(&a));
         plan.record(OfferingHistory {
             checked_terms: vec!["202710".into(), "202630".into()],
             checked_keys: Some([a.clone()].into()),
@@ -3046,7 +3046,10 @@ mod tests {
             checked_keys: Some([a.clone()].into()),
             ..OfferingHistory::empty()
         });
-        assert_eq!(plan.request(vec![a.clone(), b.clone()]), [b.clone()]);
+        assert_eq!(
+            plan.request(vec![a.clone(), b.clone()]),
+            std::slice::from_ref(&b)
+        );
         plan.record(OfferingHistory {
             checked_terms: vec!["202710".into()],
             checked_keys: Some([b.clone()].into()),
