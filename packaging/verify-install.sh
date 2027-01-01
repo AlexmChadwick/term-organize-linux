@@ -80,8 +80,13 @@ if [[ -n ${2:-} ]]; then
   require_text "Exec=/app/bin/termorganize --search-provider" "$service"
   cmp THIRD-PARTY-LICENSES.txt "$share/licenses/$id/termorganize/THIRD-PARTY-LICENSES.txt"
   cmp LICENSE "$share/licenses/$id/termorganize/LICENSE"
+  cmp "$data/COPYRIGHT-library.html" "$share/licenses/$id/termorganize/COPYRIGHT-library.html"
   cmp "$share/licenses/poppler/COPYING" "$share/licenses/$id/poppler/COPYING"
 fi
+# This file comes from the toolchain that built the app, so its text varies by version.
+library="$data/COPYRIGHT-library.html"
+require_text "<h1>Copyright notices for The Rust Standard Library</h1>" "$library"
+require_text 'id="out-of-tree-dependencies"' "$library"
 cmp LICENSE "$data/LICENSE.txt"
 cmp NOTICE.md "$data/NOTICE.md"
 cmp THIRD-PARTY-LICENSES.txt "$data/THIRD-PARTY-LICENSES.txt"

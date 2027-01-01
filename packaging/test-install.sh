@@ -22,6 +22,15 @@ fi
 grep -Fq 'THIRD-PARTY-LICENSES.txt' "$appdir/result" || { cat "$appdir/result" >&2; exit 1; }
 cp THIRD-PARTY-LICENSES.txt "$licenses"
 
+library="$prefix/share/termorganize/COPYRIGHT-library.html"
+mv "$library" "$appdir/library"
+if packaging/verify-install.sh "$prefix" >"$appdir/result" 2>&1; then
+  echo "Verifier accepted a package without the Rust standard library notices" >&2
+  exit 1
+fi
+grep -Fq 'COPYRIGHT-library.html' "$appdir/result" || { cat "$appdir/result" >&2; exit 1; }
+mv "$appdir/library" "$library"
+
 expect_rejection() {
   local key=$1 expected=${2:-"Invalid $1 in [Desktop Entry]"}
   # These entries must pass generic syntax validation.

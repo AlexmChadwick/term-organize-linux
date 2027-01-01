@@ -2,7 +2,7 @@
 
 **Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.**
 
-**Unreleased.** [Draft #47](https://github.com/AlexmChadwick/term-organize-linux/pull/47) is stacked on [#44](https://github.com/AlexmChadwick/term-organize-linux/pull/44) (`test/linux-flatpak-appimage-verify`). Use the [checks for the current PR head](https://github.com/AlexmChadwick/term-organize-linux/pull/47/checks) and compare the SHA before signing off. All applicable checks on the release commit must pass. The tag-only `draft` job is skipped on PRs.
+**Unreleased.** [Draft #47](https://github.com/AlexmChadwick/term-organize-linux/pull/47) is stacked on [#44](https://github.com/AlexmChadwick/term-organize-linux/pull/44) (`test/linux-flatpak-appimage-verify`). It also contains all five commits of [#39](https://github.com/AlexmChadwick/term-organize-linux/pull/39) (`test/linux-banner-catalog-parity`), merged in `45bdd3f`. #39 is a separate draft against `main`, is not part of #44 and needs its own review before this draft can merge. Use the [checks for the current PR head](https://github.com/AlexmChadwick/term-organize-linux/pull/47/checks) and compare the SHA before signing off. All applicable checks on the release commit must pass. The tag-only `draft` job is skipped on PRs.
 
 | Check | What to verify |
 | --- | --- |
@@ -115,7 +115,7 @@ ls -lh dist/TermOrganize-v1.1.0-x86_64.{AppImage,tar.gz,flatpak}
 
 The extra `OFFLINE=1` pass above reuses the cached sources and installed runtimes. CI runs the prefetch and sandboxed compilation once in the `flatpak` job. It checks the staged files, runs `pdftotext -v` and searches for biology under the GNOME 51 runtime before bundling. This leaves PDF import through the UI untested.
 
-All three packages include `NOTICE.md`, the AGPL text, LZFSE license and Rust dependency notices in `share/termorganize` under their install prefix. The Flatpak includes Poppler's `/app/bin/pdftotext` and notices in `/app/share/licenses/poppler`. Its build disables JPEG 2000 decoding. The AppImage and native tarball use the host's `pdftotext`. The tarball also needs GTK 4.14 and libadwaita 1.5 or newer.
+All three packages include `NOTICE.md`, the AGPL text, LZFSE license, Rust dependency notices and the Rust standard library's `COPYRIGHT-library.html` in `share/termorganize` under their install prefix. The Flatpak includes Poppler's `/app/bin/pdftotext` and notices in `/app/share/licenses/poppler`. Its build disables JPEG 2000 decoding. The AppImage and native tarball use the host's `pdftotext`. The tarball also needs GTK 4.14 and libadwaita 1.5 or newer.
 
 ## 5. Alex's review
 
@@ -123,17 +123,18 @@ All three packages include `NOTICE.md`, the AGPL text, LZFSE license and Rust de
 - Check the instructor address policy. The only accepted domains are exactly `northeastern.edu` and `neu.edu`, ignoring ASCII case. Subdomains, trailing dots and whitespace fail validation.
 - Check waitlist wording against [the section model](../crates/core/src/model/section.rs). `Waitlist 2/10` shows the queue size and a positive capacity. A queue without a positive capacity shows only the count. The shared `open_seats()` helper returns zero when anyone is waiting.
 - Review the [Flatpak ID requirements](https://docs.flathub.org/docs/for-app-authors/requirements), screenshot captions and release date. Before tagging, set the AppStream release date to the approved UTC tag date and rerun validation. Tag builds reject a mismatch.
-- Try the [install instructions](RELEASE_NOTES_1.1.0.md) on a clean desktop. Test migration from the earlier Flatpak ID with synthetic data. Open Search offline, switch terms, check About and test notifications. Use a synthetic PDF for local import and export. Check that PDF and JSON exports and the folder copy omit student name, ID, imported filename and sync path. Revoke write access and verify that the app reports a sync failure. Never use a student's plan.
+- Try the [install instructions](RELEASE_NOTES_1.1.0.md) on a clean desktop. Test migration from the earlier Flatpak ID with synthetic data. Open Search offline, switch terms, check About and test notifications. Use a synthetic PDF for local import and export. Check that PDF and JSON exports and the folder copy omit student name, ID, imported filename and sync path. Revoke write access and verify that the app reports a sync failure. Import a malformed file and verify that the plans and folder copy stay the same. Never use a student's plan.
 
 ```bash
-git diff origin/test/linux-flatpak-appimage-verify...HEAD -- README.md NOTICE.md LICENSE data/catalog packaging docs CHANGELOG.md
+git diff origin/test/linux-flatpak-appimage-verify...HEAD -- README.md PARITY.md NOTICE.md LICENSE Cargo.toml Cargo.lock crates data packaging docs .github CHANGELOG.md
+git diff 45bdd3f^1 45bdd3f  # the changes merged from #39
 git log -1 --format='%H %s'
 gh pr view 47 --web
 ```
 
 ## 6. Alex's signing and source approval
 
-Review #44 and this stacked draft, including the installer and service changes reused from #37. Confirm the intended source is on main before selecting a release commit. The tag workflow expects an ASCII-armored release secret key in `GPG_PRIVATE_KEY` and its passphrase in `GPG_PASSPHRASE`. Listing the names cannot verify their values. The expected public fingerprint is `52763E589A37573E2C755AE2A12052B3ED284C89`. The draft job uses GitHub's automatic token with `contents: write`.
+Review #39 first, then #44 and this stacked draft, including the installer and service changes reused from #37. Confirm the intended source is on main before selecting a release commit. The tag workflow expects an ASCII-armored release secret key in `GPG_PRIVATE_KEY` and its passphrase in `GPG_PASSPHRASE`. Listing the names cannot verify their values. The expected public fingerprint is `52763E589A37573E2C755AE2A12052B3ED284C89`. The draft job uses GitHub's automatic token with `contents: write`.
 
 ```bash
 gh secret list --json name --jq '.[].name'

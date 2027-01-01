@@ -242,7 +242,9 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
                 &knowledge,
                 now,
             );
-            Ok::<_, String>(CatalogIndex::build(merged))
+            let index = CatalogIndex::build(merged);
+            let encoded = archive::encode(&index.catalog);
+            Ok::<_, String>((index, encoded))
         })();
         let _ = tx.send(result);
     });
@@ -255,8 +257,10 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
         };
         target.borrow_mut().term_download = None;
         match result {
-            Ok(index) => {
-                match catalog::save_cached(&index.catalog) {
+            Ok((index, encoded)) => {
+                let saved = encoded
+                    .and_then(|bytes| catalog::save_encoded(&index.catalog.term.code, &bytes));
+                match saved {
                     Ok(()) => toast(&target, &format!("Loaded {}", index.catalog.term.name())),
                     Err(error) => toast(&target, &format!("Loaded this term for the session. Could not save the catalog ({error}).")),
                 }

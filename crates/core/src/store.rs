@@ -524,6 +524,16 @@ pub fn write_folder_copy(local_dir: &Path, data: &UserData) -> std::io::Result<(
             "Choose a separate folder",
         ));
     }
+    // A newer app version may store fields this build would drop.
+    match std::fs::read(dir.join("user.json")) {
+        Ok(bytes) => {
+            if let Err(error @ UserFileError::Newer(_)) = check_user_file(&bytes) {
+                return Err(Error::new(ErrorKind::InvalidData, error));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
 
     // Replace the previous copy only after writing the complete export.
     let tmp = dir.join(format!(".termorganize-{}.tmp", uuid::Uuid::new_v4()));
@@ -548,31 +558,87 @@ pub fn import_json(text: &str) -> UserData {
 }
 
 /// Import a user file and keep this device's folder sync destination.
-/// Values in the imported file are ignored.
-pub fn import_json_keeping_device_sync(text: &str, local: &UserData) -> UserData {
+/// The file's own sync settings are ignored. A file this build cannot read is
+/// an error, so the caller keeps its current data.
+pub fn import_json_keeping_device_sync(
+    text: &str,
+    local: &UserData,
+) -> Result<UserData, UserFileError> {
+    check_user_file(text.as_bytes())?;
     let mut data = import_json(text);
     data.preferences.folder_sync_path = local.preferences.folder_sync_path.clone();
     data.preferences.folder_sync_enabled = local.preferences.folder_sync_enabled;
-    data
+    Ok(data)
 }
 
-/// Accept a folder copy only when it is JSON this build can read.
-/// Malformed files and newer `version` values are rejected so launch keeps local plans.
-pub fn folder_copy_checked(text: &str) -> Result<(), String> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| format!("folder copy is malformed JSON ({error})"))?;
-    let Some(object) = value.as_object() else {
-        return Err("folder copy is malformed JSON (expected an object)".into());
-    };
+/// Why an imported file or folder copy cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserFileError {
+    Malformed,
+    /// The file's `version` is higher than this build understands.
+    Newer(i64),
+}
+
+impl std::fmt::Display for UserFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed => write!(f, "the file is not valid Term Organize data"),
+            Self::Newer(version) => write!(f, "the file has unknown newer version {version}"),
+        }
+    }
+}
+
+impl std::error::Error for UserFileError {}
+
+/// Accept an imported file or folder copy only when it is a JSON object with a
+/// `version` this build understands. A missing `version` is accepted.
+pub fn check_user_file(bytes: &[u8]) -> Result<(), UserFileError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| UserFileError::Malformed)?;
+    let object = value.as_object().ok_or(UserFileError::Malformed)?;
     if let Some(version) = object.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err("folder copy is malformed JSON (version is not an integer)".into());
-        };
+        let version = version.as_i64().ok_or(UserFileError::Malformed)?;
         if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(format!("folder copy has unknown newer version {version}"));
+            return Err(UserFileError::Newer(version));
         }
     }
     Ok(())
+}
+
+/// Choose the data to use at launch. A valid folder copy replaces `local` when
+/// it was modified after the local `user.json`. The error says why a copy was
+/// refused, and `local` is then returned unchanged. A copy from a newer app
+/// version is reported whatever its age, because [`write_folder_copy`] will
+/// not replace it.
+pub fn pull_folder_copy(local_dir: &Path, local: UserData) -> (UserData, Option<UserFileError>) {
+    let prefs = &local.preferences;
+    let Some(dir) = prefs
+        .folder_sync_path
+        .as_deref()
+        .filter(|_| prefs.folder_sync_enabled)
+    else {
+        return (local, None);
+    };
+    let remote = Path::new(dir).join("user.json");
+    let Ok(bytes) = std::fs::read(&remote) else {
+        return (local, None);
+    };
+    let pull = should_pull_folder(
+        file_mtime(&remote),
+        file_mtime(&local_dir.join("user.json")),
+    );
+    match check_user_file(&bytes) {
+        Err(error @ UserFileError::Newer(_)) => return (local, Some(error)),
+        _ if !pull => return (local, None),
+        Err(error) => return (local, Some(error)),
+        Ok(()) => {}
+    }
+    let mut data = import_folder_json(&String::from_utf8_lossy(&bytes), &local);
+    data.preferences.color_scheme = local.preferences.color_scheme;
+    data.preferences.seat_check_minutes = local.preferences.seat_check_minutes;
+    data.preferences.folder_sync_enabled = true;
+    data.preferences.folder_sync_path = local.preferences.folder_sync_path;
+    (data, None)
 }
 
 /// Restore device-only fields from the matching local plan on a folder pull.
@@ -730,7 +796,8 @@ mod tests {
         let imported = import_json_keeping_device_sync(
             r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"}}"#,
             &local,
-        );
+        )
+        .unwrap();
         assert_eq!(
             imported.preferences.folder_sync_path.as_deref(),
             Some("/home/local/Sync")
@@ -739,19 +806,115 @@ mod tests {
         let cleared = import_json_keeping_device_sync(
             r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"}}"#,
             &UserData::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(cleared.preferences.folder_sync_path, None);
         assert!(!cleared.preferences.folder_sync_enabled);
     }
 
+    fn newer_file() -> String {
+        let version = crate::model::USER_FILE_VERSION + 1;
+        format!(r#"{{"version":{version},"degreePlans":[],"future":"kept"}}"#)
+    }
+
     #[test]
-    fn folder_copy_rejects_malformed_and_newer_version_files() {
-        assert!(folder_copy_checked("not json").is_err());
-        assert!(folder_copy_checked("[]").is_err());
-        assert!(folder_copy_checked(r#"{"version":"new"}"#).is_err());
-        let newer = crate::model::USER_FILE_VERSION + 1;
-        assert!(folder_copy_checked(&format!(r#"{{"version":{newer}}}"#)).is_err());
-        assert!(folder_copy_checked(r#"{"version":1,"degreePlans":[]}"#).is_ok());
+    fn import_rejects_malformed_and_newer_version_files() {
+        let newer = i64::from(crate::model::USER_FILE_VERSION) + 1;
+        let local = UserData::default();
+        let import = |text: &str| import_json_keeping_device_sync(text, &local);
+        for text in ["", "not json", "[]", "null", r#"{"version":"new"}"#] {
+            assert_eq!(import(text), Err(UserFileError::Malformed), "{text}");
+        }
+        assert_eq!(import(&newer_file()), Err(UserFileError::Newer(newer)));
+        assert!(import(r#"{"version":1,"degreePlans":[]}"#).is_ok());
+        assert!(import(r#"{"degreePlans":[]}"#).is_ok());
+    }
+
+    /// A profile with one plan and folder sync on, plus its sync folder.
+    fn synced_profile() -> (PathBuf, PathBuf, UserData) {
+        let local = temp_dir("pull-local");
+        let folder = temp_dir("pull-folder");
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        data.degree_plans.push(degree("Local plan"));
+        save_user(&local, &data).unwrap();
+        (local, folder, data)
+    }
+
+    fn write_aged(path: &Path, text: &str, time: SystemTime) {
+        fs::write(path, text).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn launch_loads_only_a_valid_folder_copy_with_a_later_time() {
+        let (local, folder, mut data) = synced_profile();
+        data.preferences.color_scheme = Some("dark".into());
+        let copy = folder.join("user.json");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        assert_eq!(pull_folder_copy(&local, data.clone()), (data.clone(), None));
+
+        for text in ["not json", "[]", r#"{"version":"new"}"#] {
+            write_aged(&copy, text, later);
+            assert_eq!(
+                pull_folder_copy(&local, data.clone()),
+                (data.clone(), Some(UserFileError::Malformed)),
+                "{text}"
+            );
+        }
+
+        let mut other = UserData::default();
+        other.degree_plans.push(degree("Folder plan"));
+        write_aged(&copy, &export_json(&other), earlier);
+        assert_eq!(pull_folder_copy(&local, data.clone()), (data.clone(), None));
+        write_aged(&copy, &export_json(&other), later);
+        let (pulled, refused) = pull_folder_copy(&local, data.clone());
+        assert_eq!(refused, None);
+        assert_eq!(pulled.degree_plans.len(), 1);
+        assert_eq!(pulled.degree_plans[0].name, "Folder plan");
+        assert_eq!(pulled.preferences.color_scheme.as_deref(), Some("dark"));
+        assert!(pulled.preferences.folder_sync_enabled);
+        assert_eq!(
+            pulled.preferences.folder_sync_path.as_deref(),
+            folder.to_str()
+        );
+
+        data.preferences.folder_sync_enabled = false;
+        assert_eq!(pull_folder_copy(&local, data.clone()), (data, None));
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn a_folder_copy_from_a_newer_version_is_never_replaced() {
+        let (local, folder, data) = synced_profile();
+        let copy = folder.join("user.json");
+        let text = newer_file();
+        for time in [
+            SystemTime::now() + Duration::from_secs(60),
+            SystemTime::now() - Duration::from_secs(3600),
+        ] {
+            write_aged(&copy, &text, time);
+            let (kept, refused) = pull_folder_copy(&local, data.clone());
+            assert_eq!(kept, data);
+            assert!(matches!(refused, Some(UserFileError::Newer(_))));
+            let error = write_folder_copy(&local, &data).unwrap_err();
+            let reason = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<UserFileError>());
+            assert!(matches!(reason, Some(UserFileError::Newer(_))));
+            assert_eq!(fs::read_to_string(&copy).unwrap(), text);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
+        // Once that copy is moved away, writes resume.
+        fs::remove_file(&copy).unwrap();
+        write_folder_copy(&local, &data).unwrap();
+        assert!(fs::read_to_string(&copy).unwrap().contains("Local plan"));
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
     }
 
     #[test]

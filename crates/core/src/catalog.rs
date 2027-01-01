@@ -652,16 +652,21 @@ pub fn cache_path(term_code: &str) -> PathBuf {
 }
 
 pub fn save_cached(catalog: &TermCatalog) -> Result<(), String> {
-    if !archive::valid_term_code(&catalog.term.code) {
+    save_encoded(&catalog.term.code, &archive::encode(catalog)?)
+}
+
+/// Write a catalog already encoded with [`archive::encode`]. The window
+/// encodes a downloaded term on its worker thread.
+pub fn save_encoded(term_code: &str, bytes: &[u8]) -> Result<(), String> {
+    if !archive::valid_term_code(term_code) {
         return Err("Invalid catalog term code".into());
     }
-    let path = cache_path(&catalog.term.code);
+    let path = cache_path(term_code);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
-    let bytes = archive::encode(catalog)?;
     let tmp = path.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),

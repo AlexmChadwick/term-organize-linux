@@ -3587,7 +3587,7 @@ fn formatsLikeTheAudit() {
 }
 
 #[test]
-fn legacy_export_flag_cannot_include_student_details_in_text_or_pdf() {
+fn text_and_pdf_exports_omit_student_details() {
     let source = Some("/home/fixture/audit.pdf");
     let plan = degree_format::parse(SAMPLE_EXPORT, source).unwrap().plan;
     let name = plan.student_name.as_deref().unwrap();

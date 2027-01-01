@@ -17,6 +17,10 @@ def check_notices(data):
         "LICENSE-LZFSE.txt": "crates/core/vendor/lzfse/LICENSE",
     }.items():
         assert (data / filename).read_bytes() == Path(source).read_bytes(), filename
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+    library = "COPYRIGHT-library.html"
+    source = Path(sysroot, "share/doc/rust", library)
+    assert (data / library).read_bytes() == source.read_bytes(), library
 
 
 def stage(prefix):

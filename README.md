@@ -32,7 +32,7 @@ Course, section, seat, and instructor data comes from Northeastern's public Bann
 
 ### Folder sync
 
-In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy. At launch, a newer folder copy replaces the plans on this computer. A malformed copy or a copy from a newer app version is left unused, and the plans on this computer stay. A sync error means the folder copy was not updated.
+In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy, except one from a newer app version. At launch, a folder copy saved more recently than the local file replaces the plans on this computer. A malformed copy is not loaded, and the next saved change replaces it. A copy from a newer app version is neither loaded nor replaced. Folder sync then pauses with a notice until you update this app, choose another folder or move that copy away. A sync error means the folder copy was not updated.
 
 Flatpak uses the desktop folder picker. If the sandbox cannot write to the selected folder, grant access only to that folder, restart the app and select it again. For example, for an existing `TermOrganizeSync` folder in your home directory, run
 
@@ -118,7 +118,7 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-The native installation and all three packages use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/THIRD-PARTY-LICENSES.txt` under the install prefix.
+The native installation and all three packages use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/THIRD-PARTY-LICENSES.txt` under the install prefix. The Rust standard library notices are copied from the toolchain to `COPYRIGHT-library.html` in the same directory. The installer stops if the toolchain lacks that file.
 
 For a per-user install, run these commands from the repository root. The installer requires both bundled catalog files before it starts the build. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service installer quotes the executable path for D-Bus and systemd, including home directories with spaces or ampersands.
 

@@ -242,7 +242,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             stamp = next;
         }
     }
-    pull_folder(&mut data);
+    let (pulled, folder_refused) = store::pull_folder_copy(&store::data_dir(), data);
+    data = pulled;
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -339,11 +340,13 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
-    let sync_banner = adw::Banner::new(
-        "Folder sync failed. Plans are saved on this computer only until a write succeeds.",
-    );
+    let sync_banner = adw::Banner::new(SYNC_FAILED);
     sync_banner.set_button_label(Some("Settings"));
     sync_banner.set_revealed(false);
+    if let Some(store::UserFileError::Newer(_)) = folder_refused {
+        sync_banner.set_title(SYNC_PAUSED);
+        sync_banner.set_revealed(true);
+    }
     column.append(&header);
     column.append(&sync_banner);
     column.append(&split);
@@ -4527,7 +4530,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
     data_group.set_description(Some(
-        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync writes your current plans there. At launch, a newer folder copy replaces the plans on this computer.",
+        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync writes your current plans there. At launch, a more recently saved folder copy replaces the plans on this computer.",
     ));
     let prefs = shell.borrow().state.borrow().data.preferences.clone();
     let path_row = adw::ActionRow::new();
@@ -4676,13 +4679,35 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
     dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
         let Ok(file) = result else { return };
         let Some(path) = file.path() else { return };
+        let parent = shell.borrow().window.clone();
         let Ok(text) = std::fs::read_to_string(path) else {
+            save_error(
+                Some(parent.upcast_ref()),
+                "Could not import data",
+                "The file could not be read. Your current data was not changed.",
+            );
             return;
+        };
+        let imported = {
+            let shell = shell.borrow();
+            let state = shell.state.borrow();
+            store::import_json_keeping_device_sync(&text, &state.data)
+        };
+        let data = match imported {
+            Ok(data) => data,
+            Err(error) => {
+                save_error(
+                    Some(parent.upcast_ref()),
+                    "Could not import data",
+                    import_error(error),
+                );
+                return;
+            }
         };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data = store::import_json_keeping_device_sync(&text, &state.data);
+            state.data = data;
             persist(&mut state);
         }
         refresh(&shell);
@@ -4889,6 +4914,21 @@ fn save_error(parent: Option<&gtk::Window>, heading: &str, message: &str) {
     dialog.present(parent);
 }
 
+fn import_error(error: store::UserFileError) -> &'static str {
+    match error {
+        store::UserFileError::Malformed => {
+            "The file is not valid Term Organize data. Your current data was not changed."
+        }
+        store::UserFileError::Newer(_) => {
+            "The file is from a newer version of Term Organize. Update the app to import it. Your current data was not changed."
+        }
+    }
+}
+
+const SYNC_FAILED: &str =
+    "Folder sync failed. Plans are saved on this computer only until a write succeeds.";
+const SYNC_PAUSED: &str = "Folder sync is paused. The folder copy is from a newer version of Term Organize, so it was not loaded or replaced.";
+
 fn sync_folder(
     local: &std::path::Path,
     data: &UserData,
@@ -4896,16 +4936,29 @@ fn sync_folder(
     banner: Option<&adw::Banner>,
     alert_shown: &mut bool,
 ) {
-    if store::write_folder_copy(local, data).is_err() {
-        if !*alert_shown {
-            save_error(
-                parent,
+    if let Err(error) = store::write_folder_copy(local, data) {
+        let newer = error
+            .get_ref()
+            .is_some_and(|reason| reason.is::<store::UserFileError>());
+        let (title, heading, message) = if newer {
+            (
+                SYNC_PAUSED,
+                "Folder sync paused",
+                "Changes were saved locally. Update Term Organize on this computer or choose a different sync folder in Settings.",
+            )
+        } else {
+            (
+                SYNC_FAILED,
                 "Folder sync failed",
                 "Changes were saved locally. Choose a writable sync folder in Settings and check the available space.",
-            );
+            )
+        };
+        if !*alert_shown {
+            save_error(parent, heading, message);
             *alert_shown = true;
         }
         if let Some(banner) = banner {
+            banner.set_title(title);
             banner.set_revealed(true);
         }
         return;
@@ -5019,35 +5072,6 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         state.stamp = stamp;
     }
     refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
-    };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            // Keep local plans when the newer folder copy is malformed or newer than this build.
-            if store::folder_copy_checked(&text).is_err() {
-                return;
-            }
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
-        }
-    }
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
@@ -5749,30 +5773,61 @@ mod portal_tests {
 
     #[test]
     #[ignore = "requires a display"]
-    fn failed_folder_write_presents_an_error() {
+    fn failed_folder_writes_alert_once_and_keep_a_banner_until_a_write_succeeds() {
         adw::init().unwrap();
         let window = adw::Window::new();
         window.present();
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let folder = dir.join("sync");
-        std::fs::create_dir_all(folder.join("user.json")).unwrap();
+        let copy = folder.join("user.json");
+        std::fs::create_dir_all(&copy).unwrap();
         let mut data = UserData::default();
         data.preferences.folder_sync_enabled = true;
         data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        let banner = adw::Banner::new("");
         let mut alert_shown = false;
-        sync_folder(
-            &dir,
-            &data,
-            Some(window.upcast_ref()),
-            None,
-            &mut alert_shown,
+        let mut save = || {
+            sync_folder(
+                &dir,
+                &data,
+                Some(window.upcast_ref()),
+                Some(&banner),
+                &mut alert_shown,
+            )
+        };
+        let heading = || {
+            let alert = window.visible_dialog().and_downcast::<adw::AlertDialog>();
+            alert.unwrap().heading().unwrap()
+        };
+
+        save();
+        assert_eq!(heading(), "Folder sync failed");
+        assert_eq!(window.dialogs().n_items(), 1);
+        assert!(banner.is_revealed());
+        assert_eq!(banner.title(), SYNC_FAILED);
+        save();
+        assert_eq!(
+            window.dialogs().n_items(),
+            1,
+            "Only the first failure alerts"
         );
+        assert!(banner.is_revealed());
+
+        std::fs::remove_dir(&copy).unwrap();
+        save();
+        assert!(!banner.is_revealed());
+        assert!(copy.is_file());
+
+        // A success rearms the alert, and a newer copy names its own reason.
+        let newer = r#"{"version":9999}"#;
+        std::fs::write(&copy, newer).unwrap();
+        save();
+        assert_eq!(heading(), "Folder sync paused");
+        assert_eq!(window.dialogs().n_items(), 2);
+        assert!(banner.is_revealed());
+        assert_eq!(banner.title(), SYNC_PAUSED);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
         std::fs::remove_dir_all(dir).unwrap();
-        let alert = window
-            .visible_dialog()
-            .and_downcast::<adw::AlertDialog>()
-            .unwrap();
-        assert_eq!(alert.heading().as_deref(), Some("Folder sync failed"));
         window.close();
     }
 

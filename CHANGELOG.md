@@ -10,12 +10,22 @@ Term Organize is unofficial and is not affiliated with, endorsed by, or sponsore
 - See how many people are waiting and check College of Professional Studies restrictions. A section with a queue counts as closed.
 - Include final exams in calendar exports and skip empty calendars. Changing a duplicate course row leaves its other copies alone.
 - Choose a sync folder with the desktop picker and see an error if the copy fails. Exports and sync copies omit student name and ID fields, the imported filename and the sync path.
+- Keep the current plans and folder copy when an imported file is malformed or from a newer app version, and show an error.
+- Never replace a folder copy from a newer app version. Folder sync pauses and a banner gives the reason.
 - Query the catalog and degree plans through the optional local MCP server built from source. See [MCP.md](docs/MCP.md).
+
+### Banner catalogs and credits (from [#39](https://github.com/AlexmChadwick/term-organize-linux/pull/39))
+
+- A variable-credit course with no default from Banner now starts at the low end of its range instead of 4 credits. Refreshing a course also replaces its stored credit range and default.
+- Loading a term adjusts saved credit choices only in schedules and degree-plan terms for that term. Completed courses and unset schedule choices are left alone.
+- Selecting another term discards the pending download. A failed download returns the menu to the open term and keeps the other terms available to retry.
+- Banner requests are tried up to four times after rate limits, server errors and dropped connections. Incomplete pages or pages for the wrong term stop a refresh before it changes the catalog.
+- Course titles and instructor names with doubly encoded characters display correctly. Watched sections take labels from the open catalog only when it is for the same term.
 
 ### Distribution
 
 - Build the Flatpak from pinned sources without network access during compilation. The bundle includes Poppler's PDF text extractor.
-- Check the installed catalogs, icons, desktop entry and license texts in the Flatpak, AppImage and native tarball.
+- Check the installed catalogs, icons, desktop entry and license texts in the Flatpak, AppImage and native tarball. Each includes the Rust standard library notices from its compiler.
 - Register the optional GNOME Shell search provider system-wide and install its D-Bus service per user.
 - Preserve refreshed catalogs during a reinstall.
 
