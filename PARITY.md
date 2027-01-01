@@ -73,7 +73,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `DegreeAudit.swift` greedy fill, substitutions, petitions, waivers, rebalance, NUpath, minimums | `degree_audit.rs` and `nupath.rs`. Petition questions (`petition.rs`) are a section on the degree plan: same-as-requirement, any number, or a different minimum, plus near misses | ported |
 | Equivalences, renumbered courses, title match | `equivalences.rs` groups, `titles_alike`, `cross_list_equivalent`. Degree Plans asks “Does CS 2510 count as CS 2100?” for a plan course the term does not list (`suggestions.rs`). Yes declares an equivalence. No is remembered in `dismissed-equivalences.txt` | ported |
 | Older-term offering history and catalog entries | `offering.rs` and `course_info.rs`. Degree Plans → Check older terms asks Banner, caches the answers, shows offering summaries, and suggests semester moves (`reorder.rs`) | ported |
-| Student name and ID | Kept only when present in an import. Left out of exports and folder sync | ported |
+| Student name and ID | Kept only when present in an import. Left out of exports and folder sync. Linux has no opt-in to include them | partial |
 
 ## Seats, rooms, professors, Up Next
 

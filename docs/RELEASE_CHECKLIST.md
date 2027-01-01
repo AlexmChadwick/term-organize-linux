@@ -45,7 +45,7 @@ packaging/write-release-notes.sh "$RELEASE_TAG" | cmp - docs/RELEASE_NOTES_1.1.0
 cmp LICENSE data/legal/LICENSE.txt
 ```
 
-The Flatpak source list covers 203 registry archives across the workspace. If dependencies change, regenerate with `python3 packaging/cargo-sources.py > packaging/cargo-sources.json` and review the diff. Never edit catalog snapshots by hand.
+If dependencies change, regenerate with `python3 packaging/cargo-sources.py > packaging/cargo-sources.json` and review the diff. Never edit catalog snapshots by hand.
 
 ## 2. Run tests and linters
 

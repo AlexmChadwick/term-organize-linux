@@ -50,7 +50,7 @@ flatpak run io.github.alexmchadwick.term_organize_linux.TermOrganize
 
 ### Folder sync
 
-Use **Settings > Choose sync folder** to select a dedicated folder through the desktop picker. Enabling **Sync with a folder** replaces `user.json` there with the current copy. If the app reports a sync failure, check permissions and free space. Flatpak has no general home access. If needed, grant only the chosen folder, restart the app and select it again. Replace the example folder with your own.
+Use **Settings > Choose sync folder** to select a dedicated folder through the desktop picker. Enabling **Sync with a folder** replaces `user.json` there with the current copy. At launch, a newer folder copy replaces the plans on this computer. A malformed copy or a copy from a newer app version is left unused. If the app reports a sync failure, check permissions and free space. Flatpak has no general home access. If needed, grant only the chosen folder, restart the app and select it again. Replace the example folder with your own.
 
 ```bash
 flatpak override --user --filesystem="$HOME/TermOrganizeSync" io.github.alexmchadwick.term_organize_linux.TermOrganize
@@ -60,7 +60,7 @@ PDF and JSON exports and the synced copy omit student name and ID fields. The im
 
 ## AppImage
 
-The Ubuntu 24.04 build requires host glibc 2.39 or newer. The highest glibc version required by the extracted binaries and libraries is `GLIBC_2.39`. GTK and libadwaita are bundled. On Ubuntu 24.04, install `libfuse2t64` for mounting and `poppler-utils` for PDF import. To run without FUSE, use `--appimage-extract-and-run`.
+The Ubuntu 24.04 build requires host glibc 2.39 or newer. GTK and libadwaita are bundled. On Ubuntu 24.04, install `libfuse2t64` for mounting and `poppler-utils` for PDF import. To run without FUSE, use `--appimage-extract-and-run`.
 
 ```bash
 chmod +x TermOrganize-v1.1.0-x86_64.AppImage

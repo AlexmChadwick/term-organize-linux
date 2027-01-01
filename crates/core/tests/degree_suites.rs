@@ -3580,7 +3580,7 @@ fn formatsLikeTheAudit() {
         "Summer Session A 2027 (4.0 Hours) "
     );
     assert_eq!(SEPARATOR.len(), 115);
-    let text = degree_format::text(&plan, degree_format::now_unix(), false);
+    let text = degree_format::text(&plan, degree_format::now_unix());
     assert!(!text.contains("StudentID"));
     assert!(text.contains("Degree Audit Plan Name:\tNew Plan"));
     assert!(text.contains("Program:\t\tCS-B-CSCI-BSCS"));
@@ -3592,22 +3592,20 @@ fn legacy_export_flag_cannot_include_student_details_in_text_or_pdf() {
     let plan = degree_format::parse(SAMPLE_EXPORT, source).unwrap().plan;
     let name = plan.student_name.as_deref().unwrap();
     let id = plan.student_id.as_deref().unwrap();
-    for flag in [false, true] {
-        let text = degree_format::text(&plan, 0, flag);
-        let pdf = degree_format::pdf_text(&degree_format::pdf(&plan, 0, flag));
-        for export in [text, pdf] {
-            assert!(export.contains(&plan.name));
-            assert!(!export.contains(name));
-            assert!(!export.contains(id));
-            assert!(!export.contains("audit.pdf"));
-        }
+    let text = degree_format::text(&plan, 0);
+    let pdf = degree_format::pdf_text(&degree_format::pdf(&plan, 0));
+    for export in [text, pdf] {
+        assert!(export.contains(&plan.name));
+        assert!(!export.contains(name));
+        assert!(!export.contains(id));
+        assert!(!export.contains("audit.pdf"));
     }
 }
 
 #[test]
 fn pdfRoundTrip() {
     let original = degree_format::parse(SAMPLE_EXPORT, None).unwrap().plan;
-    let pdf = degree_format::pdf(&original, degree_format::now_unix(), true);
+    let pdf = degree_format::pdf(&original, degree_format::now_unix());
     let text = degree_format::pdf_text(&pdf);
     let parsed = degree_format::parse(&text, None).unwrap().plan;
     assert_eq!(parsed.name, original.name);
@@ -3687,7 +3685,7 @@ fn longPlansSpanPages() {
             )
         })
         .collect();
-    let pdf = degree_format::pdf(&plan, degree_format::now_unix(), false);
+    let pdf = degree_format::pdf(&plan, degree_format::now_unix());
     let parsed = degree_format::parse(&degree_format::pdf_text(&pdf), None)
         .unwrap()
         .plan;

@@ -32,7 +32,7 @@ Course, section, seat, and instructor data comes from Northeastern's public Bann
 
 ### Folder sync
 
-In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy. The app checks for a newer copy at launch. A sync error means the folder copy was not updated.
+In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy. At launch, a newer folder copy replaces the plans on this computer. A malformed copy or a copy from a newer app version is left unused, and the plans on this computer stay. A sync error means the folder copy was not updated.
 
 Flatpak uses the desktop folder picker. If the sandbox cannot write to the selected folder, grant access only to that folder, restart the app and select it again. For example, for an existing `TermOrganizeSync` folder in your home directory, run
 
@@ -167,7 +167,7 @@ Run `python3 packaging/test-third-party-licenses.py` to check the embedded notic
 
 For complete x86_64 builds, follow the [release checklist](docs/RELEASE_CHECKLIST.md). The Flatpak script fetches a pushed Git commit and the archives in `packaging/cargo-sources.json`, then builds with downloads disabled. The native script stages the tarball before running linuxdeploy with the GTK 4 plugin. Both scripts leave unsigned files in `dist/`.
 
-All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`. The AppImage and native tarball use the host's `pdftotext` for PDF import.
+All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`.
 
 ## Local MCP server
 

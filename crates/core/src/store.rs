@@ -492,9 +492,8 @@ pub fn keep_one_primary(data: &mut UserData) {
     }
 }
 
-/// The legacy inclusion flag is accepted for callers of the old API but can no
-/// longer opt an export into sharing student details.
-pub fn export_json(data: &UserData, _include_student: bool) -> String {
+/// JSON exports omit student details and this device's sync destination.
+pub fn export_json(data: &UserData) -> String {
     let mut copy = data.clone();
     copy.preferences.folder_sync_path = None;
     copy.preferences.folder_sync_enabled = false;
@@ -530,7 +529,7 @@ pub fn write_folder_copy(local_dir: &Path, data: &UserData) -> std::io::Result<(
     let tmp = dir.join(format!(".termorganize-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::File::create_new(&tmp)?;
     let result = file
-        .write_all(export_json(data, false).as_bytes())
+        .write_all(export_json(data).as_bytes())
         .and_then(|_| file.sync_all())
         .and_then(|_| std::fs::rename(&tmp, dir.join("user.json")));
     if result.is_err() {
@@ -546,6 +545,34 @@ pub fn import_json(text: &str) -> UserData {
     data.preferences.folder_sync_enabled = false;
     keep_one_primary(&mut data);
     data
+}
+
+/// Import a user file and keep this device's folder sync destination.
+/// Values in the imported file are ignored.
+pub fn import_json_keeping_device_sync(text: &str, local: &UserData) -> UserData {
+    let mut data = import_json(text);
+    data.preferences.folder_sync_path = local.preferences.folder_sync_path.clone();
+    data.preferences.folder_sync_enabled = local.preferences.folder_sync_enabled;
+    data
+}
+
+/// Accept a folder copy only when it is JSON this build can read.
+/// Malformed files and newer `version` values are rejected so launch keeps local plans.
+pub fn folder_copy_checked(text: &str) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("folder copy is malformed JSON ({error})"))?;
+    let Some(object) = value.as_object() else {
+        return Err("folder copy is malformed JSON (expected an object)".into());
+    };
+    if let Some(version) = object.get("version") {
+        let Some(version) = version.as_i64() else {
+            return Err("folder copy is malformed JSON (version is not an integer)".into());
+        };
+        if version > i64::from(crate::model::USER_FILE_VERSION) {
+            return Err(format!("folder copy has unknown newer version {version}"));
+        }
+    }
+    Ok(())
 }
 
 /// Restore device-only fields from the matching local plan on a folder pull.
@@ -667,16 +694,14 @@ mod tests {
         data.degree_plans.push(plan);
         let original = data.clone();
 
-        for legacy_setting in [false, true] {
-            let text = export_json(&data, legacy_setting);
-            assert!(!text.contains("folderSyncPath"));
-            assert!(!text.contains("importedFrom"));
-            assert!(!text.contains("/home/fixture"));
-            assert!(!text.contains("Private"));
-            let copy: UserData = serde_json::from_str(&text).unwrap();
-            assert!(!copy.preferences.folder_sync_enabled);
-            assert_eq!(copy.degree_plans[0].name, "Plan");
-        }
+        let text = export_json(&data);
+        assert!(!text.contains("folderSyncPath"));
+        assert!(!text.contains("importedFrom"));
+        assert!(!text.contains("/home/fixture"));
+        assert!(!text.contains("Private"));
+        let copy: UserData = serde_json::from_str(&text).unwrap();
+        assert!(!copy.preferences.folder_sync_enabled);
+        assert_eq!(copy.degree_plans[0].name, "Plan");
         assert_eq!(data, original);
     }
 
@@ -695,6 +720,38 @@ mod tests {
         );
         assert_eq!(imported.preferences.folder_sync_path, None);
         assert!(!imported.preferences.folder_sync_enabled);
+    }
+
+    #[test]
+    fn import_keeps_the_local_sync_destination() {
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some("/home/local/Sync".into());
+        let imported = import_json_keeping_device_sync(
+            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"}}"#,
+            &local,
+        );
+        assert_eq!(
+            imported.preferences.folder_sync_path.as_deref(),
+            Some("/home/local/Sync")
+        );
+        assert!(imported.preferences.folder_sync_enabled);
+        let cleared = import_json_keeping_device_sync(
+            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"}}"#,
+            &UserData::default(),
+        );
+        assert_eq!(cleared.preferences.folder_sync_path, None);
+        assert!(!cleared.preferences.folder_sync_enabled);
+    }
+
+    #[test]
+    fn folder_copy_rejects_malformed_and_newer_version_files() {
+        assert!(folder_copy_checked("not json").is_err());
+        assert!(folder_copy_checked("[]").is_err());
+        assert!(folder_copy_checked(r#"{"version":"new"}"#).is_err());
+        let newer = crate::model::USER_FILE_VERSION + 1;
+        assert!(folder_copy_checked(&format!(r#"{{"version":{newer}}}"#)).is_err());
+        assert!(folder_copy_checked(r#"{"version":1,"degreePlans":[]}"#).is_ok());
     }
 
     #[test]
@@ -755,7 +812,7 @@ mod tests {
         };
         let mut shared = local.clone();
         shared.degree_plans.push(folder_only.clone());
-        let folder = export_json(&shared, false);
+        let folder = export_json(&shared);
         let imported = import_folder_json(&folder, &local);
         let find = |id: &uuid::Uuid| {
             imported

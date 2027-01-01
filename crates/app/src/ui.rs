@@ -75,6 +75,10 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    /// Persistent folder-sync warning. Hidden after the next successful write.
+    sync_banner: Option<adw::Banner>,
+    /// True after the first folder-sync failure alert in this window.
+    sync_alert_shown: bool,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -276,6 +280,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         dismissed_pairs: gap::load_dismissed(),
         missing_watch: HashSet::new(),
         stamp,
+        sync_banner: None,
+        sync_alert_shown: false,
     }));
     load_saved_requirements(&state);
 
@@ -333,7 +339,13 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
+    let sync_banner = adw::Banner::new(
+        "Folder sync failed. Plans are saved on this computer only until a write succeeds.",
+    );
+    sync_banner.set_button_label(Some("Settings"));
+    sync_banner.set_revealed(false);
     column.append(&header);
+    column.append(&sync_banner);
     column.append(&split);
     toast.set_child(Some(&column));
 
@@ -369,6 +381,11 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
     }));
+    shell.borrow_mut().state.borrow_mut().sync_banner = Some(sync_banner.clone());
+    sync_banner.connect_button_clicked({
+        let shell = shell.clone();
+        move |_| open_settings(&shell)
+    });
     gap::install_css();
     gap::install_term_menu(&shell, smoke);
 
@@ -3934,7 +3951,7 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
             return;
         };
         (
-            degree_format::pdf(plan, degree_format::now_unix(), false),
+            degree_format::pdf(plan, degree_format::now_unix()),
             format!("{}.pdf", plan.name),
         )
     };
@@ -3945,7 +3962,7 @@ fn export_user(shell: &Rc<RefCell<Shell>>) {
     let text = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        store::export_json(&state.data, false)
+        store::export_json(&state.data)
     };
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
@@ -4510,7 +4527,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
     data_group.set_description(Some(
-        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync writes your current plans there.",
+        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync writes your current plans there. At launch, a newer folder copy replaces the plans on this computer.",
     ));
     let prefs = shell.borrow().state.borrow().data.preferences.clone();
     let path_row = adw::ActionRow::new();
@@ -4662,11 +4679,10 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
-        let imported = store::import_json(&text);
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data = imported;
+            state.data = store::import_json_keeping_device_sync(&text, &state.data);
             persist(&mut state);
         }
         refresh(&shell);
@@ -4873,13 +4889,30 @@ fn save_error(parent: Option<&gtk::Window>, heading: &str, message: &str) {
     dialog.present(parent);
 }
 
-fn sync_folder(local: &std::path::Path, data: &UserData, parent: Option<&gtk::Window>) {
+fn sync_folder(
+    local: &std::path::Path,
+    data: &UserData,
+    parent: Option<&gtk::Window>,
+    banner: Option<&adw::Banner>,
+    alert_shown: &mut bool,
+) {
     if store::write_folder_copy(local, data).is_err() {
-        save_error(
-            parent,
-            "Folder sync failed",
-            "Changes were saved locally. Choose a writable sync folder in Settings and check the available space.",
-        );
+        if !*alert_shown {
+            save_error(
+                parent,
+                "Folder sync failed",
+                "Changes were saved locally. Choose a writable sync folder in Settings and check the available space.",
+            );
+            *alert_shown = true;
+        }
+        if let Some(banner) = banner {
+            banner.set_revealed(true);
+        }
+        return;
+    }
+    *alert_shown = false;
+    if let Some(banner) = banner {
+        banner.set_revealed(false);
     }
 }
 
@@ -4898,7 +4931,14 @@ fn persist(state: &mut State) {
     };
     state.data = data;
     state.stamp = stamp;
-    sync_folder(&local, &state.data, parent.as_ref());
+    let banner = state.sync_banner.clone();
+    sync_folder(
+        &local,
+        &state.data,
+        parent.as_ref(),
+        banner.as_ref(),
+        &mut state.sync_alert_shown,
+    );
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -4994,6 +5034,10 @@ fn pull_folder(data: &mut UserData) {
     let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
     if store::should_pull_folder(remote_time, local_time) {
         if let Ok(text) = std::fs::read_to_string(remote) {
+            // Keep local plans when the newer folder copy is malformed or newer than this build.
+            if store::folder_copy_checked(&text).is_err() {
+                return;
+            }
             let imported = store::import_folder_json(&text, data);
             let scheme = data.preferences.color_scheme.clone();
             let minutes = data.preferences.seat_check_minutes;
@@ -5607,7 +5651,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
                 .degree
                 .and_then(|id| state.data.degree_plans.iter().find(|p| p.id == id))
             {
-                lines.push(degree_format::text(plan, degree_format::now_unix(), false));
+                lines.push(degree_format::text(plan, degree_format::now_unix()));
             }
         }
         _ => {
@@ -5715,7 +5759,14 @@ mod portal_tests {
         let mut data = UserData::default();
         data.preferences.folder_sync_enabled = true;
         data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
-        sync_folder(&dir, &data, Some(window.upcast_ref()));
+        let mut alert_shown = false;
+        sync_folder(
+            &dir,
+            &data,
+            Some(window.upcast_ref()),
+            None,
+            &mut alert_shown,
+        );
         std::fs::remove_dir_all(dir).unwrap();
         let alert = window
             .visible_dialog()

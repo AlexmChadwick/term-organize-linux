@@ -121,6 +121,13 @@ The `glib` crate adapts its `function_name!` macro from `stdext` (MIT). In
 `icu_provider`, the `fxhash_32` function comes from `rust-lang/rustc-hash`
 (Apache-2.0 OR MIT).
 
+The compiled programs include the Rust standard library. It is copyright the
+Rust project developers and is available under the MIT license or the Apache
+License 2.0. The toolchain ships those texts as `share/doc/rust/LICENSE-MIT`
+and `share/doc/rust/LICENSE-APACHE`:
+<https://github.com/rust-lang/rust/blob/master/LICENSE-MIT> and
+<https://github.com/rust-lang/rust/blob/master/LICENSE-APACHE>.
+
 The AppImage bundles GTK 4, libadwaita, GLib and other shared libraries.
 Their distribution copyright and license files are under
 `usr/share/doc/<package>/copyright` in the extracted AppImage.

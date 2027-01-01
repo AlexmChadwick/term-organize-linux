@@ -257,8 +257,8 @@ pub fn printed_line(unix: i64) -> String {
     format!("Printed:  {}", format_ny(unix))
 }
 
-/// Retain the legacy flag for callers, but always omit student identity fields.
-pub fn header_lines(plan: &DegreePlan, unix: i64, _include_student: bool) -> Vec<String> {
+/// Degree-plan headers omit student identity fields.
+pub fn header_lines(plan: &DegreePlan, unix: i64) -> Vec<String> {
     let program = plan.program.as_deref().unwrap_or("");
     vec![
         printed_line(unix),
@@ -282,8 +282,8 @@ pub fn body_lines(plan: &DegreePlan) -> Vec<(i32, String)> {
     lines
 }
 
-pub fn text(plan: &DegreePlan, unix: i64, include_student: bool) -> String {
-    let mut lines = header_lines(plan, unix, include_student);
+pub fn text(plan: &DegreePlan, unix: i64) -> String {
+    let mut lines = header_lines(plan, unix);
     for (indent, line) in body_lines(plan) {
         lines.push(format!("{}{line}", "  ".repeat(indent as usize)));
     }
@@ -440,10 +440,10 @@ fn place_line(
 }
 
 /// A simple PDF (Helvetica) matching the audit's line layout.
-pub fn pdf(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<u8> {
+pub fn pdf(plan: &DegreePlan, unix: i64) -> Vec<u8> {
     let mut pages: Vec<Vec<String>> = vec![vec![]];
     let mut baseline = 788.0_f64;
-    for line in header_lines(plan, unix, include_student) {
+    for line in header_lines(plan, unix) {
         let drawn = line.replace('\t', " ");
         let font = if drawn.starts_with("Degree Audit") || drawn.starts_with("Program:") {
             "F2"
