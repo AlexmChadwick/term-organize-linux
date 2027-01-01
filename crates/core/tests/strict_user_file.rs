@@ -19,7 +19,8 @@ fn a_record_or_preferences_that_fail_to_decode_are_refused() {
         ("preferences", json!([])),
         ("preferences", json!("text")),
     ] {
-        let mut file: serde_json::Value = serde_json::from_str(&store::export_json(&local)).unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_str(&store::export_json(&local)).unwrap();
         file[field] = bad.clone();
         let bytes = serde_json::to_vec(&file).unwrap();
         std::fs::write(dir.join("user.json"), &bytes).unwrap();
