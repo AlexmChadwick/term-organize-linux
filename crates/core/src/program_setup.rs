@@ -198,7 +198,27 @@ mod tests {
         let archived = "archive/2023-2024/undergraduate/example/";
         assert_eq!(program_path(archived, year), None);
         assert_eq!(legacy_program_path(archived).as_deref(), Some(expected));
+        // A copied link can carry the page's open tab as a fragment.
         for path in [
+            "undergraduate/example/#programrequirementstext",
+            "undergraduate/example#programrequirementstext",
+            "https://catalog.northeastern.edu/undergraduate/example/#text",
+        ] {
+            assert_eq!(program_path(path, year).as_deref(), Some(expected));
+            assert_eq!(legacy_program_path(path).as_deref(), Some(expected));
+        }
+        let archived = "archive/2023-2024/undergraduate/example/#programrequirementstext";
+        assert_eq!(program_path(archived, year), None);
+        assert_eq!(
+            program_path(archived, CatalogYear::new(2023)).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(legacy_program_path(archived).as_deref(), Some(expected));
+        for path in [
+            "#programrequirementstext",
+            "https://example.org/undergraduate/example/#text",
+            "undergraduate/../invalid/#text",
+            "graduate/example/?data=1#text",
             "https://example.org/undergraduate/example/",
             "https://example.org/archive/2023-2024/undergraduate/example/",
             "archive/2023-2025/undergraduate/example/",

@@ -1087,6 +1087,18 @@ mod tests {
     }
 
     #[test]
+    fn audit_saved_from_a_fragment_link_keeps_its_program() {
+        for path in [
+            "undergraduate/example/#programrequirementstext",
+            "archive/2023-2024/undergraduate/example/#programrequirementstext",
+        ] {
+            let old = file_rules(2026, "Imported program", path);
+            let previous = previous_program(&DegreePlan::default(), Some(&legacy(old))).unwrap();
+            assert_eq!(previous.path, "undergraduate/example/");
+        }
+    }
+
+    #[test]
     fn archived_audit_matches_only_the_same_program_in_another_year() {
         let dir = std::env::temp_dir().join(format!("archived-{}", Uuid::new_v4()));
         let mut plan = DegreePlan {
@@ -1230,6 +1242,15 @@ mod tests {
         let other = file_rules(2026, "Other, MS", "graduate/other/");
         fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
         assert_eq!(saved_for(&dir, &repo, plan), None);
+
+        // A link saved with a fragment still names the same program.
+        let linked = file_rules(
+            2026,
+            "Imported program",
+            "undergraduate/example/#programrequirementstext",
+        );
+        fs::write(&path, serde_json::to_vec(&linked).unwrap()).unwrap();
+        assert_eq!(saved_for(&dir, &repo, plan), Some(legacy(linked)));
 
         // Once the cached copy for the selected year exists it wins and its
         // year matches the plan, so no label is needed.
