@@ -87,7 +87,8 @@ pub fn legacy_program_path(input: &str) -> Option<String> {
 }
 
 fn validated_program_path(input: &str, selected_year: Option<CatalogYear>) -> Option<String> {
-    let input = input.trim();
+    // A fragment names a place on the page, not a different program.
+    let input = input.split('#').next().unwrap_or_default().trim();
     let path = input
         .strip_prefix(CatalogEditions::SITE)
         .unwrap_or(input)
