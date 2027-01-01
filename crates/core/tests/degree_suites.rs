@@ -2183,6 +2183,7 @@ fn loaded_index() -> CatalogIndex {
         credit_hours: None,
         credit_hour_low: None,
         credit_hour_high: None,
+        credit_hour_indicator: None,
         restrictions: None,
     };
     CatalogIndex::build(TermCatalog {
@@ -3941,7 +3942,8 @@ fn newPlanDraftCopiesTheLatestPlanAndAddsSchedules() {
         created_at: 0.0,
         updated_at: 0.0,
     };
-    let draft = planlogic::new_degree_plan_draft("Draft", Some(&source), &[schedule], 2026, 10);
+    let draft =
+        planlogic::new_degree_plan_draft("Draft", Some(&source), &[schedule], &[], 2026, 10);
     assert_eq!(draft.completed.len(), source.completed.len());
     assert_ne!(draft.completed[0].id, source.completed[0].id);
     let spring = draft
