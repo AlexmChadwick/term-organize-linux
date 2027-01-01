@@ -75,6 +75,11 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    folder_sync: store::FolderSync,
+    sync_row: glib::WeakRef<adw::SwitchRow>,
+    sync_toast: glib::WeakRef<adw::Toast>,
+    /// Carries notices out of `persist`, which has no window to report to.
+    toasts: adw::ToastOverlay,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -206,7 +211,11 @@ fn install_actions(app: &adw::Application) {
     app.set_menubar(Some(&menu));
 }
 
-fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
+fn present(
+    app: &adw::Application,
+    open: Option<String>,
+    smoke: bool,
+) -> Option<Rc<RefCell<Shell>>> {
     let Some(index) = load_index() else {
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -222,7 +231,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         label.set_margin_end(24);
         window.set_content(Some(&label));
         window.present();
-        return;
+        return None;
     };
     let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
     if data.preferences.selected_term_code.is_none() {
@@ -236,7 +245,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             stamp = next;
         }
     }
-    pull_folder(&mut data);
+    let mut folder_sync = store::FolderSync::default();
+    let folder_error = folder_sync.pull(&store::data_dir(), &mut data).err();
     let before = serde_json::to_string(&data).unwrap_or_default();
     planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
     if serde_json::to_string(&data).unwrap_or_default() != before {
@@ -274,6 +284,10 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         dismissed_pairs: gap::load_dismissed(),
         missing_watch: HashSet::new(),
         stamp,
+        folder_sync,
+        sync_row: glib::WeakRef::new(),
+        sync_toast: glib::WeakRef::new(),
+        toasts: adw::ToastOverlay::new(),
     }));
     load_saved_requirements(&state);
 
@@ -327,7 +341,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     menu_button.set_menu_model(Some(&menu_model()));
     header.pack_end(&menu_button);
 
-    let toast = adw::ToastOverlay::new();
+    let toast = state.borrow().toasts.clone();
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
@@ -447,6 +461,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.set_default_size(1440, 900);
     }
     window.present();
+    update_folder_notice(&shell.borrow().state.borrow(), folder_error.as_deref());
     if smoke {
         let app = app.clone();
         let window = window.clone();
@@ -468,6 +483,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
         });
     }
+    Some(shell)
 }
 
 fn fill(widget: &impl IsA<gtk::Widget>) {
@@ -3930,7 +3946,7 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let include = state.data.preferences.include_student_in_export;
         (
             degree_format::pdf(plan, degree_format::now_unix(), include),
-            format!("{}.pdf", plan.name),
+            degree_format::pdf_filename(plan, include),
         )
     };
     save_bytes(shell, &name, &bytes, "Degree plan PDF saved");
@@ -4530,16 +4546,16 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     });
     data_group.add(&include);
     let sync_on = adw::SwitchRow::new();
+    sync_on.set_widget_name("folder-sync");
     sync_on.set_title("Sync with a folder");
-    sync_on.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_enabled,
-    );
+    sync_on.set_use_markup(false);
+    {
+        let shell = shell.borrow();
+        let state = shell.state.borrow();
+        sync_on.set_active(state.data.preferences.folder_sync_enabled);
+        state.sync_row.set(Some(&sync_on));
+        update_folder_notice(&state, None);
+    }
     sync_on.connect_active_notify({
         let shell = shell.clone();
         move |row| {
@@ -4551,6 +4567,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     });
     data_group.add(&sync_on);
     let path_row = adw::EntryRow::new();
+    path_row.set_widget_name("folder-sync-path");
     path_row.set_title("Folder");
     path_row.set_text(
         &shell
@@ -4563,7 +4580,9 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             .clone()
             .unwrap_or_default(),
     );
-    path_row.connect_changed({
+    // Saving writes to the folder, so wait until the whole path is entered.
+    path_row.set_show_apply_button(true);
+    path_row.connect_apply({
         let shell = shell.clone();
         move |row| {
             let text = row.text().trim().to_string();
@@ -4588,7 +4607,12 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     import.set_activatable(true);
     import.connect_activated({
         let shell = shell.clone();
-        move |_| import_user(&shell)
+        let parent = window.downgrade();
+        move |_| {
+            if let Some(window) = parent.upgrade() {
+                import_user(&shell, &window);
+            }
+        }
     });
     data_group.add(&import);
     page.add(&data_group);
@@ -4650,25 +4674,50 @@ fn greet(shell: &Rc<RefCell<Shell>>) {
     dialog.present(Some(&window));
 }
 
-fn import_user(shell: &Rc<RefCell<Shell>>) {
+fn import_user(shell: &Rc<RefCell<Shell>>, parent: &adw::PreferencesWindow) {
     let dialog = gtk::FileDialog::builder()
         .title("Import Term Organize data")
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
-    dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
-        let Ok(file) = result else { return };
-        let Some(path) = file.path() else { return };
-        let Ok(text) = std::fs::read_to_string(path) else {
+    let window = parent.clone();
+    dialog.open(Some(parent), None::<&gio::Cancellable>, move |result| {
+        let file = match result {
+            Ok(file) => file,
+            Err(error)
+                if error.matches(gtk::DialogError::Dismissed)
+                    || error.matches(gtk::DialogError::Cancelled) =>
+            {
+                return
+            }
+            Err(_) => {
+                window.add_toast(adw::Toast::new("Could not open the backup chooser"));
+                return;
+            }
+        };
+        let Some(path) = file.path() else {
+            window.add_toast(adw::Toast::new("Could not open the selected backup"));
             return;
         };
-        let imported = store::import_json(&text);
+        let restored = store::restore_backup(
+            &store::data_dir(),
+            &path,
+            &shell.borrow().state.borrow().stamp,
+        );
+        let (data, stamp) = match restored {
+            Ok(saved) => saved,
+            Err(error) => {
+                window.add_toast(adw::Toast::new(&format!("Import failed. {error}")));
+                return;
+            }
+        };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data = imported;
-            persist(&mut state);
+            state.data = data;
+            state.stamp = stamp;
+            update_folder_notice(&state, None);
         }
+        window.close();
         refresh(&shell);
         toast(&shell, "Data imported");
     });
@@ -4841,17 +4890,47 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
 }
 
 fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
+    if let Ok((data, stamp)) = state
+        .folder_sync
+        .save(&store::data_dir(), &state.data, &state.stamp)
+    {
         state.data = data;
         state.stamp = stamp;
     }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
+    let notice = state.folder_sync.take_notice();
+    update_folder_notice(state, notice.as_deref());
+}
+
+fn folder_paused_toast(error: &str) -> adw::Toast {
+    let toast = adw::Toast::new(&folder_paused_message(error));
+    toast.set_use_markup(false);
+    toast.set_timeout(0);
+    toast
+}
+
+fn folder_paused_message(error: &str) -> String {
+    format!("Folder sync paused. {error}. Reopen the app to retry.")
+}
+
+fn update_folder_notice(state: &State, new_error: Option<&str>) {
+    let message = state
+        .folder_sync
+        .pause_reason(&state.data)
+        .map(folder_paused_message);
+    if let Some(row) = state.sync_row.upgrade() {
+        row.set_subtitle(message.as_deref().unwrap_or_default());
+    }
+    // Do not leave a persistent warning for the previous folder behind Settings.
+    if let Some(toast) = state.sync_toast.upgrade() {
+        if toast.title().as_deref() == message.as_deref() {
+            return;
         }
+        toast.dismiss();
+    }
+    if let Some(error) = new_error {
+        let toast = folder_paused_toast(error);
+        state.sync_toast.set(Some(&toast));
+        state.toasts.add_toast(toast);
     }
 }
 
@@ -4931,33 +5010,9 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         let mut state = shell.state.borrow_mut();
         state.data = data;
         state.stamp = stamp;
+        update_folder_notice(&state, None);
     }
     refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
-    };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
-        }
-    }
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
@@ -5639,6 +5694,84 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod folder_sync_tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "run under Xvfb with an empty TERMORGANIZE_DATA directory in CI"]
+    fn startup_and_settings_show_the_pause_for_the_selected_folder() {
+        adw::init().unwrap();
+        let dir = PathBuf::from(std::env::var_os("TERMORGANIZE_DATA").unwrap());
+        assert!(dir.read_dir().unwrap().next().is_none());
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("user.json"), r#"{"version":2,"plans":[]}"#).unwrap();
+        std::fs::write(
+            second.join("user.json"),
+            r#"{"plans":[null],"searchHistory":["CS"]}"#,
+        )
+        .unwrap();
+        let mut data = UserData::default();
+        data.preferences.has_completed_onboarding = true;
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(first.display().to_string());
+        store::save_user(&dir, &data).unwrap();
+
+        let app = adw::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let shell = present(&app, None, true).unwrap();
+        let toast = shell.borrow().state.borrow().sync_toast.upgrade().unwrap();
+        assert_eq!(toast.timeout(), 0);
+        assert!(toast.title().unwrap().contains("newer version"));
+        drop(toast);
+        let main = app.windows()[0]
+            .clone()
+            .downcast::<adw::ApplicationWindow>()
+            .unwrap();
+        main.lookup_action("settings").unwrap().activate(None);
+        let settings = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|widget| widget.downcast::<adw::PreferencesWindow>().ok())
+            .unwrap();
+        let row = find_named(settings.upcast_ref(), "folder-sync")
+            .unwrap()
+            .downcast::<adw::SwitchRow>()
+            .unwrap();
+        let path = find_named(settings.upcast_ref(), "folder-sync-path")
+            .unwrap()
+            .downcast::<adw::EntryRow>()
+            .unwrap();
+        let subtitle = || row.subtitle().unwrap_or_default();
+        let choose = |folder: &std::path::Path| {
+            path.set_text(&folder.display().to_string());
+            path.emit_by_name::<()>("apply", &[]);
+        };
+        assert!(subtitle().contains("paused"));
+        assert!(subtitle().contains("newer version"));
+        row.set_active(false);
+        assert!(!subtitle().contains("paused"));
+        choose(&second);
+        row.set_active(true);
+        assert!(subtitle().contains("plans"));
+        choose(&first);
+        assert!(subtitle().contains("newer version"));
+        let empty = dir.join("empty");
+        path.set_text(&empty.display().to_string());
+        assert!(!empty.exists(), "typing wrote to an unapplied folder");
+        assert!(subtitle().contains("newer version"));
+        choose(&empty);
+        assert!(!subtitle().contains("paused"));
+        assert!(empty.join("user.json").exists());
+        settings.close();
+        main.close();
+    }
 }
 
 #[cfg(test)]

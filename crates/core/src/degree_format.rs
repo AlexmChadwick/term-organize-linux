@@ -41,35 +41,14 @@ pub fn parse(text: &str, file_name: Option<&str>) -> Result<ParseResult, ImportE
     }
     let mut section = Section::Header;
     for raw in text.lines() {
-        let line = normalize_line(raw);
+        let line = clean_line(raw);
         if line.is_empty() || line == "-" || line == "•" {
             continue;
         }
-        if let Some(value) = header_value(&line, "Printed:") {
-            plan.printed_at = parse_printed_date(&value).map(|t| t.to_string());
+        if parse_header(&line, &mut plan, &mut saw) {
             continue;
         }
-        if let Some(value) =
-            header_value(&line, "StudentID:").or_else(|| header_value(&line, "Student ID:"))
-        {
-            plan.student_id = blank_none(&value);
-            continue;
-        }
-        if let Some(value) = header_value(&line, "Student:") {
-            plan.student_name = blank_none(&value);
-            continue;
-        }
-        if let Some(value) = header_value(&line, "Degree Audit Plan Name:")
-            .or_else(|| header_value(&line, "Plan Name:"))
-        {
-            plan.name = value;
-            saw = true;
-            continue;
-        }
-        if let Some(value) = header_value(&line, "Program:") {
-            plan.program = blank_none(&value);
-            continue;
-        }
+        let line = collapse_spaces(&line);
         if line.to_ascii_lowercase().starts_with("completed courses") {
             section = Section::Completed;
             saw = true;
@@ -120,9 +99,14 @@ pub fn parse_term_header(line: &str) -> Option<DegreePlanTerm> {
 }
 
 pub fn parse_course_line(line: &str) -> Option<DegreePlanCourse> {
-    let re = regex::Regex::new(r"(?i)^(.+?)\s*\(\s*(\d+(?:\.\d+)?)\s*Hours?\s*\)\s*(.*)$").unwrap();
+    let re =
+        regex::Regex::new(r"(?i)^(.+?)\s*\(\s*(-?\d+(?:\.\d+)?)\s*Hours?\s*\)\s*(.*)$").unwrap();
     let cap = re.captures(line)?;
     let credits: f64 = cap[2].parse().ok()?;
+    // Signed zero can appear in an exported row. Negative credits are invalid.
+    if credits < 0.0 {
+        return None;
+    }
     let code = cap[1].trim();
     let title = cap[3].trim().to_string();
     if let Some(key) = parse_course_code(code) {
@@ -153,27 +137,34 @@ pub fn parse_course_code(code: &str) -> Option<CourseKey> {
 }
 
 pub fn normalize_line(line: &str) -> String {
-    let mut text = String::new();
-    let mut last_space = false;
-    for ch in line.chars() {
-        if ch.is_control() || ch.is_whitespace() {
-            if !last_space {
-                text.push(' ');
-                last_space = true;
-            }
-        } else if unicode_format(ch) {
-            continue;
-        } else {
-            text.push(ch);
-            last_space = false;
-        }
-    }
-    let text = text.trim().to_string();
+    collapse_spaces(&clean_line(line))
+}
+
+fn collapse_spaces(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn visible_chars(line: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    line.char_indices()
+        .filter(|&(_, ch)| !unicode_format(ch))
+        .map(|(offset, ch)| {
+            let ch = match ch {
+                '\t' => '\t',
+                ch if ch.is_control() || ch.is_whitespace() => ' ',
+                ch => ch,
+            };
+            (offset, ch)
+        })
+}
+
+fn clean_line(line: &str) -> String {
+    let text: String = visible_chars(line).map(|(_, ch)| ch).collect();
+    let text = text.trim();
     let bullets = ['-', '•', '\u{2013}', '\u{2014}'];
-    if text.chars().next().is_some_and(|c| bullets.contains(&c)) && !is_separator(&text) {
+    if text.chars().next().is_some_and(|c| bullets.contains(&c)) && !is_separator(text) {
         return text.trim_start_matches(bullets).trim().to_string();
     }
-    text
+    text.to_string()
 }
 
 fn unicode_format(ch: char) -> bool {
@@ -184,15 +175,70 @@ fn is_separator(line: &str) -> bool {
     line.chars().count() >= 10 && line.chars().all(|c| c == '-' || c == '_' || c == '=')
 }
 
-fn header_value(line: &str, label: &str) -> Option<String> {
-    if line
-        .to_ascii_lowercase()
-        .starts_with(&label.to_ascii_lowercase())
+const PUBLIC_LABEL: &str =
+    r"(?:^|\t| {2,})(?:printed|(?:degree\s+audit\s+)?plan\s+name|program)\s*:";
+const STUDENT_LABEL: &str = r"student(?:\s*(?:name|id))?\s*:";
+static PRIVATE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("(?i){STUDENT_LABEL}")).unwrap());
+
+// Older imports stored private columns in public fields. An import filename
+// cannot distinguish those columns from later edits. Redact only on output
+// and never repopulate cleared student fields from these suffixes.
+pub(crate) fn public_value(value: &str) -> &str {
+    let start = if value
+        .chars()
+        .any(|ch| unicode_format(ch) || ch.is_control())
     {
-        Some(line[label.len()..].trim().to_string())
+        // Match as in the PDF parser, then slice the original at the same
+        // character. Removed marks can shift the label's UTF-8 byte offset.
+        let visible: String = visible_chars(value).map(|(_, ch)| ch).collect();
+        PRIVATE.find(&visible).map(|label| {
+            let before = visible[..label.start()].chars().count();
+            visible_chars(value).nth(before).unwrap().0
+        })
     } else {
-        None
+        PRIVATE.find(value).map(|label| label.start())
+    };
+    start.map_or(value, |offset| {
+        value[..offset].trim_end_matches(|ch: char| ch.is_whitespace() || unicode_format(ch))
+    })
+}
+
+pub(crate) fn redact_headers(plan: &mut DegreePlan) {
+    plan.name.truncate(public_value(&plan.name).len());
+    if let Some(program) = &mut plan.program {
+        program.truncate(public_value(program).len());
     }
+}
+
+// Consume the value padding with each label. A second public column then
+// needs a value followed by a new gap. Poppler can join private labels.
+fn parse_header(line: &str, plan: &mut DegreePlan, saw: &mut bool) -> bool {
+    static LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("(?i-u)(?:{PUBLIC_LABEL}|{STUDENT_LABEL})[ \t]*")).unwrap()
+    });
+    let mut labels = LABEL.find_iter(line).peekable();
+    if labels.peek().is_none_or(|c| c.start() != 0) {
+        return false;
+    }
+    while let Some(label) = labels.next() {
+        let start = label.end();
+        let end = labels.peek().map_or(line.len(), |c| c.start());
+        let value = collapse_spaces(&line[start..end]);
+        let key = collapse_spaces(label.as_str().trim_end().trim_end_matches(':'));
+        match key.to_ascii_lowercase().as_str() {
+            "printed" => plan.printed_at = parse_printed_date(&value).map(|t| t.to_string()),
+            "studentid" | "student id" => plan.student_id = blank_none(&value),
+            "student" | "studentname" | "student name" => plan.student_name = blank_none(&value),
+            "degree audit plan name" | "plan name" => {
+                plan.name = value;
+                *saw = true;
+            }
+            "program" => plan.program = blank_none(&value),
+            _ => unreachable!(),
+        }
+    }
+    true
 }
 
 fn blank_none(s: &str) -> Option<String> {
@@ -205,12 +251,7 @@ fn blank_none(s: &str) -> Option<String> {
 }
 
 pub fn hours_label(credits: f64) -> String {
-    let credits = if credits == 0.0 { 0.0 } else { credits };
-    let word = if (credits - 1.0).abs() < 1e-9 {
-        "Hour"
-    } else {
-        "Hours"
-    };
+    let word = if credits == 1.0 { "Hour" } else { "Hours" };
     format!("({credits:.1} {word})")
 }
 
@@ -257,6 +298,24 @@ pub fn printed_line(unix: i64) -> String {
     format!("Printed:  {}", format_ny(unix))
 }
 
+/// Apply the same privacy setting to the PDF header and suggested filename.
+pub fn export_name(plan: &DegreePlan, include_student: bool) -> &str {
+    let name = if include_student {
+        &plan.name
+    } else {
+        public_value(&plan.name)
+    };
+    if name.is_empty() {
+        "Degree Plan"
+    } else {
+        name
+    }
+}
+
+pub fn pdf_filename(plan: &DegreePlan, include_student: bool) -> String {
+    format!("{}.pdf", export_name(plan, include_student))
+}
+
 pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<String> {
     let mut lines = vec![printed_line(unix)];
     if include_student {
@@ -269,11 +328,15 @@ pub fn header_lines(plan: &DegreePlan, unix: i64, include_student: bool) -> Vec<
             plan.student_id.as_deref().unwrap_or("")
         ));
     }
-    lines.push(format!("Degree Audit Plan Name:\t{}", plan.name));
-    lines.push(format!(
-        "Program:\t\t{}",
-        plan.program.as_deref().unwrap_or("")
-    ));
+    // Tabs and wide gaps introduce new columns on import. Normalize the
+    // values before adding the layout's own delimiters.
+    let name = collapse_spaces(export_name(plan, include_student));
+    let mut program = plan.program.as_deref().unwrap_or("");
+    if !include_student {
+        program = public_value(program);
+    }
+    lines.push(format!("Degree Audit Plan Name:\t{name}"));
+    lines.push(format!("Program:\t\t{}", collapse_spaces(program)));
     lines
 }
 
@@ -623,4 +686,119 @@ fn unescape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_labels_are_cut_at_the_original_utf8_boundary() {
+        let prefix = "Ét\u{200d}é";
+        assert_eq!(public_value(prefix), prefix);
+        let name = format!("{prefix} \u{feff}Stud\u{200b}entID: PRIVATE Student: LATER");
+        assert_eq!(public_value(&name), prefix);
+        assert_eq!(public_value("Fall Student\u{0001}ID: PRIVATE"), "Fall");
+    }
+
+    #[test]
+    fn joined_and_spaced_student_labels_stay_out_of_public_fields() {
+        let input = "Plan Name: FallStudent: Ada\nProgram: CS Student ID : 123";
+        let plan = parse(input, None).unwrap().plan;
+        assert_eq!(plan.name, "Fall");
+        assert_eq!(plan.program.as_deref(), Some("CS"));
+        assert_eq!(plan.student_name.as_deref(), Some("Ada"));
+        assert_eq!(plan.student_id.as_deref(), Some("123"));
+
+        for output in [text(&plan, 0, false), pdf_text(&pdf(&plan, 0, false))] {
+            assert!(!output.contains("Ada"));
+            assert!(!output.contains("123"));
+            assert!(!output.contains("Student"));
+        }
+        let data = UserData {
+            degree_plans: vec![plan],
+            ..UserData::default()
+        };
+        let json = crate::store::export_json(&data, false);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let redacted = &value["degreePlans"][0];
+        assert_eq!(redacted["name"], "Fall");
+        assert_eq!(redacted["program"], "CS");
+        assert!(redacted.get("studentName").is_none());
+        assert!(redacted.get("studentId").is_none());
+    }
+
+    #[test]
+    fn plan_name_can_start_with_a_public_label_even_without_courses() {
+        let mut plan = DegreePlan {
+            name: "Program: Robotics".into(),
+            program: Some("CS".into()),
+            ..DegreePlan::default()
+        };
+        for course_count in 0..=1 {
+            if course_count == 1 {
+                plan.completed
+                    .push(parse_course_line("CS 8982 (1.0 Hour) Readings").unwrap());
+            }
+            for output in [text(&plan, 0, false), pdf_text(&pdf(&plan, 0, false))] {
+                let copy = parse(&output, None).unwrap().plan;
+                assert_eq!(copy.name, plan.name);
+                assert_eq!(copy.program, plan.program);
+                assert_eq!(copy.completed.len(), course_count);
+            }
+        }
+        let columns = "Plan Name:    Program: Robotics\tProgram: CS";
+        let copy = parse(columns, None).unwrap().plan;
+        assert_eq!(copy.name, plan.name);
+        assert_eq!(copy.program, plan.program);
+    }
+
+    #[test]
+    fn public_labels_only_split_at_column_boundaries() {
+        for input in [
+            "Program: CS\nPlan Name: Honors Program: Robotics",
+            "Plan Name: Honors Program: Robotics\tProgram: CS",
+            "Plan Name: Honors Program: Robotics   Program: CS",
+        ] {
+            let plan = parse(input, None).unwrap().plan;
+            assert_eq!(plan.name, "Honors Program: Robotics");
+            assert_eq!(plan.program.as_deref(), Some("CS"));
+            for output in [text(&plan, 0, false), pdf_text(&pdf(&plan, 0, false))] {
+                let copy = parse(&output, None).unwrap().plan;
+                assert_eq!(copy.name, plan.name);
+                assert_eq!(copy.program, plan.program);
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_student_fields_are_private_by_default() {
+        let input = "Degree Audit Plan Name: Test Plan\tStudent: TEST_NAME\n\
+                     Program: TEST_PROGRAM   Student ID: TEST_ID\nCompleted Courses:";
+        let plan = parse(input, Some("TEST_ID.pdf")).unwrap().plan;
+        assert_eq!(plan.name, "Test Plan");
+        assert_eq!(plan.program.as_deref(), Some("TEST_PROGRAM"));
+        assert_eq!(plan.student_name.as_deref(), Some("TEST_NAME"));
+        assert_eq!(plan.student_id.as_deref(), Some("TEST_ID"));
+
+        for prefs in [
+            AppPreferences::default(),
+            serde_json::from_str("{}").unwrap(),
+        ] {
+            let include = prefs.include_student_in_export;
+            let bytes = pdf(&plan, 0, include);
+            let raw = String::from_utf8_lossy(&bytes);
+            let plain = text(&plan, 0, include);
+            for marker in ["Student:", "StudentID:", "TEST_NAME", "TEST_ID"] {
+                assert!(!raw.contains(marker));
+                assert!(!plain.contains(marker));
+            }
+            let hidden = parse(&pdf_text(&bytes), None).unwrap().plan;
+            assert_eq!(hidden.student_name, None);
+            assert_eq!(hidden.student_id, None);
+        }
+        let visible = parse(&pdf_text(&pdf(&plan, 0, true)), None).unwrap().plan;
+        assert_eq!(visible.student_name, plan.student_name);
+        assert_eq!(visible.student_id, plan.student_id);
+    }
 }

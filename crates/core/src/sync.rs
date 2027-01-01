@@ -34,6 +34,7 @@ const DEVICE_PREF_FIELDS: &[&str] = &[
     "seatCheckMinutes",
     "autoRefreshSeats",
     "colorScheme",
+    "includeStudentInExport",
 ];
 
 pub fn record_key_plan(id: &str) -> String {
@@ -120,8 +121,32 @@ pub fn merge_preferences(
 }
 
 pub fn strip_device_fields(plan: &mut DegreePlan) {
+    crate::degree_format::redact_headers(plan);
     plan.student_name = None;
     plan.student_id = None;
+    // The original PDF filename can contain the same identifiers.
+    plan.imported_from = None;
+}
+
+pub(crate) fn restore_device_fields(plan: &mut DegreePlan, local: Option<&DegreePlan>) {
+    strip_device_fields(plan);
+    if let Some(mine) = local.filter(|mine| mine.id == plan.id) {
+        // Keep local originals when we pull our own redacted copy.
+        if plan.name == crate::degree_format::public_value(&mine.name) {
+            plan.name.clone_from(&mine.name);
+        }
+        if plan.program.as_deref()
+            == mine
+                .program
+                .as_deref()
+                .map(crate::degree_format::public_value)
+        {
+            plan.program.clone_from(&mine.program);
+        }
+        plan.student_name.clone_from(&mine.student_name);
+        plan.student_id.clone_from(&mine.student_id);
+        plan.imported_from.clone_from(&mine.imported_from);
+    }
 }
 
 pub fn strip_watch_checks(item: &mut WatchItem) {
@@ -146,7 +171,10 @@ pub fn ensure_one_primary_plans(plans: &mut [SchedulePlan]) {
 
 pub fn export_snapshot(data: &UserData) -> Vec<Record> {
     let mut records = vec![];
-    let prefs = serde_json::to_value(&data.preferences).unwrap_or(serde_json::json!({}));
+    let mut prefs = serde_json::to_value(&data.preferences).unwrap_or(serde_json::json!({}));
+    if let Some(fields) = prefs.as_object_mut() {
+        fields.retain(|key, _| !DEVICE_PREF_FIELDS.contains(&key.as_str()));
+    }
     records.push(Record {
         key: "preferences".into(),
         kind: "preferences".into(),
@@ -641,8 +669,7 @@ pub fn modified_at(
 
 pub fn synced_form(plan: &DegreePlan) -> DegreePlan {
     let mut plan = plan.clone();
-    plan.student_name = None;
-    plan.student_id = None;
+    strip_device_fields(&mut plan);
     plan
 }
 
@@ -1182,10 +1209,11 @@ pub fn local_value(remote: &RemoteValue, current: Option<&Entity>) -> Entity {
         RemoteValue::SchedulePlan(plan) => Entity::SchedulePlan(plan.clone()),
         RemoteValue::DegreePlan(plan) => {
             let mut plan = plan.clone();
-            if let Some(Entity::DegreePlan(local)) = current {
-                plan.student_name = local.student_name.clone();
-                plan.student_id = local.student_id.clone();
-            }
+            let local = match current {
+                Some(Entity::DegreePlan(local)) => Some(local),
+                _ => None,
+            };
+            restore_device_fields(&mut plan, local);
             Entity::DegreePlan(plan)
         }
         RemoteValue::WatchItem(item) => {

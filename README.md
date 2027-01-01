@@ -12,7 +12,13 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app does not create an account or collect analytics or tracking data. It stores schedules, degree plans and the watchlist locally. You can export a backup or sync to a folder you choose.
+
+A degree-audit PDF can contain a student name and ID. The app keeps those fields and the source filename in the local plan. Folder sync and MCP omit them. Exports also omit them by default, including student details after a recognized label in a plan name or program. Turning on "Include student name and ID in exports" includes student details in the PDF and JSON backup. The backup also keeps the source filename.
+
+Restoring a backup turns off folder sync and student details in exports. Backups and folder copies can contain empty lists. For each nonempty list, the app keeps the entries it can read. If it cannot read any entry in a list, it names that list and rejects the whole file. Saved courses, recent courses, schedules and watched sections accept both Unix seconds and the ISO 8601 timestamps in Windows version 1 exports. Degree plans keep the substitutions, waivers, chosen sections and concentration from those exports. A Windows watch with people on the waitlist is read as having no open seats.
+
+The app checks the folder copy at startup and before each write. If the copy fails to load, the app pauses writes to that folder and keeps saving locally. Settings shows the reason under "Sync with a folder". Fix the folder copy and reopen the app to retry.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
 
@@ -71,7 +77,16 @@ cargo run --release -p termorganize
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-`cargo test --workspace` is the test step in CI. CI also runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb.
+CI runs `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --release`, and `termorganize --smoke` under Xvfb.
+
+`cargo test --workspace` skips two desktop tests that CI runs in their own steps. They need `xvfb`, `dbus`, `xdg-desktop-portal` and `xdg-desktop-portal-gtk`. The folder sync test needs `TERMORGANIZE_DATA` set to an empty directory:
+
+```bash
+TERMORGANIZE_DATA="$(mktemp -d)" GDK_BACKEND=x11 GSK_RENDERER=cairo xvfb-run -a \
+  cargo test -p termorganize ui::folder_sync_tests -- --ignored
+dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" \
+  cargo test -p termorganize ui::portal_tests::background_request_survives_a_session_bus -- --ignored --exact
+```
 
 Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
 

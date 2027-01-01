@@ -19,6 +19,8 @@ SHARED CONTRACT
 
 The server does not use the network, does not log in, and does not return student name or student ID. Those fields can sit in the file after a PDF import. They stay there for the app, and they are left out of every MCP response.
 
+Some older PDF imports put student details at the end of the plan name. The server hides the first `Student:`, `Student Name:` or `Student ID:` label and everything after it, even when the words run together. It ignores the same invisible characters as the PDF reader (U+200B, U+200C, U+200D and U+FEFF) when matching labels. A rename to `Transfer Student: Spring 2027` therefore returns `Transfer` to the client. The full name stays in the local file.
+
 Instructor addresses are passed through the same filter as the app (`crates/core/src/email.rs`). A response includes an email only when the domain is exactly `northeastern.edu` or `neu.edu`. Subdomains are dropped.
 
 ## Run
@@ -54,7 +56,7 @@ Writes take `expected_revision`. The revision lives in `planRevisions` on the us
 
 The desktop app also watches this file. Before it saves, it compares `planRevisions` with the copy it loaded, and the file's modification time plus a SHA-256 of the bytes. Plans only one side edited are merged. A plan both sides edited keeps the file already on disk, and the app's copy is saved beside it as `<name> (edited in app)`, so an MCP write is not replaced. A change while the window is open is reloaded through a debounced file monitor.
 
-MCP plans are the app's degree plans (`degree_plans` in `user.json`). A chosen section is stored as `crn` on the course. The app loader reads that field back.
+MCP plans are the app's degree plans (`degreePlans` in `user.json`). A chosen section is stored as `crn` on the course. The app loader reads that field back.
 
 ## Client config
 

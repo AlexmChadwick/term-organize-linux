@@ -144,7 +144,7 @@ pub fn load_user(dir: &Path) -> UserData {
 /// Read `user.json` for a plan tool.
 ///
 /// A missing file is an empty user. A file that exists but cannot be read,
-/// is not JSON, or has a newer `version` than this build understands is an
+/// has invalid data containers, or uses an unsupported file version is an
 /// error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
     let path = dir.join("user.json");
@@ -157,33 +157,61 @@ pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
             return Err(format!("{} could not be read ({error})", path.display()));
         }
     };
-    parse_user_text(&path, &text)
+    parse_user_text(UserSource::Local(&path), &text)
 }
 
-fn parse_user_text(path: &Path, text: &str) -> Result<UserData, String> {
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| format!("{} is malformed JSON ({error})", path.display()))?;
-    let Some(object) = value.as_object() else {
-        return Err(format!(
-            "{} is malformed JSON (expected an object)",
-            path.display()
-        ));
+enum UserSource<'a> {
+    Local(&'a Path),
+    Backup,
+    Folder,
+}
+
+// External replacements must recover at least one entry from each nonempty list.
+fn parse_user_text(input: UserSource<'_>, text: &str) -> Result<UserData, String> {
+    let source = match input {
+        UserSource::Local(path) => path.display().to_string(),
+        UserSource::Backup => "The backup".into(),
+        UserSource::Folder => "The folder copy".into(),
     };
-    if let Some(version) = object.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err(format!(
-                "{} is malformed JSON (version is not an integer)",
-                path.display()
-            ));
-        };
-        if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(format!(
-                "{} has unknown newer version {version}",
-                path.display()
-            ));
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|error| format!("{source} is malformed JSON ({error})"))?;
+    let Some(object) = value.as_object() else {
+        return Err(format!("{source} is malformed JSON (expected an object)"));
+    };
+    let version = UserData::checked_version(object.get("version"))
+        .map_err(|reason| format!("{source} is invalid ({reason})"))?;
+    let external = !matches!(input, UserSource::Local(_));
+    let mut data = UserData::from_object_lossy(object, version);
+    let mut has_collection = false;
+    for (key, recovered) in [
+        ("saved", data.saved.len()),
+        ("recents", data.recents.len()),
+        ("plans", data.plans.len()),
+        ("watchlist", data.watchlist.len()),
+        ("searchHistory", data.search_history.len()),
+        ("degreePlans", data.degree_plans.len()),
+        ("dismissedEquivalences", data.dismissed_equivalences.len()),
+    ] {
+        if let Some(items) = object.get(key) {
+            let Some(items) = items.as_array() else {
+                return Err(format!("{source} is invalid ({key} must be an array)"));
+            };
+            has_collection = true;
+            if external && !items.is_empty() && recovered == 0 {
+                return Err(format!("{source} is invalid ({key} has no readable items)"));
+            }
         }
     }
-    let mut data = UserData::from_json_lossy(text);
+    for key in ["preferences", "planRevisions"] {
+        if object.get(key).is_some_and(|value| !value.is_object()) {
+            return Err(format!("{source} is invalid ({key} must be an object)"));
+        }
+    }
+    // Older local files can contain just settings. An external replacement
+    // must identify at least one data collection, even for an empty backup.
+    if !has_collection && external {
+        return Err(format!("{source} has no Term Organize data collections"));
+    }
     keep_one_primary(&mut data);
     Ok(data)
 }
@@ -328,39 +356,15 @@ fn inspect(dir: &Path) -> Result<DiskFile, String> {
     let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
     let hash = sha256_hex(&bytes);
     let mtime = file_mtime(&path);
-    match parsed_user(&bytes) {
-        Ok(data) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: Some(data),
-            unreadable: false,
-        }),
-        Err(()) => Ok(DiskFile {
-            hash,
-            mtime,
-            data: None,
-            unreadable: true,
-        }),
-    }
-}
-
-fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if !value.is_object() {
-        return Err(());
-    }
-    if let Some(version) = value.get("version") {
-        let Some(version) = version.as_i64() else {
-            return Err(());
-        };
-        if version > i64::from(crate::model::USER_FILE_VERSION) {
-            return Err(());
-        }
-    }
-    let text = String::from_utf8_lossy(bytes);
-    let mut data = UserData::from_json_lossy(&text);
-    keep_one_primary(&mut data);
-    Ok(data)
+    let data = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| parse_user_text(UserSource::Local(&path), text).ok());
+    Ok(DiskFile {
+        hash,
+        mtime,
+        unreadable: data.is_none(),
+        data,
+    })
 }
 
 fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
@@ -508,30 +512,141 @@ pub fn export_json(data: &UserData, include_student: bool) -> String {
     let mut copy = data.clone();
     if !include_student {
         for plan in &mut copy.degree_plans {
-            plan.student_name = None;
-            plan.student_id = None;
+            crate::sync::strip_device_fields(plan);
         }
     }
-    serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
+    let Ok(mut value) = serde_json::to_value(copy) else {
+        return "{}".into();
+    };
+    if let Some(prefs) = value["preferences"].as_object_mut() {
+        prefs.remove("includeStudentInExport");
+        prefs.remove("folderSyncEnabled");
+        prefs.remove("folderSyncPath");
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn import_json(text: &str) -> UserData {
-    let mut data = UserData::from_json_lossy(text);
-    keep_one_primary(&mut data);
-    data
+pub fn import_json(text: &str) -> Result<UserData, String> {
+    let mut data = parse_user_text(UserSource::Backup, text)?;
+    // The app immediately saves a restore. A backup cannot select a write
+    // destination or opt this device into disclosing student info.
+    data.preferences.include_student_in_export = false;
+    data.preferences.folder_sync_enabled = false;
+    data.preferences.folder_sync_path = None;
+    Ok(data)
 }
 
-/// Imports the folder copy, which `export_json(_, false)` stripped of student info,
-/// and restores `student_name`/`student_id` from the local plan with the same id.
-pub fn import_folder_json(text: &str, local: &UserData) -> UserData {
-    let mut data = import_json(text);
+/// The caller adopts the restored data and its stamp only after a successful save.
+pub fn restore_backup(
+    dir: &Path,
+    path: &Path,
+    stamp: &FileStamp,
+) -> Result<(UserData, FileStamp), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("Could not read the backup ({error})"))?;
+    let imported = import_json(&text)?;
+    save_merging(dir, &imported, stamp)
+}
+
+/// Older folder copies may still contain another device's PDF metadata.
+/// Only local values from the same plan ID may survive a pull.
+pub fn import_folder_json(text: &str, local: &UserData) -> Result<UserData, String> {
+    let mut data = parse_user_text(UserSource::Folder, text)?;
+    let shared = crate::sync::SyncedPreferences::from_app(&data.preferences);
+    data.preferences = shared.applied(&local.preferences);
     for plan in &mut data.degree_plans {
-        if let Some(mine) = local.degree_plans.iter().find(|p| p.id == plan.id) {
-            plan.student_name = mine.student_name.clone().or(plan.student_name.take());
-            plan.student_id = mine.student_id.clone().or(plan.student_id.take());
+        let mine = local.degree_plans.iter().find(|p| p.id == plan.id);
+        crate::sync::restore_device_fields(plan, mine);
+    }
+    Ok(data)
+}
+
+fn sync_folder(data: &UserData) -> Option<&Path> {
+    let prefs = &data.preferences;
+    if !prefs.folder_sync_enabled {
+        return None;
+    }
+    prefs.folder_sync_path.as_deref().map(Path::new)
+}
+
+/// A rejected copy must survive later local edits, including preference changes.
+#[derive(Default)]
+pub struct FolderSync {
+    paused: BTreeMap<PathBuf, String>,
+    notice: Option<String>,
+}
+
+impl FolderSync {
+    /// Settings can reopen or switch back to a paused folder after the toast is gone.
+    pub fn pause_reason(&self, data: &UserData) -> Option<&str> {
+        self.paused.get(sync_folder(data)?).map(String::as_str)
+    }
+
+    pub fn pull(&mut self, dir: &Path, data: &mut UserData) -> Result<(), String> {
+        let Some(folder) = sync_folder(data).map(Path::to_owned) else {
+            return Ok(());
+        };
+        // Local edits can make a rejected copy look older on the next launch.
+        // Validate it before allowing writes, but only adopt a newer copy.
+        match read_folder(&folder, data) {
+            Ok(found) => {
+                self.paused.remove(&folder);
+                if let Some((time, imported)) = found {
+                    if should_pull_folder(Some(time), user_file_mtime(dir)) {
+                        *data = imported;
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.paused.insert(folder, error.clone());
+                Err(error)
+            }
         }
     }
-    data
+
+    /// Commit locally first. A paused or unavailable folder cannot prevent a local save.
+    pub fn save(
+        &mut self,
+        dir: &Path,
+        local: &UserData,
+        stamp: &FileStamp,
+    ) -> Result<(UserData, FileStamp), String> {
+        let (data, stamp) = save_merging(dir, local, stamp)?;
+        if let Some(folder) = sync_folder(&data).filter(|folder| !self.paused.contains_key(*folder))
+        {
+            // Check before every write. Sync may have been enabled after launch,
+            // or a newer client may have replaced the copy since the last save.
+            match read_folder(folder, &data) {
+                Ok(_) => {
+                    let _ = std::fs::create_dir_all(folder);
+                    let _ = std::fs::write(folder.join("user.json"), export_json(&data, false));
+                }
+                Err(error) => {
+                    self.paused.insert(folder.to_owned(), error.clone());
+                    self.notice = Some(error);
+                }
+            }
+        }
+        Ok((data, stamp))
+    }
+
+    /// Why a save just paused a folder, returned once. A failed pull reports its own error.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+}
+
+fn read_folder(folder: &Path, data: &UserData) -> Result<Option<(SystemTime, UserData)>, String> {
+    let remote = folder.join("user.json");
+    let remote_time = match std::fs::metadata(&remote).and_then(|m| m.modified()) {
+        Ok(time) => time,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not check the folder copy ({error})")),
+    };
+    let text = std::fs::read_to_string(remote)
+        .map_err(|error| format!("Could not read the folder copy ({error})"))?;
+    Ok(Some((remote_time, import_folder_json(&text, data)?)))
 }
 
 /// Whether launch should pull the folder file: only when it has a modified time
@@ -629,6 +744,221 @@ mod tests {
         plan
     }
 
+    fn redacted_outputs(data: &UserData) -> [String; 5] {
+        use crate::{degree_format, sync};
+
+        let plan = &data.degree_plans[0];
+        let entity = sync::Entity::DegreePlan(plan.clone());
+        let payload = sync::payload_for(&entity, &BTreeMap::new()).unwrap();
+        let record = sync::export_snapshot(data)
+            .into_iter()
+            .find(|record| record.kind == "degree")
+            .unwrap();
+        [
+            export_json(data, false),
+            degree_format::text(plan, 0, false),
+            degree_format::pdf_text(&degree_format::pdf(plan, 0, false)),
+            String::from_utf8(payload).unwrap(),
+            record.payload.to_string(),
+        ]
+    }
+
+    #[test]
+    fn student_name_and_id_columns_stay_private_on_parse_and_restore() {
+        for program in [
+            "CS    Student Name : Ada    Student ID : 123",
+            "CSSTUDENT\t  NAME: AdaStudentID: 123",
+            "CS StudentName : Ada Student ID: 123",
+        ] {
+            let header = format!("Plan Name: Fall\nProgram: {program}");
+            let plan = crate::degree_format::parse(&header, Some("PRIVATE_FILE.pdf"))
+                .unwrap()
+                .plan;
+            assert_eq!(plan.student_name.as_deref(), Some("Ada"));
+            assert_eq!(plan.student_id.as_deref(), Some("123"));
+            let fresh = UserData {
+                degree_plans: vec![plan],
+                ..UserData::default()
+            };
+            let legacy = serde_json::json!({"degreePlans": [{
+                "name": "Fall", "program": program, "importedFrom": "PRIVATE_FILE.pdf"
+            }]})
+            .to_string();
+            let restored = import_json(&legacy).unwrap();
+            assert_eq!(restored.degree_plans[0].student_name, None);
+            assert_eq!(restored.degree_plans[0].student_id, None);
+            assert_eq!(fresh.degree_plans[0].program.as_deref(), Some("CS"));
+            assert_eq!(restored.degree_plans[0].program.as_deref(), Some(program));
+            for data in [fresh, restored, UserData::from_json_lossy(&legacy)] {
+                for output in redacted_outputs(&data) {
+                    assert!(output.contains("CS"));
+                    assert!(!output.contains("Ada"));
+                    assert!(!output.contains("PRIVATE_FILE"));
+                    assert!(!output.to_ascii_lowercase().contains("student"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restored_headers_with_invisible_student_labels_stay_private() {
+        use crate::degree_format;
+
+        for mark in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}'] {
+            let name = format!("Fall Student{mark}ID: PRIVATE_ID");
+            let program = format!("CS Stu{mark}dent N{mark}ame: PRIVATE_NAME");
+            let backup = serde_json::json!({"degreePlans": [{"name": name, "program": program}]});
+            let data = import_json(&backup.to_string()).unwrap();
+            let plan = &data.degree_plans[0];
+            assert_eq!(plan.name, name);
+            assert_eq!(plan.program.as_deref(), Some(program.as_str()));
+            assert_eq!(degree_format::pdf_filename(plan, false), "Fall.pdf");
+            assert_eq!(
+                degree_format::pdf_filename(plan, true),
+                format!("{name}.pdf")
+            );
+            for output in redacted_outputs(&data) {
+                assert!(output.contains("Fall"));
+                assert!(output.contains("CS"));
+                assert!(!output.contains("PRIVATE_"));
+            }
+            let full = export_json(&data, true);
+            assert!(full.contains(&name));
+            assert!(full.contains(&program));
+            let shared = export_json(&data, false);
+            assert_eq!(
+                import_folder_json(&shared, &data).unwrap().degree_plans,
+                data.degree_plans
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_student_suffixes_stay_local_after_load_and_restore() {
+        let fixture = r#"{"degreePlans":[{
+            "name":"Fall StudentID: PRIVATE_ID",
+            "program":"Honors Program: RoboticsStudent : PRIVATE_NAME",
+            "importedFrom":"PRIVATE_FILE.pdf"
+        }]}"#;
+        let dir = temp_dir("legacy-headers");
+        fs::write(dir.join("user.json"), fixture).unwrap();
+        let checked = load_user_checked(&dir).unwrap();
+        let (stamped, _) = load_stamped(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        let restored = import_json(fixture).unwrap();
+        for data in [&checked, &stamped, &restored] {
+            let plan = &data.degree_plans[0];
+            assert_eq!(plan.name, "Fall StudentID: PRIVATE_ID");
+            assert_eq!(
+                plan.program.as_deref(),
+                Some("Honors Program: RoboticsStudent : PRIVATE_NAME")
+            );
+            assert_eq!(crate::degree_format::export_name(plan, false), "Fall");
+            assert_eq!(plan.student_name, None);
+            assert_eq!(plan.student_id, None);
+            assert_eq!(plan.imported_from.as_deref(), Some("PRIVATE_FILE.pdf"));
+        }
+
+        // Also cover a legacy plan that has not yet gone through the store.
+        for data in [
+            checked,
+            stamped,
+            restored,
+            UserData::from_json_lossy(fixture),
+        ] {
+            for output in redacted_outputs(&data) {
+                assert!(output.contains("Fall"));
+                assert!(output.contains("Honors Program: Robotics"));
+                assert!(!output.contains("PRIVATE_"));
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_identity_and_export_consent_stay_local() {
+        let mut plan = student_plan("Plan", Some(("TEST_NAME", "TEST_ID")));
+        plan.imported_from = Some("TEST_NAME_TEST_ID.pdf".into());
+        let mut local = UserData {
+            degree_plans: vec![plan.clone()],
+            ..UserData::default()
+        };
+        let mut remote = local.clone();
+        remote.preferences.include_student_in_export = true;
+        let shared = export_json(&remote, false);
+        assert!(!shared.contains("TEST_NAME"));
+        assert!(!shared.contains("TEST_ID"));
+        assert_eq!(crate::sync::synced_form(&plan).imported_from, None);
+        assert!(
+            !import_json(&shared)
+                .unwrap()
+                .preferences
+                .include_student_in_export
+        );
+        let full = export_json(&remote, true);
+        assert!(full.contains("TEST_NAME_TEST_ID.pdf"));
+        let legacy = serde_json::to_string(&remote).unwrap();
+        assert!(
+            !import_json(&legacy)
+                .unwrap()
+                .preferences
+                .include_student_in_export
+        );
+        let pulled = import_folder_json(&legacy, &local).unwrap();
+        assert!(!pulled.preferences.include_student_in_export);
+
+        local.preferences.include_student_in_export = true;
+        let pulled = import_folder_json(&export_json(&UserData::default(), false), &local).unwrap();
+        assert!(pulled.preferences.include_student_in_export);
+    }
+
+    #[test]
+    fn backups_cannot_configure_folder_sync() {
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some("/PRIVATE_FOLDER".into());
+        data.preferences.include_student_in_export = true;
+        data.preferences.show_weekends = true;
+        for include_student in [false, true] {
+            let shared = export_json(&data, include_student);
+            assert!(!shared.contains("PRIVATE_FOLDER"));
+            let value: serde_json::Value = serde_json::from_str(&shared).unwrap();
+            let prefs = value["preferences"].as_object().unwrap();
+            assert!(!prefs.contains_key("folderSyncEnabled"));
+            assert!(!prefs.contains_key("folderSyncPath"));
+            assert!(!prefs.contains_key("includeStudentInExport"));
+            assert_eq!(prefs["showWeekends"], true);
+        }
+
+        let legacy = serde_json::to_string(&data).unwrap();
+        let restored = import_json(&legacy).unwrap();
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(restored.preferences.folder_sync_path, None);
+        assert!(!restored.preferences.include_student_in_export);
+        assert!(restored.preferences.show_weekends);
+
+        let dir = temp_dir("restore");
+        save_merging(&dir, &restored, &FileStamp::empty()).unwrap();
+        assert_eq!(load_user(&dir).preferences, restored.preferences);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_pull_keeps_device_preferences_and_applies_shared_ones() {
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some("/LOCAL_FOLDER".into());
+        local.preferences.color_scheme = Some("dark".into());
+        local.preferences.seat_check_minutes = 30;
+        let legacy = r#"{"degreePlans":[],"preferences":{
+            "folderSyncEnabled":false, "folderSyncPath":"/REMOTE_FOLDER",
+            "includeStudentInExport":true, "showWeekends":true
+        }}"#;
+        let pulled = import_folder_json(legacy, &local).unwrap();
+        let mut expected = local.preferences;
+        expected.show_weekends = true;
+        assert_eq!(pulled.preferences, expected);
+    }
+
     #[test]
     fn folder_import_keeps_local_student_info() {
         let ada = student_plan("Ada plan", Some(("Ada", "001")));
@@ -641,7 +971,7 @@ mod tests {
         let mut shared = local.clone();
         shared.degree_plans.push(folder_only.clone());
         let folder = export_json(&shared, false);
-        let imported = import_folder_json(&folder, &local);
+        let imported = import_folder_json(&folder, &local).unwrap();
         let find = |id: &uuid::Uuid| {
             imported
                 .degree_plans
@@ -658,27 +988,37 @@ mod tests {
     }
 
     #[test]
-    fn folder_import_keeps_folder_student_info_when_local_has_none() {
-        let mut plan = student_plan("Plan", Some(("Folder", "F-1")));
-        let folder = export_json(
-            &UserData {
-                degree_plans: vec![plan.clone()],
-                ..UserData::default()
-            },
-            true,
-        );
-        plan.student_name = None;
-        plan.student_id = None;
+    fn legacy_folder_metadata_never_fills_missing_local_fields() {
+        let mut mine = student_plan("Plan", Some(("LOCAL_NAME", "LOCAL_ID")));
+        mine.imported_from = Some("LOCAL_FILE.pdf".into());
+        let cleared = degree("Cleared");
         let local = UserData {
-            degree_plans: vec![plan],
+            degree_plans: vec![mine.clone(), cleared.clone()],
             ..UserData::default()
         };
-        let imported = import_folder_json(&folder, &local);
-        assert_eq!(
-            imported.degree_plans[0].student_name.as_deref(),
-            Some("Folder")
-        );
-        assert_eq!(imported.degree_plans[0].student_id.as_deref(), Some("F-1"));
+        let mut remote = UserData {
+            degree_plans: vec![degree("Plan"), cleared, mine.clone()],
+            ..UserData::default()
+        };
+        for plan in &mut remote.degree_plans {
+            plan.student_name = Some("REMOTE_NAME".into());
+            plan.student_id = Some("REMOTE_ID".into());
+            plan.imported_from = Some("REMOTE_FILE.pdf".into());
+        }
+        remote.degree_plans[2].name = "Renamed".into();
+        let legacy = serde_json::to_string(&remote).unwrap();
+        let imported = import_folder_json(&legacy, &local).unwrap();
+        assert_eq!(imported.degree_plans.len(), 3);
+        for plan in &imported.degree_plans[..2] {
+            assert_eq!(plan.student_name, None);
+            assert_eq!(plan.student_id, None);
+            assert_eq!(plan.imported_from, None);
+        }
+        let matched = &imported.degree_plans[2];
+        assert_eq!(matched.name, "Renamed");
+        assert_eq!(matched.student_name, mine.student_name);
+        assert_eq!(matched.student_id, mine.student_id);
+        assert_eq!(matched.imported_from, mine.imported_from);
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {
@@ -686,11 +1026,584 @@ mod tests {
         file.set_modified(time).unwrap();
     }
 
+    #[test]
+    fn failed_backup_and_newer_folder_imports_leave_local_data_untouched() {
+        let dir = temp_dir("failed-import");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let mut local = UserData::default();
+        local.add_degree_plan(degree("Keep this plan"));
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        local.create_plan("Keep this schedule", "202710");
+        local.search_history.push("CS".into());
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (mut local, stamp) = save_merging(&dir, &local, &stamp).unwrap();
+        let original = fs::read(dir.join("user.json")).unwrap();
+        let backup = fs::read(dir.join("user.json.bak")).unwrap();
+        assert_ne!(original, backup);
+        let remote = folder.join("user.json");
+        let newer = stamp.mtime.unwrap() + Duration::from_secs(60);
+        let check_disk = || {
+            assert_eq!(load_user_checked(&dir).unwrap(), stamp.baseline);
+            assert_eq!(fs::read(dir.join("user.json")).unwrap(), original);
+            assert_eq!(fs::read(dir.join("user.json.bak")).unwrap(), backup);
+        };
+        let mut check_rejection = |text: &str, reason: &str| {
+            fs::write(&remote, text).unwrap();
+            set_mtime(&remote, newer);
+            let error = restore_backup(&dir, &remote, &stamp).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            check_disk();
+            let error = FolderSync::default().pull(&dir, &mut local).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(local, stamp.baseline);
+            check_disk();
+            assert_eq!(fs::read_to_string(&remote).unwrap(), text);
+        };
+        for (text, reason) in [
+            (r#"{"degreePlans":["#, "malformed JSON"),
+            (
+                r#"{"degreePlans":[null,{"id":"bad"}]}"#,
+                "no readable items",
+            ),
+            (
+                r#"{"saved":[],"watchlist":[null],"searchHistory":[42],"preferences":{}}"#,
+                "no readable items",
+            ),
+            ("[]", "expected an object"),
+            ("null", "expected an object"),
+            (
+                r#"{"version":1,"degreePlans":{}}"#,
+                "degreePlans must be an array",
+            ),
+            (
+                r#"{"error":"offline"}"#,
+                "no Term Organize data collections",
+            ),
+            ("{}", "no Term Organize data collections"),
+            (r#"{"version":1}"#, "no Term Organize data collections"),
+            (
+                r#"{"preferences":{},"planRevisions":{}}"#,
+                "no Term Organize data collections",
+            ),
+            (r#"{"version":"1"}"#, "version is not an integer"),
+            (
+                r#"{"version":999,"degreePlans":[]}"#,
+                "unknown newer version",
+            ),
+        ] {
+            check_rejection(text, reason);
+        }
+        // Change just the version of an otherwise valid snapshot.
+        let valid = serde_json::to_value(&stamp.baseline).unwrap();
+        for version in [-4_294_967_294_i64, i64::MIN, -1, 0] {
+            let mut broken = valid.clone();
+            broken["version"] = version.into();
+            check_rejection(
+                &broken.to_string(),
+                &format!("unsupported version {version}"),
+            );
+        }
+        // A valid collection elsewhere must not mask a bad container.
+        for (key, container) in [
+            ("saved", "an array"),
+            ("recents", "an array"),
+            ("plans", "an array"),
+            ("watchlist", "an array"),
+            ("searchHistory", "an array"),
+            ("degreePlans", "an array"),
+            ("dismissedEquivalences", "an array"),
+            ("preferences", "an object"),
+            ("planRevisions", "an object"),
+        ] {
+            let mut broken = valid.clone();
+            broken[key] = serde_json::Value::Null;
+            check_rejection(&broken.to_string(), &format!("{key} must be {container}"));
+            if container == "an array" {
+                broken[key] = serde_json::json!([null, 42]);
+                check_rejection(&broken.to_string(), &format!("{key} has no readable items"));
+            }
+        }
+        check_rejection(
+            r#"{"searchHistory":["CS"],"saved":[{"termCode":"202710","key":{"subject":"CS","number":"2500"},"savedAt":"2026-02-30T12:00:00Z"}]}"#,
+            "saved has no readable items",
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_pull_pauses_only_that_folder_until_a_successful_retry() {
+        let dir = temp_dir("paused-folder");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        let mut local = UserData::default();
+        local.add_degree_plan(degree("Local"));
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        let rejected: &[u8] = br#"{"version":2,"degreePlans":[{"name":"Newer"}]}"#;
+        fs::write(&remote, rejected).unwrap();
+        set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
+
+        let mut sync = FolderSync::default();
+        assert!(sync
+            .pull(&dir, &mut local)
+            .unwrap_err()
+            .contains("newer version"));
+        assert!(sync.pause_reason(&local).unwrap().contains("newer version"));
+        local.preferences.include_student_in_export = true;
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(load_user_checked(&dir).unwrap(), local);
+        assert!(local.preferences.include_student_in_export);
+        assert_eq!(names(&local), ["Local"]);
+        assert_eq!(fs::read(&remote).unwrap(), rejected);
+
+        // A restart after a local save must not authorize the now older file.
+        set_mtime(&remote, stamp.mtime.unwrap() - Duration::from_secs(60));
+        let mut sync = FolderSync::default();
+        assert!(sync.pull(&dir, &mut local).is_err());
+        let other = dir.join("other");
+        local.preferences.folder_sync_path = Some(other.display().to_string());
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(sync.pause_reason(&local), None);
+        assert_eq!(
+            fs::read_to_string(other.join("user.json")).unwrap(),
+            export_json(&local, false)
+        );
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert!(sync.pause_reason(&local).unwrap().contains("newer version"));
+        assert_eq!(fs::read(&remote).unwrap(), rejected);
+
+        let repaired = r#"{"degreePlans":[{"name":"Recovered"}]}"#;
+        fs::write(&remote, repaired).unwrap();
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(fs::read_to_string(&remote).unwrap(), repaired);
+        set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
+        sync.pull(&dir, &mut local).unwrap();
+        assert_eq!(names(&local), ["Recovered"]);
+        assert_eq!(sync.pause_reason(&local), None);
+        local.preferences.show_weekends = true;
+        let (saved, _) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(
+            fs::read_to_string(&remote).unwrap(),
+            export_json(&saved, false)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enabling_folder_sync_after_launch_checks_the_destination_before_writing() {
+        let dir = temp_dir("enable-sync");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        let rejected = r#"{"version":2,"degreePlans":[]}"#;
+        fs::write(&remote, rejected).unwrap();
+        let mut local = UserData::default();
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let mut sync = FolderSync::default();
+        sync.pull(&dir, &mut local).unwrap();
+        local.preferences.folder_sync_enabled = true;
+        sync.save(&dir, &local, &FileStamp::empty()).unwrap();
+        assert!(
+            load_user_checked(&dir)
+                .unwrap()
+                .preferences
+                .folder_sync_enabled
+        );
+        assert_eq!(fs::read_to_string(remote).unwrap(), rejected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_rejected_while_the_app_is_open_is_left_intact() {
+        let dir = temp_dir("replaced-mid-session");
+        let folder = dir.join("sync");
+        let remote = folder.join("user.json");
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let mut sync = FolderSync::default();
+        sync.pull(&dir, &mut local).unwrap();
+        let (mut local, stamp) = sync.save(&dir, &local, &FileStamp::empty()).unwrap();
+        assert!(remote.exists());
+        assert_eq!(sync.take_notice(), None);
+
+        // A newer client replaces the copy after it has already passed a check.
+        let rejected = r#"{"version":2,"degreePlans":[]}"#;
+        fs::write(&remote, rejected).unwrap();
+        local.preferences.include_student_in_export = true;
+        let (mut local, stamp) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(fs::read_to_string(&remote).unwrap(), rejected);
+        assert_eq!(load_user_checked(&dir).unwrap(), local);
+        assert!(sync.take_notice().unwrap().contains("newer version"));
+        assert!(sync.pause_reason(&local).unwrap().contains("newer version"));
+
+        // The pause holds and is reported once.
+        local.preferences.show_weekends = true;
+        let (local, _) = sync.save(&dir, &local, &stamp).unwrap();
+        assert_eq!(load_user_checked(&dir).unwrap(), local);
+        assert_eq!(fs::read_to_string(&remote).unwrap(), rejected);
+        assert_eq!(sync.take_notice(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_supported_file_versions_reach_item_recovery() {
+        use crate::model::USER_FILE_VERSION;
+
+        for text in [
+            r#"{"degreePlans":[{"name":"Original"}]}"#,
+            r#"{"version":1,"degreePlans":[{"name":"Original"}]}"#,
+        ] {
+            let data = import_json(text).unwrap();
+            assert_eq!(data.version, USER_FILE_VERSION);
+            assert_eq!(names(&data), ["Original"]);
+        }
+        for version in ["-4294967294", "4294967297", "1.0", "null"] {
+            let text = format!(r#"{{"version":{version},"degreePlans":[{{"name":"Broken"}}]}}"#);
+            assert!(import_json(&text).is_err());
+            assert_eq!(UserData::from_json_lossy(&text), UserData::default());
+        }
+    }
+
+    #[test]
+    fn settings_alone_are_readable_locally_but_cannot_replace_a_snapshot() {
+        let dir = temp_dir("settings-only");
+        let settings = r#"{"preferences":{"showWeekends":true}}"#;
+        fs::write(dir.join("user.json"), settings).unwrap();
+        let local = load_user_checked(&dir).unwrap();
+        assert!(local.preferences.show_weekends);
+        assert!(import_json(settings).is_err());
+        assert!(import_folder_json(settings, &local).is_err());
+        assert_eq!(
+            import_json(&export_json(&UserData::default(), false)).unwrap(),
+            UserData::default()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn external_imports_require_readable_items_in_each_nonempty_list() {
+        let local = UserData::default();
+        let invalid = r#"{"degreePlans":[null],"searchHistory":["CS"]}"#;
+        for error in [
+            import_json(invalid).unwrap_err(),
+            import_folder_json(invalid, &local).unwrap_err(),
+        ] {
+            assert!(error.contains("degreePlans"), "{error}");
+        }
+        let mixed = r#"{"degreePlans":[],"searchHistory":[null,"CS"]}"#;
+        for data in [
+            import_json(mixed).unwrap(),
+            import_folder_json(mixed, &local).unwrap(),
+        ] {
+            assert!(data.degree_plans.is_empty());
+            assert_eq!(data.search_history, ["CS"]);
+        }
+    }
+
+    #[test]
+    fn windows_export_restores_every_list_and_degree_plan_change() {
+        use crate::model::{
+            CourseKey, CourseNumberLimit, RequirementReplacement, SubstitutionChange,
+        };
+
+        let dir = temp_dir("windows-export");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        let mut local = UserData::from_json_lossy(
+            r#"{
+                "saved":[{"termCode":"202710","key":{"subject":"CS","number":"3500"},"savedAt":1}],
+                "recents":[{"termCode":"202710","key":{"subject":"CS","number":"3500"},"viewedAt":2}],
+                "watchlist":[{"termCode":"202710","crn":"11111","courseKey":{"subject":"CS","number":"3500"},"addedAt":3}],
+                "searchHistory":["old"]
+            }"#,
+        );
+        local.create_plan("Old schedule", "202710");
+        let mine = DegreePlan {
+            id: "CCCCCCCC-0000-4000-8000-000000000001".parse().unwrap(),
+            student_id: Some("local-id".into()),
+            ..degree("Old degree")
+        };
+        local.add_degree_plan(mine);
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        let (mut local, stamp) = save_merging(&dir, &local, &FileStamp::empty()).unwrap();
+        fs::write(
+            &remote,
+            r#"{
+                "version":1,
+                "saved":[{"termCode":"202710","key":{"subject":"CS","number":"2500"},"savedAt":"2026-01-01T00:00:01Z"}],
+                "recents":[{"termCode":"202710","key":{"subject":"CS","number":"2500"},"viewedAt":"2026-01-01T00:00:02.25Z"}],
+                "plans":[{
+                    "id":"AAAAAAAA-0000-4000-8000-000000000001","name":"Fall","termCode":"202710",
+                    "courses":[{"rowId":"BBBBBBBB-0000-4000-8000-000000000002","key":{"subject":"CS","number":"2500"}}],
+                    "selectedCRNs":["22222"],"filters":{"freeDays":0},"isPrimary":true,
+                    "createdAt":"2026-01-01T00:00:03Z","updatedAt":"2026-01-01T00:00:04.1234567Z"
+                }],
+                "watchlist":[{
+                    "termCode":"202710","crn":"22222","courseKey":{"subject":"CS","number":"2500"},
+                    "addedAt":"2026-01-01T00:00:05Z","lastCheckedAt":"2026-01-01T00:00:06.5Z",
+                    "lastNotifiedAt":"2026-01-01T00:00:07Z",
+                    "lastSeatsRemaining":4,"lastWaitlistRemaining":10,"lastWaitlistCount":0
+                },{
+                    "termCode":"202710","crn":"33333","courseKey":{"subject":"CS","number":"3500"},
+                    "addedAt":"2026-01-01T00:00:05Z",
+                    "lastSeatsRemaining":3,"lastWaitlistRemaining":8,"lastWaitlistCount":2
+                }],
+                "searchHistory":["CS"],
+                "degreePlans":[{
+                    "id":"CCCCCCCC-0000-4000-8000-000000000001","revision":2,"name":"Main",
+                    "studentName":"Sample Person","studentID":"windows-id","concentrationID":"systems",
+                    "completed":[{
+                        "id":"DDDDDDDD-0000-4000-8000-000000000001","key":{"subject":"CS","number":"2500"},
+                        "label":"CS 2500","title":"Fundamentals","credits":4,"selectedCrn":"22222"
+                    }],
+                    "terms":[{
+                        "id":"DDDDDDDD-0000-4000-8000-000000000002","season":"fall","year":2026,
+                        "courses":[{
+                            "id":"DDDDDDDD-0000-4000-8000-000000000003","key":{"subject":"CS","number":"3500"},
+                            "label":"CS 3500","title":"Design","credits":4,"selectedCrn":"33333"
+                        }]
+                    }],
+                    "isPrimary":true,"createdAt":"2026-01-01T00:00:08Z","updatedAt":"2026-01-01T00:00:09Z",
+                    "substitutions":[{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000001","ruleID":"r1","ruleTitle":"Core",
+                        "change":{"countCourse":{"_0":{"subject":"CS","number":"2500"},"row":"dddddddd-0000-4000-8000-000000000001"}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000002","ruleID":"r2","ruleTitle":"Electives",
+                        "change":{"replace":{"_0":{
+                            "count":2,"hours":8,"likeRuleID":"r1","likeRuleTitle":"Core",
+                            "courses":[{"subject":"DS","number":"3000"}],"courseNumbers":{"atLeast":{"_0":3000}}
+                        }}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    }],
+                    "courseEquivalences":[]
+                },{
+                    "id":"CCCCCCCC-0000-4000-8000-000000000002","revision":1,"name":"Alternate",
+                    "completed":[],"terms":[],"isPrimary":false,
+                    "createdAt":"2026-01-01T00:00:08Z","updatedAt":"2026-01-01T00:00:09Z",
+                    "substitutions":[{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000003","ruleID":"r1","ruleTitle":"Core",
+                        "change":{"waive":{}},"note":"Approved","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000004","ruleID":"r2","ruleTitle":"Electives",
+                        "change":{"replace":{"_0":{"hours":4,"courses":[],"courseNumbers":{"anyNumber":{}}}}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000005","ruleID":"r3","ruleTitle":"Capstone",
+                        "change":{"replace":{"_0":{"count":1,"courses":[],"courseNumbers":{"sameAsRequirement":{}}}}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    },{
+                        "id":"EEEEEEEE-0000-4000-8000-000000000006","ruleID":"r4","ruleTitle":"Seminar",
+                        "change":{"countCourse":{"_0":{"subject":"CS","number":"1210"}}},
+                        "note":"","createdAt":"2026-01-01T00:00:08Z"
+                    }],
+                    "courseEquivalences":[]
+                }],
+                "dismissedEquivalences":[]
+            }"#,
+        )
+        .unwrap();
+        set_mtime(&remote, stamp.mtime.unwrap() + Duration::from_secs(60));
+        let check = |data: &UserData| {
+            assert_eq!(data.search_history, ["CS"]);
+            assert_eq!(data.saved.len(), 1);
+            assert_eq!(data.saved[0].key.number, "2500");
+            assert_eq!(data.saved[0].saved_at, 1_767_225_601.0);
+            assert_eq!(data.recents[0].viewed_at, 1_767_225_602.25);
+            let plan = &data.plans[0];
+            assert_eq!(plan.name, "Fall");
+            assert_eq!(
+                plan.courses[0].id.to_string(),
+                "bbbbbbbb-0000-4000-8000-000000000002"
+            );
+            assert_eq!(plan.selected_crns, ["22222"]);
+            assert_eq!(plan.created_at, 1_767_225_603.0);
+            assert_eq!(plan.updated_at, 1_767_225_604.123_456_7);
+            let watch = &data.watchlist[0];
+            assert_eq!(watch.crn, "22222");
+            assert_eq!(watch.added_at, 1_767_225_605.0);
+            assert_eq!(watch.last_checked_at, Some(1_767_225_606.5));
+            assert_eq!(watch.last_notified_at, Some(1_767_225_607.0));
+            assert_eq!(watch.last_seats_remaining, 4);
+            // Seats held for a waitlist are not open, so clearing it must alert.
+            assert_eq!(data.watchlist[1].last_seats_remaining, 0);
+            assert_eq!(data.watchlist[1].last_waitlist_remaining, 8);
+
+            assert_eq!(names(data), ["Main", "Alternate"]);
+            let main = &data.degree_plans[0];
+            assert_eq!(main.concentration_id.as_deref(), Some("systems"));
+            assert_eq!(main.completed[0].crn.as_deref(), Some("22222"));
+            assert_eq!(main.terms[0].courses[0].crn.as_deref(), Some("33333"));
+            let key = |subject: &str, number: &str| CourseKey {
+                subject: subject.into(),
+                number: number.into(),
+            };
+            let replace = |count, hours, course_numbers| RequirementReplacement {
+                count,
+                hours,
+                like_rule_id: None,
+                like_rule_title: None,
+                courses: vec![],
+                course_numbers: Some(course_numbers),
+            };
+            let changes = |plan: &DegreePlan| -> Vec<SubstitutionChange> {
+                plan.substitutions
+                    .iter()
+                    .map(|item| item.change.clone())
+                    .collect()
+            };
+            assert_eq!(
+                changes(main),
+                [
+                    SubstitutionChange::count_row(key("CS", "2500"), main.completed[0].id),
+                    SubstitutionChange::Replace(RequirementReplacement {
+                        like_rule_id: Some("r1".into()),
+                        like_rule_title: Some("Core".into()),
+                        courses: vec![key("DS", "3000")],
+                        ..replace(Some(2), Some(8.0), CourseNumberLimit::AtLeast(3000))
+                    }),
+                ]
+            );
+            assert_eq!(
+                changes(&data.degree_plans[1]),
+                [
+                    SubstitutionChange::Waive,
+                    SubstitutionChange::Replace(replace(
+                        None,
+                        Some(4.0),
+                        CourseNumberLimit::AnyNumber
+                    )),
+                    SubstitutionChange::Replace(replace(
+                        Some(1),
+                        None,
+                        CourseNumberLimit::SameAsRequirement
+                    )),
+                    SubstitutionChange::count_course(key("CS", "1210")),
+                ]
+            );
+        };
+        let restore_dir = dir.join("restore");
+        let (_, restore_stamp) = save_merging(&restore_dir, &local, &FileStamp::empty()).unwrap();
+        let original = fs::read(restore_dir.join("user.json")).unwrap();
+        let (restored, _) = restore_backup(&restore_dir, &remote, &restore_stamp).unwrap();
+        check(&restored);
+        assert_eq!(
+            restored.degree_plans[0].student_id.as_deref(),
+            Some("windows-id")
+        );
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(
+            fs::read(restore_dir.join("user.json.bak")).unwrap(),
+            original
+        );
+        assert_eq!(load_user_checked(&restore_dir).unwrap(), restored);
+
+        let mut sync = FolderSync::default();
+        sync.pull(&dir, &mut local).unwrap();
+        check(&local);
+        assert_eq!(
+            local.degree_plans[0].student_id.as_deref(),
+            Some("local-id")
+        );
+        assert!(local.preferences.folder_sync_enabled);
+        local.preferences.show_weekends = true;
+        sync.save(&dir, &local, &stamp).unwrap();
+        let shared = fs::read_to_string(&remote).unwrap();
+        for private in ["studentI", "studentName", "windows-id", "local-id"] {
+            assert!(!shared.contains(private), "{private}");
+        }
+        // Linux keeps writing its own field names and shapes.
+        let written: serde_json::Value = serde_json::from_str(&shared).unwrap();
+        let plans = &written["degreePlans"];
+        assert_eq!(plans[0]["concentrationId"], "systems");
+        assert_eq!(plans[0]["completed"][0]["crn"], "22222");
+        assert_eq!(
+            plans[0]["substitutions"][0]["change"]["countCourse"]["subject"],
+            "CS"
+        );
+        assert_eq!(plans[1]["substitutions"][0]["change"], "waive");
+        let reloaded = import_json(&shared).unwrap();
+        assert!(reloaded.preferences.show_weekends);
+        check(&reloaded);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn valid_imports_still_recover_readable_items() {
+        let dir = temp_dir("recover-items");
+        let folder = dir.join("sync");
+        fs::create_dir(&folder).unwrap();
+        let remote = folder.join("user.json");
+        fs::write(
+            &remote,
+            r#"{"degreePlans":[null,{"name":"Recovered"},{"id":"bad"}]}"#,
+        )
+        .unwrap();
+        let mut local = UserData::default();
+        local.preferences.folder_sync_enabled = true;
+        local.preferences.folder_sync_path = Some(folder.display().to_string());
+        FolderSync::default().pull(&dir, &mut local).unwrap();
+        assert_eq!(names(&local), ["Recovered"]);
+        assert!(local.preferences.folder_sync_enabled);
+        let (restored, stamp) = restore_backup(&dir, &remote, &FileStamp::empty()).unwrap();
+        assert_eq!(names(&restored), ["Recovered"]);
+        assert!(!restored.preferences.folder_sync_enabled);
+        assert_eq!(restored, stamp.baseline);
+        assert_eq!(restored, load_user_checked(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn names(data: &UserData) -> Vec<String> {
         data.degree_plans
             .iter()
             .map(|plan| plan.name.clone())
             .collect()
+    }
+
+    #[test]
+    fn local_plan_names_survive_create_reload_and_resave() {
+        let dir = temp_dir("local-headers");
+        let name = "Transfer Student: Spring 2027";
+        let (created, revision) = crate::planfile::create_plan(&dir, name, vec![]).unwrap();
+        assert_eq!(created.name, name);
+        let (mut data, stamp) = load_stamped(&dir);
+        assert_eq!(data.degree_plans[0], created);
+        data.preferences.show_weekends = true;
+        save_merging(&dir, &data, &stamp).unwrap();
+        let saved = load_user_checked(&dir).unwrap();
+        assert_eq!(saved.degree_plans[0], created);
+        assert_eq!(plan_revision(&saved, created.id), revision);
+
+        data.degree_plans[0].program = Some("Visiting Student: Spring 2027".into());
+        let shared = export_json(&data, false);
+        let pulled = import_folder_json(&shared, &data).unwrap();
+        assert_eq!(pulled.degree_plans, data.degree_plans);
+        let other = import_folder_json(&shared, &UserData::default()).unwrap();
+        assert_eq!(other.degree_plans[0].name, "Transfer");
+        assert_eq!(other.degree_plans[0].program.as_deref(), Some("Visiting"));
+
+        // A user can also rename a PDF plan. A lone label is ambiguous.
+        for source in [None, Some("plan.pdf".to_string())] {
+            data.degree_plans[0].imported_from = source;
+            let restored = import_json(&export_json(&data, true)).unwrap();
+            let plan = &restored.degree_plans[0];
+            assert_eq!(crate::degree_format::export_name(plan, true), name);
+            assert_eq!(crate::degree_format::export_name(plan, false), "Transfer");
+            for output in redacted_outputs(&restored) {
+                assert!(output.contains("Transfer"));
+                assert!(!output.contains("Spring 2027"));
+            }
+            assert_eq!(restored.degree_plans[0].name, name);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

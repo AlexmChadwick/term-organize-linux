@@ -484,6 +484,10 @@ fn device_preferences_are_not_synced() {
     preferences.has_completed_onboarding = true;
     preferences.auto_refresh_seats = false;
     preferences.background_refresh_enabled = false;
+    preferences.folder_sync_enabled = true;
+    preferences.folder_sync_path = Some("/PRIVATE_FOLDER".into());
+    preferences.include_student_in_export = true;
+    preferences.color_scheme = Some("dark".into());
     preferences.preferred_campus = Some("Boston".into());
     let payload =
         sync::payload_for(&Entity::Preferences(preferences.clone()), &empty_times()).unwrap();
@@ -503,20 +507,35 @@ fn device_preferences_are_not_synced() {
         .collect()
     );
     let text = String::from_utf8(payload).unwrap();
+    let snapshot = sync::export_snapshot(&UserData {
+        preferences: preferences.clone(),
+        ..UserData::default()
+    });
+    let record = snapshot.iter().find(|r| r.kind == "preferences").unwrap();
+    assert_eq!(record.payload["preferredCampus"], "Boston");
+    assert!(!text.contains("202730"));
     for device_only in [
         "selectedTermCode",
         "hasCompletedOnboarding",
         "autoRefreshSeats",
         "backgroundRefreshEnabled",
-        "202730",
+        "seatCheckMinutes",
+        "colorScheme",
+        "folderSyncEnabled",
+        "folderSyncPath",
+        "includeStudentInExport",
     ] {
         assert!(!text.contains(device_only), "{device_only}");
+        assert!(record.payload.get(device_only).is_none(), "{device_only}");
     }
     let mut other = preferences.clone();
     other.selected_term_code = Some("202710".into());
     other.has_completed_onboarding = false;
     other.auto_refresh_seats = true;
     other.background_refresh_enabled = true;
+    other.folder_sync_enabled = false;
+    other.folder_sync_path = None;
+    other.include_student_in_export = false;
     assert_eq!(
         sync::fingerprint_of(&Entity::Preferences(other)),
         sync::fingerprint_of(&Entity::Preferences(preferences.clone()))

@@ -1,16 +1,44 @@
 use super::degree::{CourseEquivalence, DegreePlan, RequirementSubstitution};
 use super::preferences::SchedulePreferences;
 use super::section::{CourseKey, CourseSection, DaySet};
-use serde::{Deserialize, Serialize};
+use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
+
+// Linux writes Unix seconds. Windows version 1 exports use ISO 8601 strings,
+// including fractions of a second and optional watch timestamps.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Timestamp {
+    Seconds(f64),
+    Iso(chrono::DateTime<chrono::Utc>),
+}
+
+impl Timestamp {
+    fn seconds(self) -> f64 {
+        match self {
+            Self::Seconds(value) => value,
+            Self::Iso(date) => {
+                date.timestamp() as f64 + f64::from(date.timestamp_subsec_nanos()) / 1e9
+            }
+        }
+    }
+}
+
+fn timestamp<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    Timestamp::deserialize(input).map(Timestamp::seconds)
+}
+
+fn optional_timestamp<'de, D: Deserializer<'de>>(input: D) -> Result<Option<f64>, D::Error> {
+    Ok(Option::<Timestamp>::deserialize(input)?.map(Timestamp::seconds))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedCourse {
     pub term_code: String,
     pub key: CourseKey,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     pub saved_at: f64,
 }
 
@@ -19,7 +47,7 @@ pub struct SavedCourse {
 pub struct RecentCourse {
     pub term_code: String,
     pub key: CourseKey,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     pub viewed_at: f64,
 }
 
@@ -103,7 +131,7 @@ pub const PALETTE_COUNT: usize = 10;
 #[serde(rename_all = "camelCase")]
 pub struct PlanCourse {
     /// Row identity within a schedule. Missing ids load as nil and are assigned by `SchedulePlan`.
-    #[serde(default = "Uuid::nil")]
+    #[serde(default = "Uuid::nil", alias = "rowId")]
     pub id: Uuid,
     pub key: CourseKey,
     #[serde(default = "yes")]
@@ -177,7 +205,7 @@ struct SchedulePlanData {
     term_code: String,
     #[serde(default)]
     courses: Vec<PlanCourse>,
-    #[serde(default)]
+    #[serde(default, alias = "selectedCRNs")]
     selected_crns: Vec<String>,
     #[serde(default)]
     filters: ScheduleFilters,
@@ -187,9 +215,9 @@ struct SchedulePlanData {
     favorite_combinations: Vec<Vec<String>>,
     #[serde(default)]
     is_primary: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     created_at: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     updated_at: f64,
 }
 
@@ -251,7 +279,7 @@ impl SchedulePlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", remote = "Self")]
 pub struct WatchItem {
     pub term_code: String,
     pub crn: String,
@@ -260,7 +288,7 @@ pub struct WatchItem {
     pub course_title: String,
     #[serde(default)]
     pub section_label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "timestamp")]
     pub added_at: f64,
     #[serde(default)]
     pub last_seats_remaining: i32,
@@ -268,12 +296,40 @@ pub struct WatchItem {
     pub last_waitlist_remaining: i32,
     #[serde(default)]
     pub seat_capacity: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_checked_at: Option<f64>,
     #[serde(default)]
     pub notify_on_waitlist: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "optional_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_notified_at: Option<f64>,
+}
+
+impl Serialize for WatchItem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WatchItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        // Windows stores raw seats and the queue apart. Linux stores open seats,
+        // which are 0 while anyone is waiting.
+        let waiting = value["lastWaitlistCount"].as_i64().unwrap_or(0) > 0;
+        let mut item = Self::deserialize(value).map_err(D::Error::custom)?;
+        if waiting {
+            item.last_seats_remaining = 0;
+        }
+        Ok(item)
+    }
 }
 
 impl WatchItem {
@@ -418,32 +474,54 @@ impl Default for UserData {
 }
 
 impl UserData {
+    pub(crate) fn checked_version(value: Option<&serde_json::Value>) -> Result<i32, String> {
+        let Some(value) = value else {
+            return Ok(USER_FILE_VERSION);
+        };
+        let Some(version) = value.as_i64() else {
+            return Err("version is not an integer".into());
+        };
+        if version > i64::from(USER_FILE_VERSION) {
+            return Err(format!("unknown newer version {version}"));
+        }
+        i32::try_from(version)
+            .ok()
+            .filter(|v| *v >= 1)
+            .ok_or_else(|| format!("unsupported version {version}"))
+    }
+
     /// Decode lists item by item so one unreadable entry does not drop the rest.
     pub fn from_json_lossy(text: &str) -> Self {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(text) else {
             return Self::default();
         };
-        let obj = value.as_object();
-        let mut data = Self::default();
-        if let Some(v) = obj.and_then(|o| o.get("version")).and_then(|v| v.as_i64()) {
-            data.version = v as i32;
-        }
-        if let Some(p) = obj.and_then(|o| o.get("preferences")) {
+        let Ok(version) = Self::checked_version(obj.get("version")) else {
+            return Self::default();
+        };
+        Self::from_object_lossy(&obj, version)
+    }
+
+    pub(crate) fn from_object_lossy(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        version: i32,
+    ) -> Self {
+        let mut data = Self {
+            version,
+            ..Self::default()
+        };
+        if let Some(p) = obj.get("preferences") {
             if let Ok(p) = serde_json::from_value(p.clone()) {
                 data.preferences = p;
             }
         }
-        data.saved = decode_each(obj.and_then(|o| o.get("saved")));
-        data.recents = decode_each(obj.and_then(|o| o.get("recents")));
-        data.plans = decode_each(obj.and_then(|o| o.get("plans")));
-        data.watchlist = decode_each(obj.and_then(|o| o.get("watchlist")));
-        data.search_history = decode_each(obj.and_then(|o| o.get("searchHistory")));
-        data.degree_plans = decode_each(obj.and_then(|o| o.get("degreePlans")));
-        data.dismissed_equivalences = decode_each(obj.and_then(|o| o.get("dismissedEquivalences")));
-        if let Some(map) = obj
-            .and_then(|o| o.get("planRevisions"))
-            .and_then(|v| v.as_object())
-        {
+        data.saved = decode_each(obj.get("saved"));
+        data.recents = decode_each(obj.get("recents"));
+        data.plans = decode_each(obj.get("plans"));
+        data.watchlist = decode_each(obj.get("watchlist"));
+        data.search_history = decode_each(obj.get("searchHistory"));
+        data.degree_plans = decode_each(obj.get("degreePlans"));
+        data.dismissed_equivalences = decode_each(obj.get("dismissedEquivalences"));
+        if let Some(map) = obj.get("planRevisions").and_then(|v| v.as_object()) {
             for (id, value) in map {
                 if let Some(revision) = value.as_u64() {
                     data.plan_revisions.insert(id.clone(), revision);
