@@ -5759,7 +5759,7 @@ mod portal_tests {
         assert!(selected_folder(Err(failure)).is_err());
     }
 
-    #[test]
+    #[gtk::test]
     #[ignore = "requires a display"]
     fn failed_folder_writes_alert_once_and_keep_a_banner_until_a_write_succeeds() {
         adw::init().unwrap();
@@ -5819,7 +5819,7 @@ mod portal_tests {
         window.close();
     }
 
-    #[test]
+    #[gtk::test]
     #[ignore = "requires a display"]
     fn import_errors_open_in_the_settings_window() {
         adw::init().unwrap();
