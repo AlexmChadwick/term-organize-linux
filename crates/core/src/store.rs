@@ -1025,7 +1025,7 @@ mod tests {
         assert_eq!(data.degree_plans[0].terms[0].courses[0].credits, 4.0);
         // The adjusted folder plans were saved, and the stamp matches that file.
         assert_eq!(load_stamped(&local).0, data);
-        assert_eq!(fold_external(&local, &data, &stamp), Ok(None));
+        assert!(fold_external(&local, &data, &stamp).unwrap().is_none());
         fs::remove_dir_all(folder).unwrap();
         fs::remove_dir_all(local).unwrap();
     }
