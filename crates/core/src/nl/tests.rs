@@ -1589,6 +1589,75 @@ fn denied_commitments_and_open_hours_still_leave_the_slot_open() {
     }
 }
 
+#[test]
+fn hours_offered_for_classes_stay_open() {
+    for text in [
+        "I'm open to classes Tuesdays 6-8pm",
+        "I'm open to evening classes Tuesdays 6-8pm",
+        "Available for classes Tuesdays 6-8pm",
+        "Free after class Tuesdays 6-8pm",
+        "Free for classes Tuesdays 6-8pm",
+        "Available after work Tuesdays 6-8pm",
+    ] {
+        assert_unchanged(text);
+    }
+}
+
+#[test]
+fn refused_hours_for_classes_are_still_blocked() {
+    for text in [
+        "I'm not open to classes Tuesdays 6-8pm",
+        "I'm not available for classes Tuesdays 6-8pm",
+        "I'm not free after class Tuesdays 6-8pm",
+    ] {
+        assert_block(text, "Blocked time", DaySet::TUESDAY, 1080, 1200);
+    }
+}
+
+#[test]
+fn denied_activities_leave_the_slot_open() {
+    for text in [
+        "I won't be babysitting Tuesdays 6-8pm",
+        "I won't be at the gym Tuesdays 6-8pm",
+        "I won't be at band rehearsal Tuesdays 6-8pm",
+        "On Tuesdays I won't be at the gym 6-8pm",
+        "I don't have a book club Tuesdays 6-8pm",
+        "I won't be able to attend choir Tuesdays 6-8pm",
+    ] {
+        assert_unchanged(text);
+    }
+}
+
+#[test]
+fn denied_obligations_leave_the_slot_open() {
+    for text in [
+        "I don't have to be at the gym Tuesdays 6-8pm",
+        "I don't need to be at the office Tuesdays 6-8pm",
+        "I don't have to be on campus Tuesdays 6-8pm",
+        "I don't have to be in class Tuesdays 6-8pm",
+        "I don't need to be available Tuesdays 6-8pm",
+        "On Tuesdays I don't have to be at the gym 6-8pm",
+    ] {
+        assert_unchanged(text);
+    }
+}
+
+#[test]
+fn denied_presence_at_school_still_blocks_the_hours() {
+    for text in [
+        "I won't be at school Tuesdays 6-8pm",
+        "I won't be in class Tuesdays 6-8pm",
+        "I can't be there Tuesdays 6-8pm",
+        "I can't be here Tuesdays 6-8pm",
+        "I can't make it Tuesdays 6-8pm",
+        "I won't be able to make it to campus Tuesdays 6-8pm",
+        "I don't want to be on campus Tuesdays 6-8pm",
+        "Please don't ever schedule classes Tuesdays 6-8pm",
+    ] {
+        assert_block(text, "Blocked time", DaySet::TUESDAY, 1080, 1200);
+    }
+}
+
 // Assert the exact blocks an exception leaves, and that no day off is added.
 fn assert_blocks(text: &str, day: DaySet, hours: &[(i32, i32)]) {
     let base = existing_survey();
@@ -1702,6 +1771,11 @@ fn a_whole_week_limit_after_a_weekday_limit_stays_global() {
             None,
             limit(1020),
         ),
+        (
+            "On Mondays, start after 10, done by 5 all days",
+            None,
+            limit(1020),
+        ),
     ] {
         let mut expected = base.clone();
         expected.earliest_start = start.or(expected.earliest_start);
@@ -1718,5 +1792,72 @@ fn an_exception_to_open_time_blocks_only_the_named_hours() {
         "On Mondays I'm available except 2-4pm",
     ] {
         assert_block(text, "Blocked time", DaySet::MONDAY, 840, 960);
+    }
+}
+
+#[test]
+fn all_day_does_not_make_a_weekday_limit_global() {
+    assert_unchanged("On Mondays, start after 10, no classes after 5 all day");
+}
+
+#[test]
+fn a_commitment_after_an_exception_blocks_only_its_hours() {
+    for (text, label) in [
+        ("I have nothing on Mondays except work 6-8pm", "work"),
+        ("Nothing on Mondays except choir 6-8pm", "choir"),
+        ("Nothing on Mondays except for choir 6-8pm", "choir"),
+        ("I have no classes on Mondays except I work 6-8pm", "work"),
+        ("No classes on Mondays except work 6-8pm", "work"),
+        (
+            "No classes on Mondays except when I have choir 6-8pm",
+            "choir",
+        ),
+        ("I'm free Mondays except my shift 6-8pm", "shift"),
+        ("No classes on Mondays except open gym 6-8pm", "open gym"),
+    ] {
+        assert_block(text, label, DaySet::MONDAY, 1080, 1200);
+    }
+}
+
+#[test]
+fn an_exception_to_the_students_own_free_time_blocks_only_its_hours() {
+    for text in [
+        "I'm usually free Mondays except 2-4pm",
+        "I'm always free Mondays except 2-4pm",
+        "We're free Mondays except 2-4pm",
+        "My schedule is free Mondays except 2-4pm",
+        "I have nothing on Mondays except 2-4pm",
+        "On Mondays I have nothing except 2-4pm",
+        "I'm free Mondays except I can't do 2-4pm",
+    ] {
+        assert_block(text, "Blocked time", DaySet::MONDAY, 840, 960);
+    }
+}
+
+#[test]
+fn an_exception_for_classes_still_blocks_the_rest_of_the_day() {
+    for text in [
+        "No classes on Mondays except for a class 2-4pm",
+        "No classes on Mondays except my chemistry lab 2-4pm",
+        "No classes on Mondays except I can do 2-4pm",
+        "No classes on Mondays except after work 2-4pm",
+        "No classes on Mondays unless it's 2-4pm",
+        "I want nothing on Mondays except 2-4pm",
+        "I'm not free Mondays except 2-4pm",
+        "I'd like my schedule to be free Mondays except 2-4pm",
+    ] {
+        assert_blocks(text, DaySet::MONDAY, &[(0, 840), (960, 1440)]);
+    }
+}
+
+#[test]
+fn free_hours_on_a_weekday_stay_open() {
+    for text in [
+        "I'm free Mondays 2-4pm",
+        "I'm usually free Mondays 2-4pm",
+        "We're free Mondays from 2pm to 4pm",
+        "I have nothing on Mondays 2-4pm",
+    ] {
+        assert_unchanged(text);
     }
 }
