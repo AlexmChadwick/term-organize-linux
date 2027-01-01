@@ -1598,9 +1598,91 @@ fn hours_offered_for_classes_stay_open() {
         "Free after class Tuesdays 6-8pm",
         "Free for classes Tuesdays 6-8pm",
         "Available after work Tuesdays 6-8pm",
+        "I can take classes Tuesdays 6-8pm",
+        "I can do Tuesdays 6-8pm",
+        "Happy to take classes Tuesdays 6-8pm",
+        "I'm okay with classes Tuesdays 6-8pm",
+        "On Tuesdays I can take classes 6-8pm",
     ] {
         assert_unchanged(text);
     }
+}
+
+#[test]
+fn offered_hours_do_not_hide_a_named_commitment() {
+    let base = existing_survey();
+    let p = interpret("I'm happy to work Tuesdays 6-8pm")
+        .unwrap()
+        .applied(&base);
+    let block = p.blocked_times.last().unwrap();
+    assert_eq!(p.blocked_times.len(), 2);
+    assert_eq!(
+        (block.days, block.start, block.end),
+        (DaySet::TUESDAY, 1080, 1200)
+    );
+    assert_block(
+        "I can't do Tuesdays 6-8pm",
+        "Blocked time",
+        DaySet::TUESDAY,
+        1080,
+        1200,
+    );
+}
+
+// Assert every block a request adds after the survey's own block.
+fn assert_day_blocks(text: &str, added: &[(&str, DaySet, i32, i32)]) {
+    let base = existing_survey();
+    for (text, mut expected) in [
+        (text.to_string(), base.clone()),
+        (format!("{text}, lunch"), with_lunch(&base)),
+    ] {
+        let mut p = interpret(&text)
+            .unwrap_or_else(|_| panic!("nothing found in {text}"))
+            .applied(&base);
+        let found: Vec<_> = p
+            .blocked_times
+            .split_off(1)
+            .into_iter()
+            .map(|b| (b.label, b.days, b.start, b.end))
+            .collect();
+        let want: Vec<_> = added
+            .iter()
+            .map(|(label, days, start, end)| (label.to_string(), *days, *start, *end))
+            .collect();
+        assert_eq!(found, want, "{text}");
+        expected.blocked_times.truncate(1);
+        assert_eq!(p, expected, "{text}");
+    }
+}
+
+#[test]
+fn later_weekdays_in_a_list_keep_the_meaning_of_the_first() {
+    for text in [
+        "I'm open to classes Tuesdays 6-8pm and Thursdays 6-8pm",
+        "Available for classes Tuesdays 6-8pm, Thursdays 6-8pm",
+        "I'm available Tuesdays 6-8pm and Thursdays 6-8pm",
+        "I won't be babysitting Tuesdays 6-8pm and Thursdays 6-8pm",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm",
+        "I don't have to be at the gym Tuesdays 6-8pm and Thursdays 5-7pm",
+        "I can take classes Tuesdays 6-8pm and Thursdays 6-8pm",
+    ] {
+        assert_unchanged(text);
+    }
+    let (tuesday, thursday) = (DaySet::TUESDAY, DaySet::THURSDAY);
+    assert_day_blocks(
+        "I work Tuesdays 6-8pm and Thursdays 6-8pm",
+        &[
+            ("work", tuesday, 1080, 1200),
+            ("work", thursday, 1080, 1200),
+        ],
+    );
+    assert_day_blocks(
+        "I can't do Tuesdays 6-8pm, Thursdays 5-7pm",
+        &[
+            ("Blocked time", tuesday, 1080, 1200),
+            ("Blocked time", thursday, 1020, 1140),
+        ],
+    );
 }
 
 #[test]
@@ -1653,6 +1735,11 @@ fn denied_presence_at_school_still_blocks_the_hours() {
         "I won't be able to make it to campus Tuesdays 6-8pm",
         "I don't want to be on campus Tuesdays 6-8pm",
         "Please don't ever schedule classes Tuesdays 6-8pm",
+        "I'm not supposed to be on campus Tuesdays 6-8pm",
+        "I'm not supposed to have classes Tuesdays 6-8pm",
+        "I can't really schedule anything Tuesdays 6-8pm",
+        "I don't want to be stuck on campus Tuesdays 6-8pm",
+        "I can't be in a seminar Tuesdays 6-8pm",
     ] {
         assert_block(text, "Blocked time", DaySet::TUESDAY, 1080, 1200);
     }
@@ -1790,9 +1877,27 @@ fn an_exception_to_open_time_blocks_only_the_named_hours() {
         "I'm free Mondays except 2-4pm",
         "I can take classes any time except Mondays 2-4pm",
         "On Mondays I'm available except 2-4pm",
+        "I'm free on Mondays except 2-4pm",
+        "Mondays are free except 2-4pm",
     ] {
         assert_block(text, "Blocked time", DaySet::MONDAY, 840, 960);
     }
+}
+
+#[test]
+fn every_range_after_an_exception_is_kept() {
+    let monday = DaySet::MONDAY;
+    assert_day_blocks(
+        "I have nothing on Mondays except work 2-4pm and choir 6-8pm",
+        &[("work", monday, 840, 960), ("choir", monday, 1080, 1200)],
+    );
+    assert_day_blocks(
+        "I'm free Mondays except 2-4pm and 6-8pm",
+        &[
+            ("Blocked time", monday, 840, 960),
+            ("Blocked time", monday, 1080, 1200),
+        ],
+    );
 }
 
 #[test]
@@ -1842,12 +1947,31 @@ fn an_exception_for_classes_still_blocks_the_rest_of_the_day() {
         "No classes on Mondays except I can do 2-4pm",
         "No classes on Mondays except after work 2-4pm",
         "No classes on Mondays unless it's 2-4pm",
+        "No classes on Mondays except math 2-4pm",
+        "No classes on Mondays except chemistry 2-4pm",
+        "No classes on Mondays except calculus 2-4pm",
+        "No classes on Mondays except online 2-4pm",
+        "No classes on Mondays except ideally 2-4pm",
+        "No classes on Mondays except I'm okay with 2-4pm",
+        "No classes on Mondays except I'm fine with 2-4pm",
+        "No classes on Mondays unless they start between 2-4pm",
+        "No classes on Mondays unless it fits 2-4pm",
+        "No classes on Mondays unless required 2-4pm",
         "I want nothing on Mondays except 2-4pm",
         "I'm not free Mondays except 2-4pm",
         "I'd like my schedule to be free Mondays except 2-4pm",
     ] {
         assert_blocks(text, DaySet::MONDAY, &[(0, 840), (960, 1440)]);
     }
+}
+
+#[test]
+fn an_exception_for_early_classes_still_blocks_the_rest_of_the_day() {
+    assert_blocks(
+        "No classes on Mondays except early ones 8-10am",
+        DaySet::MONDAY,
+        &[(0, 480), (600, 1440)],
+    );
 }
 
 #[test]
