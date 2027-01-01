@@ -74,6 +74,7 @@ fn schedule_plan(
 
             pinned_crn: None,
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         }],
         selected_crns: vec!["10004".into()],

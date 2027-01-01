@@ -255,6 +255,7 @@ fn plan_with(codes: &[&str], selected: &[&str]) -> SchedulePlan {
 
             pinned_crn: None,
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         });
     }
@@ -1191,6 +1192,7 @@ fn plansSavedBeforePreferencesExistStillLoad() {
 
         pinned_crn: None,
         degree_row_id: None,
+        degree_row_choices: vec![],
         credits: None,
     }];
     let mut value = serde_json::to_value(&plan).unwrap();
@@ -3406,6 +3408,7 @@ fn campusesInstructorsAndCreditsComeFromThePlansCourses() {
 
             pinned_crn: None,
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         },
         PlanCourse {
@@ -3417,6 +3420,7 @@ fn campusesInstructorsAndCreditsComeFromThePlansCourses() {
 
             pinned_crn: None,
             degree_row_id: None,
+            degree_row_choices: vec![],
             credits: None,
         },
     ];
@@ -3461,6 +3465,7 @@ fn excludedSectionsDontOfferTheirInstructors() {
 
         pinned_crn: None,
         degree_row_id: None,
+        degree_row_choices: vec![],
         credits: None,
     }];
     let everyone = schedule::preferences_context(&plan, Some(index)).instructors;

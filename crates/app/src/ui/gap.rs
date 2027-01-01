@@ -448,11 +448,13 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             })
             .unwrap_or_else(|| key.to_string())
     };
+    let overlay = adw::ToastOverlay::new();
+    overlay.set_child(Some(&clamp));
     let window = adw::Window::builder()
         .title(&title)
         .default_width(760)
         .default_height(680)
-        .content(&clamp)
+        .content(&overlay)
         .build();
     window.set_widget_name(&super::course_window_name(key));
     window.connect_close_request({
@@ -1616,8 +1618,7 @@ fn apply_drop(shell: &Rc<RefCell<Shell>>, payload: &str, term_id: Uuid, position
             return false;
         }
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
-        true
+        persist(&mut state)
     };
     if moved {
         refresh(shell);
@@ -1645,9 +1646,8 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
         };
         reorder::apply(suggestion, plan);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        persist_with_notice(&mut state, Some(&suggestion.title));
     }
-    toast(shell, &suggestion.title);
     refresh(shell);
 }
 

@@ -621,8 +621,8 @@ pub fn create_plan(dir: &Path, args: CreatePlanArgs) -> Result<Value, ToolError>
         let parsed = parse_label(&name)?;
         terms.push(DegreePlanTerm::new(parsed.season, parsed.year));
     }
-    let (plan, _) = planfile::create_plan(dir, &args.name, terms).map_err(ToolError::from_plan)?;
-    plan_value(dir, plan.id)
+    let saved = planfile::create_plan(dir, &args.name, terms).map_err(ToolError::from_plan)?;
+    Ok(saved_plan_value(saved))
 }
 
 pub fn rename_plan(dir: &Path, args: RenameArgs) -> Result<Value, ToolError> {
@@ -631,12 +631,12 @@ pub fn rename_plan(dir: &Path, args: RenameArgs) -> Result<Value, ToolError> {
     if name.is_empty() {
         return Err(ToolError::invalid("A plan needs a name."));
     }
-    planfile::update_plan(dir, id, args.expected_revision, |plan| {
+    let saved = planfile::update_plan(dir, id, args.expected_revision, |plan| {
         plan.name = name.clone();
         Ok(())
     })
     .map_err(ToolError::from_plan)?;
-    plan_value(dir, id)
+    Ok(saved_plan_value(saved))
 }
 
 pub fn add_course(dir: &Path, args: AddCourseArgs) -> Result<Value, ToolError> {
@@ -650,7 +650,7 @@ pub fn add_course(dir: &Path, args: AddCourseArgs) -> Result<Value, ToolError> {
         None => course.default_credits(),
     };
     let key = course.key();
-    planfile::update_plan(dir, id, args.expected_revision, |plan| {
+    let saved = planfile::update_plan(dir, id, args.expected_revision, |plan| {
         if !plan
             .terms
             .iter()
@@ -665,7 +665,7 @@ pub fn add_course(dir: &Path, args: AddCourseArgs) -> Result<Value, ToolError> {
         Ok(())
     })
     .map_err(ToolError::from_plan)?;
-    plan_value(dir, id)
+    Ok(saved_plan_value(saved))
 }
 
 pub fn set_credits(dir: &Path, args: SetCreditsArgs) -> Result<Value, ToolError> {
@@ -679,8 +679,7 @@ pub fn set_credits(dir: &Path, args: SetCreditsArgs) -> Result<Value, ToolError>
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let row_id = std::cell::Cell::new(None);
-    planfile::update_plan(dir, id, args.expected_revision, |plan| {
+    let saved = planfile::update_linked_plan(dir, id, args.expected_revision, |plan, schedules| {
         let term = term_on_plan(plan, parsed.season, parsed.year)?;
         let matches: Vec<usize> = term
             .courses
@@ -723,27 +722,18 @@ pub fn set_credits(dir: &Path, args: SetCreditsArgs) -> Result<Value, ToolError>
             found
         };
         term.courses[index].credits = chosen;
-        row_id.set(Some(term.courses[index].id));
+        let row = term.courses[index].id;
+        for schedule in schedules {
+            for course in &mut schedule.courses {
+                if course.degree_row_id == Some(row) {
+                    course.credits = Some(chosen);
+                }
+            }
+        }
         Ok(())
     })
     .map_err(ToolError::from_plan)?;
-    if let Some(row) = row_id.get() {
-        if let Ok(mut data) = planfile::read_user(dir) {
-            let mut linked = false;
-            for schedule in &mut data.plans {
-                for course in &mut schedule.courses {
-                    if course.degree_row_id == Some(row) {
-                        course.credits = Some(chosen);
-                        linked = true;
-                    }
-                }
-            }
-            if linked {
-                let _ = termorganize_core::store::save_user(dir, &data);
-            }
-        }
-    }
-    plan_value(dir, id)
+    Ok(saved_plan_value(saved))
 }
 
 fn chosen_credits(course: &Course, value: f64) -> Result<f64, ToolError> {
@@ -772,7 +762,7 @@ pub fn remove_course(dir: &Path, args: RemoveCourseArgs) -> Result<Value, ToolEr
     let parsed = parse_label(&args.term)?;
     let subject = args.subject.trim().to_ascii_uppercase();
     let number = args.number.trim().to_string();
-    planfile::update_plan(dir, id, args.expected_revision, |plan| {
+    let saved = planfile::update_plan(dir, id, args.expected_revision, |plan| {
         let term = term_on_plan(plan, parsed.season, parsed.year)?;
         let matches: Vec<usize> = term
             .courses
@@ -799,7 +789,7 @@ pub fn remove_course(dir: &Path, args: RemoveCourseArgs) -> Result<Value, ToolEr
         Ok(())
     })
     .map_err(ToolError::from_plan)?;
-    plan_value(dir, id)
+    Ok(saved_plan_value(saved))
 }
 
 pub fn move_course(dir: &Path, args: MoveCourseArgs) -> Result<Value, ToolError> {
@@ -812,7 +802,7 @@ pub fn move_course(dir: &Path, args: MoveCourseArgs) -> Result<Value, ToolError>
     if from.season == to.season && from.year == to.year {
         return Err(ToolError::invalid("from_term and to_term are the same."));
     }
-    planfile::update_plan(dir, id, args.expected_revision, |plan| {
+    let saved = planfile::update_plan(dir, id, args.expected_revision, |plan| {
         let from_index = plan
             .terms
             .iter()
@@ -847,7 +837,7 @@ pub fn move_course(dir: &Path, args: MoveCourseArgs) -> Result<Value, ToolError>
         Ok(())
     })
     .map_err(ToolError::from_plan)?;
-    plan_value(dir, id)
+    Ok(saved_plan_value(saved))
 }
 
 pub fn set_section(dir: &Path, args: SetSectionArgs) -> Result<Value, ToolError> {
@@ -857,7 +847,7 @@ pub fn set_section(dir: &Path, args: SetSectionArgs) -> Result<Value, ToolError>
     let crn = checked_crn(index, course, Some(&args.crn), &parsed.label)?
         .ok_or_else(|| ToolError::invalid("A CRN is required."))?;
     let key = course.key();
-    planfile::update_plan(dir, id, args.expected_revision, |plan| {
+    let saved = planfile::update_plan(dir, id, args.expected_revision, |plan| {
         let target = plan
             .terms
             .iter()
@@ -915,7 +905,7 @@ pub fn set_section(dir: &Path, args: SetSectionArgs) -> Result<Value, ToolError>
         ))
     })
     .map_err(ToolError::from_plan)?;
-    plan_value(dir, id)
+    Ok(saved_plan_value(saved))
 }
 
 pub fn apply_reorganize(dir: &Path, args: RevisionArgs) -> Result<Value, ToolError> {
@@ -933,9 +923,11 @@ pub fn apply_reorganize(dir: &Path, args: RevisionArgs) -> Result<Value, ToolErr
     }
     let result = reorganize::reorganize_degree_plan(&plan, catalogs());
     let moves: Vec<Value> = result.moves.iter().map(move_json).collect();
-    if !result.moves.is_empty() {
+    let mut value = if result.moves.is_empty() {
+        plan_json(&plan, actual)
+    } else {
         let replacement = result.plan;
-        planfile::update_plan(dir, id, args.expected_revision, |plan| {
+        let saved = planfile::update_plan(dir, id, args.expected_revision, |plan| {
             let updated_at = plan.updated_at.clone();
             let created_at = plan.created_at.clone();
             *plan = replacement.clone();
@@ -944,8 +936,8 @@ pub fn apply_reorganize(dir: &Path, args: RevisionArgs) -> Result<Value, ToolErr
             Ok(())
         })
         .map_err(ToolError::from_plan)?;
-    }
-    let mut value = plan_value(dir, id)?;
+        saved_plan_value(saved)
+    };
     value["moves"] = json!(moves);
     value["unresolved"] = json!(result
         .unresolved
@@ -968,8 +960,10 @@ pub fn delete_plan(dir: &Path, args: DeleteArgs) -> Result<Value, ToolError> {
         });
     }
     let id = parse_id(&args.plan_id)?;
-    planfile::delete_plan(dir, id, args.expected_revision).map_err(ToolError::from_plan)?;
-    Ok(json!({ "deleted": true, "plan_id": id.to_string() }))
+    let warning =
+        planfile::delete_plan(dir, id, args.expected_revision).map_err(ToolError::from_plan)?;
+    let result = json!({ "deleted": true, "plan_id": id.to_string() });
+    Ok(with_warning(result, warning))
 }
 
 fn move_json(item: &reorganize::CourseMove) -> Value {
@@ -989,14 +983,30 @@ fn plan_value(dir: &Path, id: Uuid) -> Result<Value, ToolError> {
         .iter()
         .find(|plan| plan.id == id)
         .ok_or_else(|| ToolError::not_found("No degree plan has that id."))?;
-    Ok(json!({
+    Ok(plan_json(plan, plan_revision(&data, id)))
+}
+
+fn saved_plan_value(saved: planfile::PlanWrite) -> Value {
+    let result = plan_json(&saved.plan, saved.revision);
+    with_warning(result, saved.durability_warning)
+}
+
+fn with_warning(mut value: Value, warning: Option<&str>) -> Value {
+    if let Some(message) = warning {
+        value["warning"] = json!(message);
+    }
+    value
+}
+
+fn plan_json(plan: &DegreePlan, revision: u64) -> Value {
+    json!({
         "id": plan.id.to_string(),
         "name": plan.name,
-        "revision": plan_revision(&data, id),
+        "revision": revision,
         "updated_at": plan.updated_at,
         "terms": plan.terms.iter().map(term_json).collect::<Vec<_>>(),
         "validation": validation(plan),
-    }))
+    })
 }
 
 fn term_json(term: &DegreePlanTerm) -> Value {
@@ -1310,8 +1320,26 @@ fn parse_day(raw: &str) -> Option<DaySet> {
 }
 
 #[cfg(test)]
-mod clock_tests {
-    use super::parse_clock;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_plan_includes_a_warning_only_when_durability_is_uncertain() {
+        let plan = DegreePlan::default();
+        let response = |durability_warning| {
+            saved_plan_value(planfile::PlanWrite {
+                plan: plan.clone(),
+                revision: 2,
+                durability_warning,
+            })
+        };
+        assert!(response(None).get("warning").is_none());
+        let result = response(Some("Directory sync failed"));
+        assert_eq!(result["id"], plan.id.to_string());
+        assert_eq!(result["revision"], 2);
+        assert_eq!(result["warning"], "Directory sync failed");
+        assert!(result.get("error").is_none());
+    }
 
     #[test]
     fn eight_am_is_explicit_and_other_shapes_are_rejected() {

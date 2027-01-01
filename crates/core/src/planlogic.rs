@@ -785,6 +785,7 @@ fn sync_degree_rows(schedule: &mut SchedulePlan, rows: &[&DegreePlanCourse]) {
                 color_index: color,
                 pinned_crn: None,
                 degree_row_id: None,
+                degree_row_choices: vec![],
                 credits: None,
             });
             schedule.courses.len() - 1
@@ -792,6 +793,7 @@ fn sync_degree_rows(schedule: &mut SchedulePlan, rows: &[&DegreePlanCourse]) {
         used.insert(index);
         let row = &mut schedule.courses[index];
         row.degree_row_id = Some(course.id);
+        row.degree_row_choices.clear();
         row.credits = Some(course.credits);
         if chosen_crn(row.pinned_crn.as_deref()).is_none() {
             if let Some(pin) = pin.filter(|pin| claimed.insert((*pin).to_string())) {
@@ -806,6 +808,73 @@ fn sync_degree_rows(schedule: &mut SchedulePlan, rows: &[&DegreePlanCourse]) {
             }
         }
     }
+}
+
+/// The degree plans a schedule may have been copied from, when an older file
+/// does not say which. Empty once the user has chosen.
+pub fn degree_link_choices(data: &UserData, schedule: Uuid) -> Vec<(Uuid, String)> {
+    let Some(schedule) = data.plans.iter().find(|plan| plan.id == schedule) else {
+        return vec![];
+    };
+    let choices: HashSet<Uuid> = schedule
+        .courses
+        .iter()
+        .flat_map(|row| row.degree_row_choices.iter().copied())
+        .collect();
+    data.degree_plans
+        .iter()
+        .filter(|plan| plan_rows(plan).any(|row| choices.contains(&row.id)))
+        .map(|plan| (plan.id, plan.name.clone()))
+        .collect()
+}
+
+/// The same choices with names that can be told apart. Plans that share a name
+/// also show their position in the degree plan list.
+pub fn degree_link_labels(data: &UserData, schedule: Uuid) -> Vec<(Uuid, String)> {
+    let choices = degree_link_choices(data, schedule);
+    let label = |id: Uuid, name: &str| {
+        let shared = choices
+            .iter()
+            .any(|(other, taken)| *other != id && taken.trim() == name.trim());
+        let position = data.degree_plans.iter().position(|plan| plan.id == id);
+        match position.filter(|_| shared) {
+            Some(index) => format!("{} (number {} in Degree Plans)", name.trim(), index + 1),
+            None => name.to_string(),
+        }
+    };
+    choices
+        .iter()
+        .map(|(id, name)| (*id, label(*id, name)))
+        .collect()
+}
+
+/// Link the undecided rows that match `plan` and leave the others undecided.
+/// Without a plan, keep every undecided row separate.
+/// As when a semester is opened as a schedule, linked rows take the plan's credits.
+pub fn choose_degree_link(data: &mut UserData, schedule: Uuid, plan: Option<Uuid>) {
+    let degree = plan.and_then(|id| data.degree_plans.iter().find(|plan| plan.id == id));
+    let Some(schedule) = data.plans.iter_mut().find(|plan| plan.id == schedule) else {
+        return;
+    };
+    for row in &mut schedule.courses {
+        if plan.is_none() {
+            row.degree_row_choices.clear();
+            continue;
+        }
+        let chosen = degree.and_then(|plan| {
+            plan_rows(plan).find(|degree_row| row.degree_row_choices.contains(&degree_row.id))
+        });
+        if let Some(degree_row) = chosen {
+            row.degree_row_id = Some(degree_row.id);
+            row.degree_row_choices.clear();
+            row.credits = Some(degree_row.credits);
+        }
+    }
+}
+
+fn plan_rows(plan: &DegreePlan) -> impl Iterator<Item = &DegreePlanCourse> {
+    let planned = plan.terms.iter().flat_map(|term| &term.courses);
+    plan.completed.iter().chain(planned)
 }
 
 /// A linked degree row can request a section already held by another schedule row.
