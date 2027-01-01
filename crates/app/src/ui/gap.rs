@@ -3138,6 +3138,7 @@ mod tests {
         shell.borrow().window.close();
         damaged_file_opens_read_only_until_repaired(&app, &dir);
         unreadable_folder_copy_is_kept_until_resolved(&app, &dir);
+        a_refused_catalog_address_is_not_called_unreachable(&app);
     }
 
     fn pending_lookup_fills_its_window_after_a_term_change(shell: &Rc<RefCell<Shell>>) {
@@ -3192,6 +3193,7 @@ mod tests {
         for (reason, course) in [
             ("invalid degreePlans", "CS 4000"),
             ("unknown newer version", "CS 4100"),
+            ("invalid saved", "CS 4200"),
         ] {
             let mut data = store::load_user_checked(dir).unwrap();
             data.preferences.folder_sync_enabled = true;
@@ -3207,6 +3209,9 @@ mod tests {
             let mut file: serde_json::Value = serde_json::from_str(&repaired).unwrap();
             if reason.contains("version") {
                 file["version"] = serde_json::json!(99);
+            } else if reason.contains("saved") {
+                let saved = file["saved"].as_array_mut().unwrap();
+                saved.push(serde_json::json!({"key": {"subject": "CS", "number": "3000"}}));
             } else {
                 let plans = file["degreePlans"].as_array_mut().unwrap();
                 plans.push(serde_json::json!({"id": "broken"}));
@@ -3247,6 +3252,7 @@ mod tests {
             load_paused_folder(&shell);
             assert!(banner.is_revealed());
             assert_eq!(std::fs::read(&remote).unwrap(), kept);
+            resolving_warns_before_either_copy_is_lost(&shell);
 
             let replace = reason.contains("version");
             if replace {
@@ -3269,6 +3275,50 @@ mod tests {
             assert!(shared.saved.iter().any(|item| item.key == later));
             shell.borrow().window.close();
         }
+    }
+
+    fn resolving_warns_before_either_copy_is_lost(shell: &Rc<RefCell<Shell>>) {
+        resolve_folder_pause(shell);
+        let window = shell.borrow().window.clone();
+        let dialog = window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .unwrap();
+        for response in ["read", "replace"] {
+            assert_eq!(
+                dialog.response_appearance(response),
+                adw::ResponseAppearance::Destructive,
+                "{response}"
+            );
+        }
+        assert!(dialog
+            .body()
+            .contains("changes made on this computer since the pause are lost"));
+        dialog.force_close();
+    }
+
+    fn a_refused_catalog_address_is_not_called_unreachable(app: &adw::Application) {
+        let shell = present(app, None, true).unwrap();
+        shell.borrow().state.borrow_mut().catalog_path = "https://example.com/bscs/".into();
+        load_requirements(&shell);
+        let overlay = shell.borrow().toast.clone();
+        let titles = || {
+            descendants(overlay.upcast_ref())
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+        };
+        let refusal = "Only pages on catalog.northeastern.edu can be loaded. \
+                       Open a saved HTML file instead.";
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !titles().iter().any(|text| text == refusal) && std::time::Instant::now() < deadline {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shown = titles();
+        assert!(shown.iter().any(|text| text == refusal), "{shown:?}");
+        shell.borrow().window.close();
     }
 
     fn watch_edits_are_undone_while_another_writer_holds_the_lock(

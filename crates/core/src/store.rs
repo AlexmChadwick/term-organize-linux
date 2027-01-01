@@ -7,7 +7,8 @@
 //! `user.json` (the newer file if both do).
 
 use crate::merge;
-use crate::model::{DegreePlan, UserData};
+use crate::model::{AppPreferences, DegreePlan, UserData};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -156,8 +157,8 @@ pub fn load_user(dir: &Path) -> UserData {
 /// Read `user.json` for a plan tool.
 ///
 /// A missing file is an empty user. A file that exists but cannot be read,
-/// is not JSON, has unsupported version information or drops plans or watches
-/// during decoding is an error. Callers must not replace that file.
+/// is not JSON, has unsupported version information or drops a record or the
+/// preferences during decoding is an error. Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
     Ok(inspect(dir)?.checked()?.data.unwrap_or_default())
 }
@@ -182,11 +183,21 @@ fn parse_user_text(text: &str) -> Result<UserData, String> {
         ("watchlist", data.watchlist.len()),
         ("plans", data.plans.len()),
         ("degreePlans", data.degree_plans.len()),
+        ("saved", data.saved.len()),
+        ("recents", data.recents.len()),
+        ("searchHistory", data.search_history.len()),
+        ("dismissedEquivalences", data.dismissed_equivalences.len()),
     ] {
         if let Some(records) = object.get(field) {
             if records.as_array().map(Vec::len) != Some(decoded) {
                 return Err(format!("user.json has invalid {field}"));
             }
+        }
+    }
+    if let Some(preferences) = object.get("preferences") {
+        // A list also decodes as a struct of defaults, so require an object.
+        if !preferences.is_object() || AppPreferences::deserialize(preferences).is_err() {
+            return Err("user.json has invalid preferences".into());
         }
     }
     keep_one_primary(&mut data);

@@ -4250,12 +4250,25 @@ fn load_requirements(shell: &Rc<RefCell<Shell>>) {
         return;
     };
     shell.borrow().state.borrow_mut().degree = Some(id);
+    let url = match banner::requirements_url(&path) {
+        Ok(url) => url,
+        Err(refusal) => {
+            // Nothing was requested, so this is not a connection failure.
+            let (first, rest) = refusal.split_at(1);
+            toast(
+                shell,
+                &format!(
+                    "{}{rest}. Open a saved HTML file instead.",
+                    first.to_uppercase()
+                ),
+            );
+            return;
+        }
+    };
     toast(shell, "Loading the catalog page…");
     let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
-        let page =
-            banner::requirements_url(&path).and_then(|url| BannerClient::default().get(&url));
-        let _ = tx.send(page);
+        let _ = tx.send(BannerClient::default().get(&url));
     });
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
@@ -5109,12 +5122,14 @@ fn install_folder_pause_hook(shell: &Rc<RefCell<Shell>>) {
 fn resolve_folder_pause(shell: &Rc<RefCell<Shell>>) {
     let dialog = adw::AlertDialog::new(
         Some("Folder sync is paused"),
-        Some("Read Folder Copy loads a repaired copy in place of the data on this computer. Replace Folder Copy overwrites the folder copy with the data on this computer, and anything saved only in the folder is lost."),
+        Some("Read Folder Copy loads a repaired copy in place of the data on this computer, so changes made on this computer since the pause are lost, apart from the color scheme, seat check interval and folder settings. Replace Folder Copy overwrites the folder copy with the data on this computer, and anything saved only in the folder is lost."),
     );
     dialog.add_response("keep", "Keep Paused");
     dialog.add_response("read", "Read Folder Copy");
     dialog.add_response("replace", "Replace Folder Copy");
-    dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+    for response in ["read", "replace"] {
+        dialog.set_response_appearance(response, adw::ResponseAppearance::Destructive);
+    }
     dialog.set_default_response(Some("keep"));
     dialog.set_close_response("keep");
     let window = shell.borrow().window.clone();
@@ -6240,6 +6255,7 @@ mod watch_tests {
         for (reason, damage) in [
             ("invalid degreePlans", "plan"),
             ("unknown newer version", "version"),
+            ("invalid saved", "saved"),
         ] {
             store::save_user(&dir, &data).unwrap();
             let mut file: serde_json::Value =
@@ -6247,6 +6263,9 @@ mod watch_tests {
             if damage == "plan" {
                 let plans = file["degreePlans"].as_array_mut().unwrap();
                 plans.push(serde_json::json!({"id": "broken"}));
+            } else if damage == "saved" {
+                // A saved course without its term does not decode.
+                file["saved"] = serde_json::json!([{"key": {"subject": "CS", "number": "3000"}}]);
             } else {
                 file["version"] = serde_json::json!(99);
             }
