@@ -112,8 +112,11 @@ descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sen
 
 The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library in
 `crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
-(`crates/core/vendor/lzfse/LICENSE`). HTTP uses the `ureq` crate. Neither is covered by the
-SearchNEU grant; both are separate third-party components.
+(`crates/core/vendor/lzfse/LICENSE`). HTTP uses the `ureq` crate. Timestamps in Windows exports
+are read with the `chrono` crate (Copyright (c) 2014-2026, Kang Seonghoon and contributors),
+which depends on `num-traits` (Copyright (c) 2014 The Rust Project Developers). Both are
+licensed under MIT or Apache-2.0. None of these components is covered by the SearchNEU grant;
+they are separate third-party components.
 
 The unofficial notice is unchanged: this program is not affiliated with, endorsed by, or
 sponsored by Northeastern University or Sandbox.
