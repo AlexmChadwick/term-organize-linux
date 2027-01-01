@@ -6,8 +6,10 @@
 //! `TERMORGANIZE_DATA` is unset, [`data_dir`] uses whichever of those already has
 //! the newest accessible `user.json`, including the earlier Flatpak location.
 
+use crate::index::CatalogIndex;
 use crate::merge;
 use crate::model::{DegreePlan, UserData};
+use crate::planlogic;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -590,8 +592,11 @@ impl std::fmt::Display for UserFileError {
 
 impl std::error::Error for UserFileError {}
 
-/// Accept an imported file or folder copy only when it is a JSON object with a
-/// `version` this build understands. A missing `version` is accepted.
+/// Accept an imported file or folder copy only when this build understands its
+/// `version` (a missing one is accepted) and it holds user data. Every
+/// recognized list must be an array, and at least one must be empty or have a
+/// readable entry. Schedules and degree plans that are all unreadable are
+/// refused, because loading them would replace the current plans with nothing.
 pub fn check_user_file(bytes: &[u8]) -> Result<(), UserFileError> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| UserFileError::Malformed)?;
@@ -602,7 +607,59 @@ pub fn check_user_file(bytes: &[u8]) -> Result<(), UserFileError> {
             return Err(UserFileError::Newer(version));
         }
     }
-    Ok(())
+    let data = UserData::from_json_lossy(&String::from_utf8_lossy(bytes));
+    let mut recognized = false;
+    for (key, decoded, holds_plans) in [
+        ("plans", data.plans.len(), true),
+        ("degreePlans", data.degree_plans.len(), true),
+        ("saved", data.saved.len(), false),
+        ("recents", data.recents.len(), false),
+        ("watchlist", data.watchlist.len(), false),
+        ("searchHistory", data.search_history.len(), false),
+        (
+            "dismissedEquivalences",
+            data.dismissed_equivalences.len(),
+            false,
+        ),
+    ] {
+        let Some(list) = object.get(key) else {
+            continue;
+        };
+        let list = list.as_array().ok_or(UserFileError::Malformed)?;
+        let readable = list.is_empty() || decoded > 0;
+        if holds_plans && !readable {
+            return Err(UserFileError::Malformed);
+        }
+        recognized |= readable;
+    }
+    if recognized {
+        Ok(())
+    } else {
+        Err(UserFileError::Malformed)
+    }
+}
+
+/// Load the data to show at launch. The folder copy is compared with the local
+/// file before adjusted credits are saved, because that save gives `user.json`
+/// a new modified time and would make a more recent folder copy look older.
+pub fn load_for_launch(
+    dir: &Path,
+    index: &CatalogIndex,
+) -> (UserData, FileStamp, Option<UserFileError>) {
+    let (local, mut stamp) = load_stamped(dir);
+    let (mut data, refused) = pull_folder_copy(dir, local);
+    if data.preferences.selected_term_code.is_none() {
+        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
+    }
+    let loaded = data.clone();
+    planlogic::clamp_saved_credits(&mut data, index);
+    if data != loaded {
+        if let Ok((saved, next)) = save_merging(dir, &data, &stamp) {
+            data = saved;
+            stamp = next;
+        }
+    }
+    (data, stamp, refused)
 }
 
 /// Choose the data to use at launch. A valid folder copy replaces `local` when
@@ -794,7 +851,7 @@ mod tests {
         local.preferences.folder_sync_enabled = true;
         local.preferences.folder_sync_path = Some("/home/local/Sync".into());
         let imported = import_json_keeping_device_sync(
-            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"}}"#,
+            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"},"degreePlans":[]}"#,
             &local,
         )
         .unwrap();
@@ -804,13 +861,26 @@ mod tests {
         );
         assert!(imported.preferences.folder_sync_enabled);
         let cleared = import_json_keeping_device_sync(
-            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"}}"#,
+            r#"{"preferences":{"folderSyncEnabled":true,"folderSyncPath":"/other/device"},"degreePlans":[]}"#,
             &UserData::default(),
         )
         .unwrap();
         assert_eq!(cleared.preferences.folder_sync_path, None);
         assert!(!cleared.preferences.folder_sync_enabled);
     }
+
+    /// JSON objects that would load as empty data.
+    const NOT_USER_DATA: [&str; 9] = [
+        "{}",
+        r#"{"version":1}"#,
+        r#"{"theme":"dark","window":{"width":900}}"#,
+        r#"{"preferences":{"theme":"dark"}}"#,
+        r#"{"version":1,"degreePlans":"x"}"#,
+        r#"{"degreePlans":[],"plans":{}}"#,
+        r#"{"degreePlans":[],"searchHistory":null}"#,
+        r#"{"saved":[],"degreePlans":[1,"x"]}"#,
+        r#"{"saved":[1,2]}"#,
+    ];
 
     fn newer_file() -> String {
         let version = crate::model::USER_FILE_VERSION + 1;
@@ -822,12 +892,29 @@ mod tests {
         let newer = i64::from(crate::model::USER_FILE_VERSION) + 1;
         let local = UserData::default();
         let import = |text: &str| import_json_keeping_device_sync(text, &local);
-        for text in ["", "not json", "[]", "null", r#"{"version":"new"}"#] {
+        for text in ["", "not json", "[]", "null", r#"{"version":"new"}"#]
+            .into_iter()
+            .chain(NOT_USER_DATA)
+        {
             assert_eq!(import(text), Err(UserFileError::Malformed), "{text}");
         }
         assert_eq!(import(&newer_file()), Err(UserFileError::Newer(newer)));
         assert!(import(r#"{"version":1,"degreePlans":[]}"#).is_ok());
         assert!(import(r#"{"degreePlans":[]}"#).is_ok());
+        assert!(import(&export_json(&local)).is_ok());
+    }
+
+    #[test]
+    fn import_keeps_readable_plans_beside_unreadable_entries() {
+        let mut other = UserData::default();
+        other.degree_plans.push(degree("Readable"));
+        let mut file = serde_json::to_value(&other).unwrap();
+        file["degreePlans"].as_array_mut().unwrap().push(1.into());
+        file["recents"] = serde_json::json!([1]);
+        let data = import_json_keeping_device_sync(&file.to_string(), &UserData::default());
+        let plans = data.unwrap().degree_plans;
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].name, "Readable");
     }
 
     /// A profile with one plan and folder sync on, plus its sync folder.
@@ -857,7 +944,10 @@ mod tests {
         let earlier = SystemTime::now() - Duration::from_secs(3600);
         assert_eq!(pull_folder_copy(&local, data.clone()), (data.clone(), None));
 
-        for text in ["not json", "[]", r#"{"version":"new"}"#] {
+        for text in ["not json", "[]", r#"{"version":"new"}"#]
+            .into_iter()
+            .chain(NOT_USER_DATA)
+        {
             write_aged(&copy, text, later);
             assert_eq!(
                 pull_folder_copy(&local, data.clone()),
@@ -884,6 +974,58 @@ mod tests {
 
         data.preferences.folder_sync_enabled = false;
         assert_eq!(pull_folder_copy(&local, data.clone()), (data, None));
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn launch_pulls_the_folder_copy_before_saving_adjusted_credits() {
+        let (local, folder, _) = synced_profile();
+        let index = CatalogIndex::build(
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "term": {"code": "202710", "bannerDescription": "Fall 2026 Semester"},
+                "generatedAt": 0.0,
+                "sectionsUpdatedAt": 0.0,
+                "courses": [{
+                    "subject": "CS", "number": "8982", "title": "Readings",
+                    "description": "", "minCredits": 1.0, "maxCredits": 4.0,
+                    "attributes": [], "sectionRange": [0, 0]
+                }],
+                "sections": [], "subjects": [], "attributes": [], "campuses": []
+            }))
+            .unwrap(),
+        );
+        // Both copies store 8 credits for a course that now allows 1 to 4.
+        let with_credits = |name: &str| -> DegreePlan {
+            let mut plan = serde_json::to_value(degree(name)).unwrap();
+            plan["terms"] = serde_json::json!([{
+                "season": "fall", "year": 2026,
+                "courses": [{
+                    "label": "CS 8982", "title": "Readings", "credits": 8.0,
+                    "key": {"subject": "CS", "number": "8982"}
+                }]
+            }]);
+            serde_json::from_value(plan).unwrap()
+        };
+        let (mut mine, _) = load_stamped(&local);
+        mine.degree_plans = vec![with_credits("Local plan")];
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+        let text = serde_json::to_string(&mine).unwrap();
+        write_aged(&local.join("user.json"), &text, now - 2 * hour);
+        let mut other = UserData::default();
+        other.degree_plans.push(with_credits("Folder plan"));
+        write_aged(&folder.join("user.json"), &export_json(&other), now - hour);
+
+        let (data, stamp, refused) = load_for_launch(&local, &index);
+        assert_eq!(refused, None);
+        assert_eq!(data.degree_plans.len(), 1);
+        assert_eq!(data.degree_plans[0].name, "Folder plan");
+        assert_eq!(data.degree_plans[0].terms[0].courses[0].credits, 4.0);
+        // The adjusted folder plans were saved, and the stamp matches that file.
+        assert_eq!(load_stamped(&local).0, data);
+        assert_eq!(fold_external(&local, &data, &stamp), Ok(None));
         fs::remove_dir_all(folder).unwrap();
         fs::remove_dir_all(local).unwrap();
     }

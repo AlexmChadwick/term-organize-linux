@@ -32,7 +32,7 @@ Course, section, seat, and instructor data comes from Northeastern's public Bann
 
 ### Folder sync
 
-In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy, except one from a newer app version. At launch, a folder copy saved more recently than the local file replaces the plans on this computer. A malformed copy is not loaded, and the next saved change replaces it. A copy from a newer app version is neither loaded nor replaced. Folder sync then pauses with a notice until you update this app, choose another folder or move that copy away. A sync error means the folder copy was not updated.
+In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there and replaces any existing copy, except one from a newer app version. At launch, a folder copy saved more recently than the local file replaces the plans on this computer. A copy that is malformed or holds no Term Organize data is not loaded, and the next saved change replaces it. A copy from a newer app version is neither loaded nor replaced. Folder sync then pauses with a notice until you update this app, choose another folder or move that copy away. A sync error means the folder copy was not updated.
 
 Flatpak uses the desktop folder picker. If the sandbox cannot write to the selected folder, grant access only to that folder, restart the app and select it again. For example, for an existing `TermOrganizeSync` folder in your home directory, run
 

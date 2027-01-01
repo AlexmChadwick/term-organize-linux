@@ -230,28 +230,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.present();
         return;
     };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
-    if data.preferences.selected_term_code.is_none() {
-        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
-    }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    let (pulled, folder_refused) = store::pull_folder_copy(&store::data_dir(), data);
-    data = pulled;
-    let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index);
-    if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
+    let (data, stamp, folder_refused) = store::load_for_launch(&store::data_dir(), &index);
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
     let state = Rc::new(RefCell::new(State {
@@ -4607,8 +4586,13 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     import.set_title("Import data");
     import.set_activatable(true);
     import.connect_activated({
+        let window = window.downgrade();
         let shell = shell.clone();
-        move |_| import_user(&shell)
+        move |_| {
+            if let Some(window) = window.upgrade() {
+                import_user(&shell, &window);
+            }
+        }
     });
     data_group.add(&import);
     page.add(&data_group);
@@ -4670,40 +4654,23 @@ fn greet(shell: &Rc<RefCell<Shell>>) {
     dialog.present(Some(&window));
 }
 
-fn import_user(shell: &Rc<RefCell<Shell>>) {
+/// `settings` is the modal window the import starts from. It blocks the main
+/// window, so the file dialog and any error belong to it.
+fn import_user(shell: &Rc<RefCell<Shell>>, settings: &adw::PreferencesWindow) {
     let dialog = gtk::FileDialog::builder()
         .title("Import Term Organize data")
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
-    dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
+    let parent = settings.clone();
+    dialog.open(Some(settings), None::<&gio::Cancellable>, move |result| {
         let Ok(file) = result else { return };
         let Some(path) = file.path() else { return };
-        let parent = shell.borrow().window.clone();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            save_error(
-                Some(parent.upcast_ref()),
-                "Could not import data",
-                "The file could not be read. Your current data was not changed.",
-            );
-            return;
-        };
         let imported = {
             let shell = shell.borrow();
             let state = shell.state.borrow();
-            store::import_json_keeping_device_sync(&text, &state.data)
+            read_import(&path, &state.data, &parent)
         };
-        let data = match imported {
-            Ok(data) => data,
-            Err(error) => {
-                save_error(
-                    Some(parent.upcast_ref()),
-                    "Could not import data",
-                    import_error(error),
-                );
-                return;
-            }
-        };
+        let Some(data) = imported else { return };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
@@ -4713,6 +4680,27 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         refresh(&shell);
         toast(&shell, "Data imported");
     });
+}
+
+/// Read an import file, or show why it was refused in the Settings window.
+fn read_import(
+    path: &std::path::Path,
+    local: &UserData,
+    settings: &adw::PreferencesWindow,
+) -> Option<UserData> {
+    let result = match std::fs::read_to_string(path) {
+        Ok(text) => store::import_json_keeping_device_sync(&text, local).map_err(import_error),
+        Err(_) => Err("The file could not be read. Your current data was not changed."),
+    };
+    result
+        .map_err(|message| {
+            save_error(
+                Some(settings.upcast_ref()),
+                "Could not import data",
+                message,
+            )
+        })
+        .ok()
 }
 
 fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
@@ -5829,6 +5817,41 @@ mod portal_tests {
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
         std::fs::remove_dir_all(dir).unwrap();
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a display"]
+    fn import_errors_open_in_the_settings_window() {
+        adw::init().unwrap();
+        let main = adw::Window::new();
+        main.present();
+        let settings = adw::PreferencesWindow::new();
+        settings.set_transient_for(Some(&main));
+        settings.set_modal(true);
+        settings.present();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("import.json");
+        let local = UserData::default();
+
+        // A missing file cannot be read, and an empty object is not user data.
+        assert_eq!(read_import(&file, &local, &settings), None);
+        assert_eq!(settings.dialogs().n_items(), 1);
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(read_import(&file, &local, &settings), None);
+        assert_eq!(settings.dialogs().n_items(), 2);
+        let alert = settings.visible_dialog().and_downcast::<adw::AlertDialog>();
+        let alert = alert.unwrap();
+        assert_eq!(alert.heading().unwrap(), "Could not import data");
+        assert_eq!(alert.body(), import_error(store::UserFileError::Malformed));
+        assert_eq!(main.dialogs().n_items(), 0);
+
+        std::fs::write(&file, store::export_json(&local)).unwrap();
+        assert_eq!(read_import(&file, &local, &settings), Some(local));
+        assert_eq!(settings.dialogs().n_items(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+        settings.close();
+        main.close();
     }
 
     #[test]
