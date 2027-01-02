@@ -4,7 +4,7 @@
 
 use crate::model::*;
 use icu_normalizer::ComposingNormalizerBorrowed;
-use regex::Regex;
+use regex::{Captures, Regex};
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
@@ -1486,18 +1486,70 @@ fn own_time(words: &str) -> bool {
     OWN.is_match(clause) && !REQUEST.is_match(clause)
 }
 
+// Words for something the student has on.
+const COMMITMENT: &str = concat!(
+    r"(?:work(?:ing)?|shifts?|jobs?|co-?ops?|co op|internships?|interning|research|clinicals?|",
+    r"on call|busy|booked|unavailable|occupied|commitments?|plans|errands|",
+    r"meetings?|appointments?|interviews?|office hours|study groups?|clubs?|rotc|",
+    r"teach(?:ing)?|coach(?:ing)?|tutor(?:ing)?|volunteer(?:ing)?|babysit(?:ting)?|",
+    r"child ?care|day ?care|training|practices?|rehearsals?|choir|band|orchestra|lessons?|recitals?|",
+    r"therapy|counseling|doctor|dentist|church|temple|mosque|synagogue|bible study|",
+    r"gym|workouts?|sports?|games?|soccer|football|basketball|baseball|softball|volleyball|",
+    r"hockey|lacrosse|rugby|tennis|squash|badminton|golf|swim(?:ming)?|track|cross country|",
+    r"rowing|crew|wrestling|boxing|fencing|gymnastics|cheer(?:leading)?|dance|ballet|yoga|",
+    r"karate|climbing|running|family|breakfast|brunch|lunch|dinner)",
+);
+
+// Class subjects, including those whose names contain a commitment word.
+const SUBJECT: &str = concat!(
+    r"(?:church history|research methods|social work|sports? (?:medicine|management)|",
+    r"game (?:design|development|theory)|",
+    r"math(?:s|ematics)?|calc(?:ulus)?|algebra|geometry|trigonometry|stat(?:s|istics)?|",
+    r"chem(?:istry)?|orgo|bio(?:logy|chemistry|chem)?|physics|astronomy|geology|geography|",
+    r"(?:\w+ )?sciences?|anatomy|physiology|genetics|neuroscience|nursing|pharmacology|health|",
+    r"econ(?:omics)?|psych(?:ology)?|sociology|anthropology|history|philosophy|ethics|logic|",
+    r"poli sci|comp sci|politics|government|law|criminology|criminal justice|religion|",
+    r"english|writing|composition|literature|linguistics|humanities|journalism|communications?|",
+    r"media|film|theat(?:er|re)|music|art|design|drawing|painting|photography|architecture|",
+    r"spanish|french|italian|german|chinese|mandarin|japanese|korean|arabic|portuguese|",
+    r"russian|latin|greek|hebrew|asl|sign language|",
+    r"programming|coding|algorithms|data structures|databases|discrete|robotics|",
+    r"(?:\w+ )?engineering|mechanics|statics|dynamics|circuits|thermo(?:dynamics)?|",
+    r"business|accounting|finance|marketing|management|entrepreneurship|supply chain|",
+    r"education|electives?|gen eds?|honors|capstone|thesis)",
+);
+
+// Drop phrases that use a commitment word without naming one: "it works",
+// "I have time", "after my shift" and course names such as "social work".
+fn without_asides(words: &str) -> String {
+    static ASIDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"\b(?:after|before|around|between)\s+(?:(?:my|the|our)\s+(?:[\w'\-]+\s+)??)?{0}(?:\s+{0})*\b|",
+                r"\b(?:it|that|this|they|those|these|which|what(?:ever)?|anything|something|times?)",
+                r"(?:['’]\w+)?\s+(?:\w+\s+){{0,2}}?works?\b|\bworks\b|",
+                r"\bi\s+(?:\w+\s+)?have\s+(?:(?:some|a|an|the|free|open|extra|enough|more|only|little|bit|of)\s+)*",
+                r"(?:time|availability|openings?|gaps?|room|space|free|nothing)\b|",
+                r"\b(?:church history|research methods|social work|sports? (?:medicine|management)|",
+                r"game (?:design|development|theory))\b",
+            ),
+            COMMITMENT
+        ))
+        .unwrap()
+    });
+    ASIDE.replace_all(words, " ").into_owned()
+}
+
 // Words that say the student has something on, such as "work", "choir" or
 // "I have". Anything else after an exception is not enough to call it one.
 fn names_commitment(words: &str) -> bool {
     static EVIDENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"\b(?:work(?:s|ing)?|shift|job|choir|practice|rehearsal|club|gym|meeting|",
-            r"teach(?:ing)?|coach(?:ing)?|tutor(?:ing)?|volunteer(?:ing)?|babysit(?:ting)?|",
-            r"band|appointment|training)\b|\bi\s+(?:have|work)\b|\bi['’]?m\s+at\b",
+        Regex::new(&format!(
+            r"\b{COMMITMENT}\b|\bi\s+(?:\w+\s+)?have\b|\bi['’]?m\s+at\b"
         ))
         .unwrap()
     });
-    EVIDENCE.is_match(words)
+    EVIDENCE.is_match(&without_asides(words))
 }
 
 // "I can take classes" and "I'm happy to do" offer the hours, so a denial
@@ -1513,10 +1565,42 @@ fn offers_hours(words: &str) -> bool {
     OFFER.is_match(words)
 }
 
+// "I can take classes around my job" offers the hours. "I'm happy to work"
+// does not.
+fn offers_only(words: &str) -> bool {
+    static AROUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(?:after|before|around|between|over|during|through|without|outside|instead)\b",
+        )
+        .unwrap()
+    });
+    // "Dance classes" are classes, while "teach classes" is a job.
+    static NAMED_CLASS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"\b({COMMITMENT})\s+{SCHOOL_NOUN}\b")).unwrap());
+    let words = without_asides(words);
+    let words = NAMED_CLASS.replace_all(&words, |m: &Captures| {
+        let job = ["teach", "coach", "tutor", "work"]
+            .iter()
+            .any(|job| m[1].starts_with(job));
+        if job {
+            m[0].to_string()
+        } else {
+            "classes".into()
+        }
+    });
+    let offer = AROUND
+        .find_iter(&words)
+        .map(|m| &words[..m.start()])
+        .find(|offer| offers_hours(offer))
+        .unwrap_or(&words);
+    offers_hours(offer) && !names_commitment(offer)
+}
+
 // Read the words between an exception to a free day and its hours. A
 // commitment there blocks only its own hours. "No classes except 2-4pm"
-// offers the hours, while "I'm free except 2-4pm" takes them away.
-fn excepted(words: &str, own: bool) -> (Activity, usize) {
+// offers the hours, while "I'm free except 2-4pm" takes them away. `None`
+// means the words name neither a class nor a commitment.
+fn excepted(words: &str, own: bool) -> Option<(Activity, usize)> {
     static LEAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*(?:(?:for|of|when|if|during|at|on|from|that)\s+)*").unwrap()
     });
@@ -1533,7 +1617,7 @@ fn excepted(words: &str, own: bool) -> (Activity, usize) {
     static HOURS_ONLY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             concat!(
-                r"^(?:[\s(:]*(?:(?:after|before)\s+(?:work|school|lunch|dinner)|{}|",
+                r"^(?:[\s(:]*(?:(?:after|before|around)\s+(?:work|school|lunch|dinner)|{}|",
                 r"it['’]?s|they['’]?re|(?:it|they|is|are|for|of|in|at|on|the|a|an|my|any|some|",
                 r"something|anything|only|just|maybe|possibly|perhaps|about|around|roughly|",
                 r"hours?|times?|slots?|windows?|blocks?|periods?|ones?|free|available|open)\b))*[\s(:]*$",
@@ -1542,6 +1626,24 @@ fn excepted(words: &str, own: bool) -> (Activity, usize) {
         ))
         .unwrap()
     });
+    // Wording that keeps a class exception, such as "unless it fits".
+    static STILL_OFFERED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"^(?:[\s(:]*(?:{}|i|i['’]?m|it['’]?s|they['’]?re|(?:it|that|this|they|these|those|is|are|be|",
+                r"if|when|for|of|in|at|on|the|a|an|my|any|some|something|anything|only|just|",
+                r"maybe|possibly|perhaps|ideally|preferably|hopefully|absolutely|really|about|around|",
+                r"roughly|hours?|times?|slots?|windows?|blocks?|periods?|ones?|free|available|open|",
+                r"early|earlier|late|later|online|remote|virtual|hybrid|in[ \-]person|",
+                r"fits?|starts?|starting|meets?|meeting|ends?|runs?|required|mandatory|necessary|",
+                r"needed|possible|allowed|okay|ok|fine|good|after|before)\b))*[\s(:]*$",
+            ),
+            BAND_NAME
+        ))
+        .unwrap()
+    });
+    static SUBJECTS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"\b{SUBJECT}\b")).unwrap());
     static CLASS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
             r"\b(?:{CLASS_NOUN}|labs?|seminars?|recitations?|discussions?|[a-z]{{2,4}}\s?[0-9]{{4}})\b"
@@ -1551,7 +1653,7 @@ fn excepted(words: &str, own: bool) -> (Activity, usize) {
     // "I have a class" and "I teach a class" are commitments all the same.
     static COMMITTED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"\b(?:work|teach|coach|tutor|volunteer)(?:ing)?\b|",
+            r"\b(?:work|teach|coach|tutor|volunteer)(?:ing)?\b|\b(?:shifts?|jobs?|co-?op|internship)\b|",
             r"\b(?:i|we)\s+(?:(?:already|also|usually|always)\s+)?(?:have|attend|take)\b",
         ))
         .unwrap()
@@ -1559,24 +1661,28 @@ fn excepted(words: &str, own: bool) -> (Activity, usize) {
     let lead = LEAD.find(words).map_or(0, |m| m.end());
     let rest = &words[lead..];
     if OFFERED.is_match(rest) && !DENIED.is_match(rest) {
-        return (Activity::Exception, 0);
+        return Some((Activity::Exception, 0));
     }
-    // After an exception to a class exclusion, unfamiliar words such as
-    // "math" or "I'm fine with" keep the exception. Only a commitment, or a
-    // denial, reads as something else.
+    // After an exception to a class exclusion, only a commitment or a denial
+    // blocks the named hours.
     let evidence = own || names_commitment(rest) || DENIED.is_match(rest);
     if !HOURS_ONLY.is_match(rest) && evidence && (!CLASS.is_match(rest) || COMMITTED.is_match(rest))
     {
         if let Some((kind, start)) = activity(rest, false, true) {
-            return (kind, lead + start);
+            return Some((kind, lead + start));
         }
     }
-    let kind = if own {
-        Activity::Exclusion
-    } else {
-        Activity::Exception
-    };
-    (kind, 0)
+    if own {
+        return Some((Activity::Exclusion, 0));
+    }
+    // Keep the exception for class subjects and for words that describe an
+    // offer. Do not guess what an unfamiliar word means.
+    let offered = evidence
+        || CLASS.is_match(rest)
+        || SUBJECTS.is_match(rest)
+        || offers_hours(rest)
+        || STILL_OFFERED.is_match(&without_asides(rest));
+    offered.then_some((Activity::Exception, 0))
 }
 
 // Read the words that describe a weekday's hours, and where their clause
@@ -1625,7 +1731,7 @@ fn activity(words: &str, after_day: bool, opens: bool) -> Option<(Activity, usiz
     // denies the shift, so the verb must lead directly into the hours.
     static EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\b(?:nothing|avoid)\b|\b(?:can['’]?t|cannot|can not|no)\s+(?:do|make|attend|have)\s*$",
+            r"\b(?:nothing|avoid)\b|\bno\s+(?:free\s+)?time\s*$|\b(?:can['’]?t|cannot|can not|no)\s+(?:do|make|attend|have)\s*$",
         )
         .unwrap()
     });
@@ -1667,7 +1773,7 @@ fn activity(words: &str, after_day: bool, opens: bool) -> Option<(Activity, usiz
     if unavailable(clause) {
         return Some((Activity::Exclusion, start));
     }
-    if offers_hours(clause) && !DENIED.is_match(clause) && !names_commitment(clause) {
+    if offers_only(clause) && !DENIED.is_match(clause) {
         return None;
     }
     let separate = if after_day { &*SEPARATE } else { &*OPEN };
@@ -1727,6 +1833,69 @@ fn read_range(text: &str, band: Option<&str>) -> Option<(i32, i32)> {
     block_range(&range[2], &range[4], band)
 }
 
+// "Tuesdays I take 2-3 classes" counts classes, not hours of the day.
+static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:class(?:es)?|courses?|sections?|hours?|hrs?|days?|times|credits?)\b")
+        .unwrap()
+});
+
+// A later range after an exception, with the words that describe it.
+struct NextRange<'a> {
+    words: &'a str,
+    words_start: usize,
+    start: usize,
+    end: usize,
+}
+
+// Read one more range joined to the last, as in "except work 2-4pm and choir
+// 6-8pm". "And work 6-8pm on Tuesdays" belongs to Tuesday.
+fn next_range(text: &str, at: usize) -> Option<NextRange<'_>> {
+    static MORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"^{DAY_JOIN}((?:[^\s,;:.!?()]+\s+){{0,4}}?)({})",
+            timed()
+        ))
+        .unwrap()
+    });
+    static OTHER_DAY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^\.?\s+(?:on|every|each)\s+{DAY}")).unwrap());
+    let found = MORE.captures(&text[at..])?;
+    let words = found.get(1).unwrap();
+    let start = at + found.get(2).unwrap().start();
+    // Consume an unreadable range too, so the caller can reject it.
+    let end = range_end_at(text, start).unwrap_or(at + found.get(0).unwrap().end());
+    if has_day(words.as_str()) || COUNT.is_match(&text[end..]) || OTHER_DAY.is_match(&text[end..]) {
+        return None;
+    }
+    Some(NextRange {
+        words: words.as_str(),
+        words_start: at + words.start(),
+        start,
+        end,
+    })
+}
+
+// Whether the words after a range, up to the next clause, name a commitment,
+// as in "Wednesdays 6-8pm for choir".
+fn commitment_follows(after: &str) -> bool {
+    static END: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"[,;.!?\n]|\b(?:and|but|or|so|because|since|while|though|although)\b|({DAY})"
+        ))
+        .unwrap()
+    });
+    static DENIED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"\b(?:no|not|never|cannot|{CONTRACTION})\b")).unwrap()
+    });
+    let end = END.captures(after);
+    // Words before another weekday describe that weekday.
+    if end.as_ref().is_some_and(|m| m.get(1).is_some()) {
+        return false;
+    }
+    let words = &after[..end.map_or(after.len(), |m| m.get(0).unwrap().start())];
+    names_commitment(words) && !DENIED.is_match(words)
+}
+
 // Reserve timed days before reading whole days off or their strength. Even
 // an invalid interval must not turn "no classes on Monday from ..." into a
 // full day off or make a separate request for Friday off mandatory.
@@ -1764,33 +1933,34 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
         ))
         .unwrap()
     });
-    static MORE_HOURS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!("^{DAY_JOIN}({})", timed())).unwrap());
-    // More ranges after an exception, each with its own words: "except work
-    // 2-4pm and choir 6-8pm".
-    static MORE_RANGES: LazyLock<Regex> = LazyLock::new(|| {
+    // A further wish, not another excepted range.
+    static NEW_WISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:no|nothing|avoid|prefer|want|need|please|done|start|finish|end)\b")
+            .unwrap()
+    });
+    static NEW_SUBJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:i|we)\b").unwrap());
+    // Only a comma, "and" or "or" between one timed weekday and the next.
+    // weekday_clauses can turn that comma into a semicolon.
+    static JOINED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(?:[,;&]\s*)?(?:(?:and|or)\s+)?(?:(?:on|every|each)\s+)?$").unwrap()
+    });
+    // An exception between a weekday and its hours, as in "I'm free on
+    // Mondays except 2-4pm" and "On Mondays no classes except math 2-4pm".
+    static EXCEPTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^(.*?)\b{EXCEPT}\b")).unwrap());
+    static FREE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"^{DAY_JOIN}((?:[^\s,;:.!?()]+\s+){{0,4}}?)({})",
-            timed()
+            r"^\s*(?:(?:are|is)\s+)?{ADVERBS}(?:free|open)\s*$"
         ))
         .unwrap()
     });
-    // Only a comma, "and" or "or" between one timed weekday and the next.
-    static JOINED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\s*(?:[,&]\s*)?(?:(?:and|or)\s+)?$").unwrap());
-    // "I'm free on Mondays except 2-4pm" and "Mondays are free except 2-4pm".
-    static FREE_EXCEPT: LazyLock<Regex> = LazyLock::new(|| {
+    static RANGE_ON_DAY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&format!(
-            r"^\s*((?:(?:are|is)\s+)?{ADVERBS}(?:free|open)\s+)?{EXCEPT}(?:\s+(?:for|of|at|on|from|during|if|it['’]?s))*\s*$"
+            r"^{DAY_JOIN}(?:(?:from|between)\s+)?{CLOCK}\.?\s*(?:{DASH_CLASS}|to|and)\s*{CLOCK}\.?\s+(?:on|every|each)\s+{DAY}"
         ))
         .unwrap()
     });
     static ON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+(?:on|every|each)\s*$").unwrap());
-    // "Tuesdays I take 2-3 classes" counts classes, not hours of the day.
-    static COUNT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^\s*(?:class(?:es)?|courses?|sections?|hours?|hrs?|days?|times|credits?)\b")
-            .unwrap()
-    });
     static CLAUSE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[,;.!?\n]|\b(?:and|but)\b").unwrap());
     let lower = text.to_ascii_lowercase();
@@ -1807,16 +1977,23 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
         let excluded = m.get(1).is_some();
         let tail = &lower[header.end()..];
         at = header.end();
-        let mut joined = last
-            .take()
-            .filter(|(end, _)| {
-                !excluded
-                    && lower
-                        .get(*end..header.start())
-                        .is_some_and(|between| JOINED.is_match(between))
-            })
-            .map(|(_, result)| result);
+        let previous = last.take().filter(|_| !excluded);
+        // What the previous weekday's hours became, when only a joining word
+        // separates them from this weekday or its hours.
+        let carry = |from: usize, end: Option<usize>| {
+            let (_, result) = previous.clone().filter(|(end, _)| {
+                lower
+                    .get(*end..from)
+                    .is_some_and(|between| JOINED.is_match(between))
+            })?;
+            // "Wednesdays 6-8pm for choir" is not open time.
+            if result.is_none() && end.is_some_and(|end| commitment_follows(&lower[end..])) {
+                return Some(Some((Activity::Commitment, "Blocked time".to_string())));
+            }
+            Some(result)
+        };
         let mut carried = None;
+        let mut unreadable = false;
         let mut decided = false;
         let mut from_exception = false;
         let mut prefix_end = header.start();
@@ -1829,7 +2006,7 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
         };
         let mut label_start = None;
         // "I'm free Mondays 2-4pm" names open hours, not a day off.
-        let own = m
+        let mut own = m
             .get(1)
             .is_some_and(|prefix| own_time(&lower[previous_end..prefix.end()]));
         let mut open = false;
@@ -1843,12 +2020,15 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
             range_start = previous_end + range.start();
             prefix_end = range_start;
             resume = Some(header.end());
+            last = Some((header.end(), None));
+            carried = carry(range_start, resume);
         } else if let Some(direct) = DIRECT.captures(tail) {
             band = direct.get(1).map(|b| b.as_str());
             range_start = header.end() + direct.get(2).unwrap().start();
             open = own;
-            last = range_end_at(&lower, range_start).map(|end| (end, None));
-            carried = joined.take();
+            let end = range_end_at(&lower, range_start);
+            last = end.map(|end| (end, None));
+            carried = carry(header.start(), end);
         } else if excluded {
             let mut except = None;
             let mut hours = None;
@@ -1864,7 +2044,9 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
             };
             range_start = header.end() + hours.start();
             if let Some(except) = except {
-                let (read, start) = excepted(&tail[except..hours.start()], own);
+                let read = excepted(&tail[except..hours.start()], own);
+                unreadable = read.is_none();
+                let (read, start) = read.unwrap_or((Activity::Exception, 0));
                 kind = read;
                 from_exception = true;
                 if kind == Activity::Commitment {
@@ -1878,23 +2060,36 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
             band = described.get(2).map(|b| b.as_str());
             range_start = header.end() + described.get(4).unwrap().start();
             last = range_end_at(&lower, range_start).map(|end| (end, None));
-            // "I'm free on Mondays except 2-4pm" takes the hours away from
-            // the student's own free time.
-            let own_free = FREE_EXCEPT.captures(filler.as_str()).is_some_and(|free| {
+            let separate = described.get(1).is_some_and(|c| c.as_str() == ",") && !opens;
+            let exception = EXCEPTED.captures(filler.as_str()).and_then(|found| {
+                let rule = &found[1];
                 let before = &lower[previous_end..header.start()];
-                let probe = match free.get(1) {
-                    Some(middle) => {
-                        format!("{} {}", &lower[previous_end..header.end()], middle.as_str())
-                    }
-                    None => ON.replace(before, "").into_owned(),
+                let own = if rule.trim().is_empty() {
+                    own_time(&ON.replace(before, ""))
+                } else if FREE.is_match(rule) {
+                    own_time(&format!("{}{rule}", &lower[previous_end..header.end()]))
+                } else {
+                    !separate && own_time(rule)
                 };
-                own_time(&probe)
+                let excludes = !own
+                    && !separate
+                    && matches!(activity(rule, true, opens), Some((Activity::Exclusion, _)));
+                (own || excludes).then(|| (found.get(0).unwrap().end(), own))
             });
-            if own_free {
-                kind = Activity::Exclusion;
+            if let Some((except, own_rule)) = exception {
+                own = own_rule;
+                let read = excepted(&filler.as_str()[except..], own);
+                unreadable = read.is_none();
+                let (read, start) = read.unwrap_or((Activity::Exception, 0));
+                kind = read;
+                from_exception = true;
                 decided = true;
+                if kind == Activity::Commitment {
+                    words = header.end() + filler.start() + except..range_start;
+                    label_start = Some(words.start + start);
+                }
             } else {
-                if described.get(1).is_some_and(|c| c.as_str() == ",") && !opens {
+                if separate {
                     continue;
                 }
                 let Some((read, start)) = activity(filler.as_str(), true, opens) else {
@@ -1965,11 +2160,26 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
         let mut hours = vec![read_range(&lower[range_start..], band)];
         if kind == Activity::Exception {
             // Read every excepted range so none of them is blocked.
-            while let Some(more) = MORE_HOURS.captures(&lower[at..]) {
-                let next = &lower[at + more.get(1).unwrap().start()..];
-                hours.push(read_range(next, None));
-                at = lower.len() - next.len()
-                    + RANGE.find(next).map_or(more[1].len(), |range| range.end());
+            while let Some(next) = next_range(&lower, at) {
+                let words = next.words.trim();
+                if NEW_WISH.is_match(words) {
+                    break;
+                }
+                match excepted(words, false) {
+                    Some((Activity::Exception, _)) => {
+                        hours.push(read_range(&lower[next.start..], None));
+                    }
+                    None if !NEW_SUBJECT.is_match(words) => unreadable = true,
+                    _ => break,
+                }
+                at = next.end;
+            }
+            if unreadable {
+                hours.push(None);
+            }
+            // "Except 2-4pm and 6-8pm on Tuesdays" offers Tuesday too.
+            if RANGE_ON_DAY.is_match(&lower[at..]) {
+                last = Some((at, None));
             }
             previous_end = at;
         }
@@ -1987,31 +2197,27 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
         // after an exception, each with the words that name it.
         let mut more = Vec::new();
         let reads_more = from_exception && kind != Activity::Exception;
-        while let Some(next) = reads_more
-            .then(|| MORE_RANGES.captures(&lower[at..]))
-            .flatten()
-        {
-            let named = next.get(1).unwrap();
+        while let Some(next) = reads_more.then(|| next_range(&lower, at)).flatten() {
             let mut name = None;
-            if !named.as_str().trim().is_empty() {
-                let Some((Activity::Commitment, start)) =
-                    activity(named.as_str(), false, true).filter(|_| !has_day(named.as_str()))
-                else {
-                    break;
-                };
-                name = label_before(&text[at + named.start() + start..at + named.end()]);
+            if !next.words.trim().is_empty() {
+                // "Except work 2-4pm and math 5-6pm" does not block math.
+                let offered =
+                    !own && matches!(excepted(next.words, false), Some((Activity::Exception, _)));
+                match activity(next.words, false, true).filter(|_| !offered) {
+                    Some((Activity::Commitment, start)) => {
+                        name = label_before(&text[next.words_start + start..next.start]);
+                    }
+                    Some((Activity::Exclusion, _)) => name = Some("Blocked time".into()),
+                    _ => break,
+                }
             }
-            let from = at + next.get(2).unwrap().start();
-            let Some(found) = RANGE.find(&lower[from..]) else {
-                break;
-            };
             if blocks.len() + hours.len() + more.len() >= PreferencesDraft::MAX_BLOCKS {
                 break;
             }
-            if let Some(range) = read_range(&lower[from..], None) {
+            if let Some(range) = read_range(&lower[next.start..], None) {
                 more.push((name, range));
             }
-            at = from + found.end();
+            at = next.end;
             previous_end = at;
         }
         let label = label_override.unwrap_or_else(|| {

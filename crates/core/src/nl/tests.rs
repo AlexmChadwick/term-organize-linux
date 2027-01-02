@@ -1607,6 +1607,8 @@ fn hours_offered_for_classes_stay_open() {
         "I can take classes around my job Tuesdays 6-8pm",
         "I can take classes before my evening shift Tuesdays 6-8pm",
         "After work I can take classes Tuesdays 6-8pm",
+        "I can take classes over lunch Tuesdays 12-1pm",
+        "I can take dance classes Tuesdays 6-8pm",
     ] {
         assert_unchanged(text);
     }
@@ -1997,6 +1999,7 @@ fn every_class_range_after_an_exception_stays_open() {
         "No classes on Mondays except math 2-4pm and work 5-6pm",
         "No classes on Mondays except math 2-4pm and I work 5-6pm",
         "No classes on Mondays except math 2-4pm and no labs 5-6pm",
+        "No classes on Mondays except 2-4pm and 6-8pm on Tuesdays",
     ] {
         assert_blocks(text, DaySet::MONDAY, &[(0, 840), (960, 1440)]);
     }
@@ -2047,6 +2050,7 @@ fn common_commitments_after_an_exception_block_only_their_hours() {
         ("therapy", "therapy"),
         ("church", "church"),
         ("I'm busy", "busy"),
+        ("I have no time", "Blocked time"),
         ("appointments", "appointments"),
         ("family dinner", "family dinner"),
         ("tutoring math", "tutoring math"),
