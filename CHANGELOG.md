@@ -13,7 +13,8 @@ Term Organize is unofficial and is not affiliated with, endorsed by, or sponsore
 - Keep the current plans and folder copy when an imported file is malformed, has no schedule or degree plan list or is from a newer app version. Settings shows an error.
 - Never replace a folder copy from a newer app version. Folder sync pauses and a banner gives the reason.
 - Check for a more recent folder copy at launch before saving adjusted credits, so that save no longer makes the folder copy look older.
-- Check for a more recent folder copy before each background seat check. Saving seat results no longer makes the folder copy look older, and a check with no new results saves nothing.
+- Check for a more recent folder copy before each background seat check. Saving seat results no longer makes the folder copy look older.
+- Merge a folder copy changed by another computer before writing to the sync folder. Seat checks in the open app no longer write there.
 - Query the catalog and degree plans through the optional local MCP server built from source. See [MCP.md](docs/MCP.md).
 
 ### Banner catalogs and credits (from [#39](https://github.com/AlexmChadwick/term-organize-linux/pull/39))

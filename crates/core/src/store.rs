@@ -529,46 +529,256 @@ pub fn export_json(data: &UserData) -> String {
     serde_json::to_string_pretty(&copy).unwrap_or_else(|_| "{}".into())
 }
 
+/// What [`save_and_sync`] saved.
+pub struct SyncedSave {
+    pub data: UserData,
+    pub stamp: FileStamp,
+    /// True when `data` now holds changes from the folder copy.
+    pub merged: bool,
+    /// Whether the folder copy was written. `Ok` when folder sync is off.
+    pub folder: std::io::Result<()>,
+}
+
+/// Save an edit, then update the folder copy. A folder copy this app has not read
+/// or written is merged into the local plans first, so another computer's changes
+/// are not replaced. The error means the local save failed and the folder was not
+/// touched.
+pub fn save_and_sync(
+    dir: &Path,
+    local: &UserData,
+    stamp: &FileStamp,
+) -> Result<SyncedSave, String> {
+    let (data, stamp) = save_merging(dir, local, stamp)?;
+    let mut save = SyncedSave {
+        data,
+        stamp,
+        merged: false,
+        folder: Ok(()),
+    };
+    if save.data.preferences.folder_sync_enabled {
+        save.folder = sync_folder_copy(dir, &mut save);
+    }
+    Ok(save)
+}
+
+/// Save seat results from the open app. They are not plan edits, so `user.json`
+/// keeps its modified time and the folder copy is not written. Edits that an
+/// earlier save could not store are saved too, and then the time is current.
+pub fn save_seat_results(
+    dir: &Path,
+    data: &UserData,
+    watchlist: Vec<WatchItem>,
+    stamp: &FileStamp,
+) -> Result<(UserData, FileStamp), String> {
+    let time = stamp.mtime.filter(|_| !has_unsaved_edits(data, stamp));
+    let mut data = data.clone();
+    data.watchlist = watchlist;
+    save_merging_at(dir, &data, stamp, time)
+}
+
+/// Whether `data` has changes the file lacks, other than seat results and the
+/// term that launch fills in when none is stored.
+fn has_unsaved_edits(data: &UserData, stamp: &FileStamp) -> bool {
+    let mut saved = stamp.baseline.clone();
+    for item in &mut saved.watchlist {
+        if let Some(mine) = data.watchlist.iter().find(|mine| mine.id() == item.id()) {
+            copy_seat_results(mine, item);
+        }
+    }
+    if saved.preferences.selected_term_code.is_none() {
+        saved.preferences.selected_term_code = data.preferences.selected_term_code.clone();
+    }
+    &saved != data
+}
+
+/// The bytes and modified time of `user.json` in the sync folder.
+struct FolderCopy {
+    bytes: Vec<u8>,
+    time: Option<SystemTime>,
+}
+
+impl FolderCopy {
+    /// `None` when the folder has no copy.
+    fn read(folder: &Path) -> std::io::Result<Option<Self>> {
+        let path = folder.join("user.json");
+        // Read the time first. If the copy is replaced in between, the next
+        // comparison still sees the replacement as more recent.
+        let time = file_mtime(&path);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(Self { bytes, time })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The last folder copy this app read or wrote. It is kept beside the local
+/// `user.json`, never in the sync folder, and is the common version for a merge.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SeenCopy {
+    folder: String,
+    nanos: u64,
+    text: String,
+}
+
+const SEEN_COPY: &str = "last-folder-copy.json";
+
+impl SeenCopy {
+    /// `None` when nothing was recorded for this folder.
+    fn load(dir: &Path, folder: &Path) -> Option<Self> {
+        let bytes = std::fs::read(dir.join(SEEN_COPY)).ok()?;
+        let seen: Self = serde_json::from_slice(&bytes).ok()?;
+        (Path::new(&seen.folder) == folder).then_some(seen)
+    }
+
+    /// A failure is ignored. The next write then merges with an older common
+    /// version, which can add a copy of a plan but cannot drop one.
+    fn store(dir: &Path, folder: &Path, copy: &FolderCopy) {
+        let seen = Self {
+            folder: folder.to_string_lossy().into_owned(),
+            nanos: time_nanos(copy.time),
+            text: String::from_utf8_lossy(&copy.bytes).into_owned(),
+        };
+        let tmp = dir.join(format!("{SEEN_COPY}.tmp"));
+        let _ = serde_json::to_vec(&seen)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| std::fs::write(&tmp, bytes))
+            .and_then(|_| std::fs::rename(&tmp, dir.join(SEEN_COPY)));
+    }
+}
+
+fn time_nanos(time: Option<SystemTime>) -> u64 {
+    time.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
 /// Only write to an existing, selected directory. Recreating a missing portal
 /// mount could leave a copy inside the sandbox instead of the chosen folder.
-pub fn write_folder_copy(local_dir: &Path, data: &UserData) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Write};
+fn sync_folder_copy(local_dir: &Path, save: &mut SyncedSave) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
 
-    if !data.preferences.folder_sync_enabled {
-        return Ok(());
-    }
-    let dir = data
+    let folder = save
+        .data
         .preferences
         .folder_sync_path
         .as_deref()
-        .map(Path::new)
+        .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "Choose a sync folder"))?;
-    if dir.canonicalize()? == local_dir.canonicalize()? {
+    if folder.canonicalize()? == local_dir.canonicalize()? {
         return Err(Error::new(
             ErrorKind::InvalidInput,
             "Choose a separate folder",
         ));
     }
-    // A newer app version may store fields this build would drop.
-    match std::fs::read(dir.join("user.json")) {
-        Ok(bytes) => {
-            if let Err(error @ UserFileError::Newer(_)) = check_user_file(&bytes) {
-                return Err(Error::new(ErrorKind::InvalidData, error));
+    for _ in 0..3 {
+        let found = FolderCopy::read(&folder)?;
+        if let Some(copy) = &found {
+            match check_user_file(&copy.bytes) {
+                // A newer app version may store fields this build would drop.
+                Err(error @ UserFileError::Newer(_)) => {
+                    return Err(Error::new(ErrorKind::InvalidData, error));
+                }
+                // There is nothing to merge from an unreadable copy.
+                Err(UserFileError::Malformed) => {}
+                Ok(()) => merge_unseen_copy(local_dir, &folder, copy, save)?,
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        if let Some(written) = replace_folder_copy(&folder, &save.data, found.as_ref())? {
+            SeenCopy::store(local_dir, &folder, &written);
+            return Ok(());
+        }
     }
+    Err(Error::other("The folder copy kept changing"))
+}
 
-    // Replace the previous copy only after writing the complete export.
-    let tmp = dir.join(format!(".termorganize-{}.tmp", uuid::Uuid::new_v4()));
+/// Merge `copy` into the local plans unless it is the one this app last saw.
+fn merge_unseen_copy(
+    local_dir: &Path,
+    folder: &Path,
+    copy: &FolderCopy,
+    save: &mut SyncedSave,
+) -> std::io::Result<()> {
+    let seen = SeenCopy::load(local_dir, folder);
+    if seen
+        .as_ref()
+        .is_some_and(|seen| seen.text.as_bytes() == copy.bytes)
+    {
+        return Ok(());
+    }
+    // A copy that is older than the last one seen was not based on it, so a plan
+    // it lacks was not necessarily deleted. Without a common version, the merge
+    // keeps the plans from both sides.
+    let common = seen.filter(|seen| time_nanos(copy.time) >= seen.nanos);
+    let merged = merge_folder_copy(
+        common.as_ref().map(|seen| seen.text.as_str()),
+        &save.data,
+        &String::from_utf8_lossy(&copy.bytes),
+    );
+    if merged != save.data {
+        let (data, stamp) =
+            save_merging(local_dir, &merged, &save.stamp).map_err(std::io::Error::other)?;
+        save.data = data;
+        save.stamp = stamp;
+        save.merged = true;
+    }
+    SeenCopy::store(local_dir, folder, copy);
+    Ok(())
+}
+
+/// Combine the local plans with a folder copy. `common` is the last copy both
+/// sides held. Seat results are not edits: the latest ones are kept, and they do
+/// not count as a change to a watched section.
+fn merge_folder_copy(common: Option<&str>, local: &UserData, copy: &str) -> UserData {
+    let mut local = local.clone();
+    let mut copy = folder_data(copy, &local);
+    let mut common = common
+        .map(|text| folder_data(text, &local))
+        .unwrap_or_default();
+    keep_latest_seat_results(&mut copy.watchlist, &local.watchlist);
+    keep_latest_seat_results(&mut local.watchlist, &copy.watchlist);
+    for item in &mut common.watchlist {
+        let mut sides = copy.watchlist.iter().chain(&local.watchlist);
+        if let Some(latest) = sides.find(|side| side.id() == item.id()) {
+            copy_seat_results(latest, item);
+        }
+    }
+    let mut merged = merge::merge(&common, &local, &copy);
+    keep_one_primary(&mut merged);
+    // Counters are per file. The next save moves them on for changed plans.
+    merged.plan_revisions = local.plan_revisions;
+    merged
+}
+
+/// Replace the previous copy only after writing the complete export. `None` means
+/// the copy is no longer `expected`, so nothing was replaced.
+fn replace_folder_copy(
+    folder: &Path,
+    data: &UserData,
+    expected: Option<&FolderCopy>,
+) -> std::io::Result<Option<FolderCopy>> {
+    use std::io::Write;
+
+    let bytes = export_json(data).into_bytes();
+    let path = folder.join("user.json");
+    let tmp = folder.join(format!(".termorganize-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::File::create_new(&tmp)?;
     let result = file
-        .write_all(export_json(data).as_bytes())
+        .write_all(&bytes)
         .and_then(|_| file.sync_all())
-        .and_then(|_| std::fs::rename(&tmp, dir.join("user.json")));
-    if result.is_err() {
+        .and_then(|_| FolderCopy::read(folder))
+        .and_then(|now| {
+            if now.map(|copy| copy.bytes).as_ref() != expected.map(|copy| &copy.bytes) {
+                return Ok(None);
+            }
+            std::fs::rename(&tmp, &path)?;
+            Ok(Some(FolderCopy {
+                bytes,
+                time: file_mtime(&path),
+            }))
+        });
+    if !matches!(result, Ok(Some(_))) {
         let _ = std::fs::remove_file(tmp);
     }
     result
@@ -673,19 +883,25 @@ pub fn load_for_launch(
     index: &CatalogIndex,
 ) -> (UserData, FileStamp, Option<UserFileError>) {
     let (mut local, mut stamp) = load_stamped(dir);
-    let (mut data, folder_time, refused) = pull_folder_copy(dir, local.clone());
+    let (mut data, pulled, refused) = pull_folder_copy(dir, local.clone());
     for data in [&mut local, &mut data] {
         data.preferences
             .selected_term_code
             .get_or_insert_with(|| index.catalog.term.code.clone());
     }
     planlogic::clamp_saved_credits(&mut data, index);
-    if data != local {
-        let time = folder_time.or(stamp.mtime);
-        if let Ok((saved, next)) = save_merging_at(dir, &data, &stamp, time) {
-            data = saved;
+    let mut saved = data == local;
+    if !saved {
+        let time = pulled.as_ref().map_or(stamp.mtime, |copy| copy.time);
+        if let Ok((next_data, next)) = save_merging_at(dir, &data, &stamp, time) {
+            data = next_data;
             stamp = next;
+            saved = true;
         }
+    }
+    // Record the copy only once the local file holds its plans.
+    if let (true, Some(copy), Some(folder)) = (saved, &pulled, &data.preferences.folder_sync_path) {
+        SeenCopy::store(dir, Path::new(folder), copy);
     }
     (data, stamp, refused)
 }
@@ -707,14 +923,14 @@ pub fn run_seat_check(
 }
 
 /// Choose the data to use at launch. A valid folder copy replaces `local` when
-/// it was modified after the local `user.json`, and its modified time is
-/// returned. The error says why a copy was refused, and `local` is then returned
+/// it was modified after the local `user.json`, and the copy is returned.
+/// The error says why a copy was refused, and `local` is then returned
 /// unchanged. A copy from a newer app version is reported whatever its age,
-/// because [`write_folder_copy`] will not replace it.
-pub fn pull_folder_copy(
+/// because [`save_and_sync`] will not replace it.
+fn pull_folder_copy(
     local_dir: &Path,
     local: UserData,
-) -> (UserData, Option<SystemTime>, Option<UserFileError>) {
+) -> (UserData, Option<FolderCopy>, Option<UserFileError>) {
     let prefs = &local.preferences;
     let Some(dir) = prefs
         .folder_sync_path
@@ -723,27 +939,30 @@ pub fn pull_folder_copy(
     else {
         return (local, None, None);
     };
-    let remote = Path::new(dir).join("user.json");
-    // Read the time first. If the copy is replaced in between, the next launch
-    // still sees the replacement as more recent.
-    let remote_time = file_mtime(&remote);
-    let Ok(bytes) = std::fs::read(&remote) else {
+    let Ok(Some(copy)) = FolderCopy::read(Path::new(dir)) else {
         return (local, None, None);
     };
-    let pull = should_pull_folder(remote_time, file_mtime(&local_dir.join("user.json")));
-    match check_user_file(&bytes) {
+    let pull = should_pull_folder(copy.time, file_mtime(&local_dir.join("user.json")));
+    match check_user_file(&copy.bytes) {
         Err(error @ UserFileError::Newer(_)) => return (local, None, Some(error)),
         _ if !pull => return (local, None, None),
         Err(error) => return (local, None, Some(error)),
         Ok(()) => {}
     }
-    let mut data = import_folder_json(&String::from_utf8_lossy(&bytes), &local);
+    let mut data = folder_data(&String::from_utf8_lossy(&copy.bytes), &local);
     keep_latest_seat_results(&mut data.watchlist, &local.watchlist);
-    data.preferences.color_scheme = local.preferences.color_scheme;
-    data.preferences.seat_check_minutes = local.preferences.seat_check_minutes;
-    data.preferences.folder_sync_enabled = true;
-    data.preferences.folder_sync_path = local.preferences.folder_sync_path;
-    (data, remote_time, None)
+    (data, Some(copy), None)
+}
+
+/// Read a folder copy with the values that stay on this computer taken from `local`.
+fn folder_data(text: &str, local: &UserData) -> UserData {
+    let mut data = import_folder_json(text, local);
+    let prefs = &local.preferences;
+    data.preferences.color_scheme = prefs.color_scheme.clone();
+    data.preferences.seat_check_minutes = prefs.seat_check_minutes;
+    data.preferences.folder_sync_enabled = prefs.folder_sync_enabled;
+    data.preferences.folder_sync_path = prefs.folder_sync_path.clone();
+    data
 }
 
 /// Keep this computer's seat results where they are more recent than the folder
@@ -754,13 +973,17 @@ fn keep_latest_seat_results(pulled: &mut [WatchItem], local: &[WatchItem]) {
             continue;
         };
         if mine.last_checked_at > item.last_checked_at {
-            item.last_seats_remaining = mine.last_seats_remaining;
-            item.last_waitlist_remaining = mine.last_waitlist_remaining;
-            item.seat_capacity = mine.seat_capacity;
-            item.last_checked_at = mine.last_checked_at;
-            item.last_notified_at = mine.last_notified_at;
+            copy_seat_results(mine, item);
         }
     }
+}
+
+fn copy_seat_results(from: &WatchItem, to: &mut WatchItem) {
+    to.last_seats_remaining = from.last_seats_remaining;
+    to.last_waitlist_remaining = from.last_waitlist_remaining;
+    to.seat_capacity = from.seat_capacity;
+    to.last_checked_at = from.last_checked_at;
+    to.last_notified_at = from.last_notified_at;
 }
 
 /// Restore device-only fields from the matching local plan on a folder pull.
@@ -1001,6 +1224,11 @@ mod tests {
         (data, refused)
     }
 
+    /// Save `data` as an edit and return the result of the folder write.
+    fn write_folder_copy(dir: &Path, data: &UserData) -> std::io::Result<()> {
+        save_and_sync(dir, data, &read_stamp(dir)).unwrap().folder
+    }
+
     fn one_course_index() -> CatalogIndex {
         CatalogIndex::build(
             serde_json::from_value(serde_json::json!({
@@ -1191,6 +1419,259 @@ mod tests {
         assert_eq!((fs::read(&path).unwrap(), file_mtime(&path)), before);
         fs::remove_dir_all(folder).unwrap();
         fs::remove_dir_all(local).unwrap();
+    }
+
+    /// Two computers that start from the same synced file. The first has the app
+    /// open. Returns its profile, the folder, and its data and stamp.
+    fn open_app() -> (PathBuf, PathBuf, UserData, FileStamp) {
+        let (local, folder, mut data) = synced_profile();
+        data.degree_plans.push(degree("Shared plan"));
+        data.watchlist.push(watched(0, 1.0));
+        let save = save_and_sync(&local, &data, &read_stamp(&local)).unwrap();
+        save.folder.unwrap();
+        assert!(!save.merged);
+        (local, folder, save.data, save.stamp)
+    }
+
+    /// Edit the folder copy as another computer would, `seconds` from now.
+    fn edit_folder(folder: &Path, seconds: i64, edit: impl FnOnce(&mut UserData)) {
+        let copy = folder.join("user.json");
+        let mut other = import_json(&fs::read_to_string(&copy).unwrap());
+        edit(&mut other);
+        let age = Duration::from_secs(seconds.unsigned_abs());
+        let now = SystemTime::now();
+        let time = if seconds < 0 { now - age } else { now + age };
+        write_aged(&copy, &export_json(&other), time);
+    }
+
+    fn remove_all(dirs: [&Path; 2]) {
+        for dir in dirs {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn in_app_seat_results_keep_a_folder_copy_saved_after_launch() {
+        let (local, folder, data, stamp) = open_app();
+        let index = one_course_index();
+        edit_folder(&folder, 1, |other| {
+            other.degree_plans = vec![degree("Folder plan")]
+        });
+        let copy = fs::read(folder.join("user.json")).unwrap();
+
+        let (data, stamp) =
+            save_seat_results(&local, &data, vec![watched(3, 2.0)], &stamp).unwrap();
+        assert_eq!(data.watchlist, [watched(3, 2.0)]);
+        assert_eq!(load_user(&local), data);
+        assert_eq!(fs::read(folder.join("user.json")).unwrap(), copy);
+        assert!(fold_external(&local, &data, &stamp).unwrap().is_none());
+
+        let (data, _, _) = load_for_launch(&local, &index);
+        assert_eq!(names(&data), ["Folder plan"]);
+        assert_eq!(data.watchlist, [watched(3, 2.0)]);
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn in_app_seat_results_do_not_make_the_local_file_look_recent() {
+        let (local, folder, _) = watching_profile();
+        let index = one_course_index();
+        let before = file_mtime(&local.join("user.json"));
+        fs::remove_dir_all(&folder).unwrap();
+        // Launch fills in a term without saving it. That is not an unsaved edit.
+        let (data, stamp, _) = load_for_launch(&local, &index);
+        let (data, stamp) =
+            save_seat_results(&local, &data, vec![watched(3, 2.0)], &stamp).unwrap();
+        assert_eq!(file_mtime(&local.join("user.json")), before);
+        assert!(!folder.exists());
+
+        // An edit an earlier save could not store is not given the old time.
+        let mut edited = data;
+        edited.degree_plans.push(degree("Unsaved plan"));
+        save_seat_results(&local, &edited, vec![watched(4, 3.0)], &stamp).unwrap();
+        assert!(file_mtime(&local.join("user.json")) > before);
+        assert_eq!(names(&load_user(&local)), ["Local plan", "Unsaved plan"]);
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn a_save_merges_a_folder_copy_written_after_launch() {
+        let (local, folder, mut data, stamp) = open_app();
+        edit_folder(&folder, 1, |other| {
+            other.degree_plans.retain(|plan| plan.name != "Shared plan");
+            other.degree_plans.push(degree("Folder plan"));
+        });
+        data.degree_plans.push(degree("App plan"));
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        save.folder.unwrap();
+        assert!(save.merged);
+        // The other computer's new plan and its deletion both survive.
+        let expected = ["Local plan", "Folder plan", "App plan"];
+        assert_eq!(names(&save.data), expected);
+        assert_eq!(load_user(&local), save.data);
+        let copy = fs::read_to_string(folder.join("user.json")).unwrap();
+        assert_eq!(names(&import_json(&copy)), expected);
+        assert!(!copy.contains("last-folder-copy"));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+
+        // The merged copy is now the last one seen, so a deletion here holds.
+        let mut data = save.data;
+        data.degree_plans.retain(|plan| plan.name != "Folder plan");
+        let save = save_and_sync(&local, &data, &save.stamp).unwrap();
+        assert!(!save.merged);
+        assert_eq!(names(&save.data), ["Local plan", "App plan"]);
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn a_plan_edited_on_both_computers_keeps_both_versions() {
+        let (local, folder, mut data, stamp) = open_app();
+        edit_folder(&folder, 1, |other| {
+            other.degree_plans[0].name = "Renamed there".into()
+        });
+        data.degree_plans[0].name = "Renamed here".into();
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        assert_eq!(
+            names(&save.data),
+            [
+                "Renamed there",
+                "Renamed here (edited in app)",
+                "Shared plan"
+            ]
+        );
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn an_unseen_folder_copy_is_merged_after_a_restart() {
+        // This computer was offline, so its local file is the more recent one.
+        let (local, folder, mut data, _) = open_app();
+        edit_folder(&folder, 1, |other| {
+            other.degree_plans.push(degree("Folder plan"))
+        });
+        data.degree_plans.push(degree("Offline plan"));
+        write_aged(
+            &local.join("user.json"),
+            &serde_json::to_string(&data).unwrap(),
+            SystemTime::now() + Duration::from_secs(60),
+        );
+        let (data, stamp, _) = load_for_launch(&local, &one_course_index());
+        assert_eq!(names(&data), ["Local plan", "Shared plan", "Offline plan"]);
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        assert_eq!(
+            names(&save.data),
+            ["Local plan", "Shared plan", "Folder plan", "Offline plan"]
+        );
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn a_folder_copy_with_an_older_time_cannot_delete_plans() {
+        let (local, folder, data, stamp) = open_app();
+        edit_folder(&folder, -3600, |other| {
+            other.degree_plans = vec![degree("Folder plan")]
+        });
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        assert_eq!(
+            names(&save.data),
+            ["Folder plan", "Local plan", "Shared plan"]
+        );
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn turning_on_sync_keeps_the_plans_already_in_the_folder() {
+        let (local, folder, mut data, stamp) = open_app();
+        let other = temp_dir("other-folder");
+        write_aged(
+            &other.join("user.json"),
+            &folder_plan_copy(),
+            SystemTime::now() - Duration::from_secs(3600),
+        );
+        // The last copy seen belongs to the first folder, so it is not used here.
+        data.preferences.folder_sync_path = Some(other.to_str().unwrap().into());
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        save.folder.unwrap();
+        assert_eq!(
+            names(&save.data),
+            ["Folder plan", "Local plan", "Shared plan"]
+        );
+        assert_eq!(
+            save.data.preferences.folder_sync_path.as_deref(),
+            other.to_str()
+        );
+        fs::remove_dir_all(other).unwrap();
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn seat_results_do_not_undo_watchlist_changes_from_the_folder() {
+        let (local, folder, data, stamp) = open_app();
+        let (data, stamp) =
+            save_seat_results(&local, &data, vec![watched(3, 2.0)], &stamp).unwrap();
+        edit_folder(&folder, 1, |other| {
+            other.watchlist[0].notify_on_waitlist = true
+        });
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        let mut expected = watched(3, 2.0);
+        expected.notify_on_waitlist = true;
+        assert_eq!(save.data.watchlist, [expected]);
+
+        let mut checked = watched(5, 9.0);
+        checked.notify_on_waitlist = true;
+        let (data, stamp) =
+            save_seat_results(&local, &save.data, vec![checked], &save.stamp).unwrap();
+        edit_folder(&folder, 2, |other| other.watchlist.clear());
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        assert!(save.data.watchlist.is_empty());
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn a_merge_keeps_student_fields_here_and_does_not_fork_unchanged_plans() {
+        let (local, folder, mut data, stamp) = open_app();
+        let mut plan = student_plan("Audit plan", Some(("Private name", "Private ID")));
+        plan.imported_from = Some("fixture.pdf".into());
+        // Times with many digits must survive the trip through JSON unchanged.
+        for step in 0..200 {
+            let id = data.create_plan("Week", "202710").id;
+            data.update_plan(id, |plan| {
+                plan.created_at = 1_790_000_000.123_456_7 + f64::from(step) * 0.731_234_57;
+            });
+        }
+        data.degree_plans.push(plan.clone());
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        save.folder.unwrap();
+        edit_folder(&folder, 1, |other| {
+            for plan in &mut other.plans {
+                plan.name = "Renamed week".into();
+            }
+        });
+        let save = save_and_sync(&local, &save.data, &save.stamp).unwrap();
+        save.folder.unwrap();
+        assert!(save.merged);
+        assert_eq!(save.data.plans.len(), 200);
+        assert!(save.data.plans.iter().all(|p| p.name == "Renamed week"));
+        assert_eq!(save.data.degree_plans[2], plan);
+        let copy = fs::read_to_string(folder.join("user.json")).unwrap();
+        assert!(!copy.contains("Private"));
+        assert!(!copy.contains("fixture.pdf"));
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn a_folder_copy_that_changes_during_a_write_is_not_replaced() {
+        let (local, folder, data, _) = open_app();
+        let expected = FolderCopy::read(&folder).unwrap();
+        edit_folder(&folder, 1, |other| {
+            other.degree_plans = vec![degree("Folder plan")]
+        });
+        let copy = fs::read(folder.join("user.json")).unwrap();
+        let written = replace_folder_copy(&folder, &data, expected.as_ref()).unwrap();
+        assert!(written.is_none());
+        assert_eq!(fs::read(folder.join("user.json")).unwrap(), copy);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        remove_all([&local, &folder]);
     }
 
     #[test]

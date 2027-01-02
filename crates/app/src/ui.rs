@@ -77,6 +77,8 @@ struct State {
     stamp: store::FileStamp,
     /// Persistent folder-sync warning. Hidden after the next successful write.
     sync_banner: Option<adw::Banner>,
+    /// True after a save merged the folder copy, until the next refresh shows it.
+    folder_merged: bool,
     /// True after the first folder-sync failure alert in this window.
     sync_alert_shown: bool,
 }
@@ -261,6 +263,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         missing_watch: HashSet::new(),
         stamp,
         sync_banner: None,
+        folder_merged: false,
         sync_alert_shown: false,
     }));
     load_saved_requirements(&state);
@@ -4509,7 +4512,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
     data_group.set_description(Some(
-        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync writes your current plans there. At launch, a more recently saved folder copy replaces the plans on this computer.",
+        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync combines your plans with any copy already there. At launch, a more recently saved folder copy replaces the plans on this computer. While the app is open, changes from another computer are merged when you next make a change.",
     ));
     let prefs = shell.borrow().state.borrow().data.preferences.clone();
     let path_row = adw::ActionRow::new();
@@ -4829,8 +4832,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 let mut state = shell_ref.state.borrow_mut();
                 let report = watchlist::compare(&state.data.watchlist, &live, now_secs());
                 state.missing_watch = report.missing_ids.iter().cloned().collect();
-                state.data.watchlist = report.items;
-                persist(&mut state);
+                keep_seat_results(&mut state, report.items);
                 report.alerts
             };
             if let Some(message) = error {
@@ -4917,14 +4919,13 @@ const SYNC_FAILED: &str =
     "Folder sync failed. Plans are saved on this computer only until a write succeeds.";
 const SYNC_PAUSED: &str = "Folder sync is paused. The folder copy is from a newer version of Term Organize, so it was not loaded or replaced.";
 
-fn sync_folder(
-    local: &std::path::Path,
-    data: &UserData,
+fn show_sync_result(
+    result: std::io::Result<()>,
     parent: Option<&gtk::Window>,
     banner: Option<&adw::Banner>,
     alert_shown: &mut bool,
 ) {
-    if let Err(error) = store::write_folder_copy(local, data) {
+    if let Err(error) = result {
         let newer = error
             .get_ref()
             .is_some_and(|reason| reason.is::<store::UserFileError>());
@@ -4957,29 +4958,52 @@ fn sync_folder(
     }
 }
 
-fn persist(state: &mut State) {
-    let parent = gio::Application::default()
+fn active_window() -> Option<gtk::Window> {
+    gio::Application::default()
         .and_downcast::<gtk::Application>()
-        .and_then(|app| app.active_window());
-    let local = store::data_dir();
-    let Ok((data, stamp)) = store::save_merging(&local, &state.data, &state.stamp) else {
-        save_error(
-            parent.as_ref(),
-            "Could not save changes",
-            "Check your storage and permissions. Folder sync was skipped.",
-        );
+        .and_then(|app| app.active_window())
+}
+
+fn local_save_failed(parent: Option<&gtk::Window>) {
+    save_error(
+        parent,
+        "Could not save changes",
+        "Check your storage and permissions. Folder sync was skipped.",
+    );
+}
+
+fn persist(state: &mut State) {
+    let parent = active_window();
+    let Ok(save) = store::save_and_sync(&store::data_dir(), &state.data, &state.stamp) else {
+        local_save_failed(parent.as_ref());
         return;
     };
-    state.data = data;
-    state.stamp = stamp;
+    state.data = save.data;
+    state.stamp = save.stamp;
+    // Saving `user.json` triggers its monitor, which then shows the merged plans.
+    state.folder_merged |= save.merged;
     let banner = state.sync_banner.clone();
-    sync_folder(
-        &local,
-        &state.data,
+    show_sync_result(
+        save.folder,
         parent.as_ref(),
         banner.as_ref(),
         &mut state.sync_alert_shown,
     );
+}
+
+/// Save seat results without writing the folder copy. They are not plan edits.
+fn keep_seat_results(state: &mut State, watchlist: Vec<WatchItem>) {
+    let dir = store::data_dir();
+    match store::save_seat_results(&dir, &state.data, watchlist.clone(), &state.stamp) {
+        Ok((data, stamp)) => {
+            state.data = data;
+            state.stamp = stamp;
+        }
+        Err(_) => {
+            state.data.watchlist = watchlist;
+            local_save_failed(active_window().as_ref());
+        }
+    }
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -5050,14 +5074,17 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         let state = shell.state.borrow();
         (state.data.clone(), state.stamp.clone())
     };
-    let Ok(Some((data, stamp))) = store::fold_external(&store::data_dir(), &data, &stamp) else {
-        return;
-    };
+    let outside = store::fold_external(&store::data_dir(), &data, &stamp);
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data = data;
-        state.stamp = stamp;
+        let merged = std::mem::take(&mut state.folder_merged);
+        if let Ok(Some((data, stamp))) = outside {
+            state.data = data;
+            state.stamp = stamp;
+        } else if !merged {
+            return;
+        }
     }
     refresh(shell);
 }
@@ -5775,9 +5802,9 @@ mod portal_tests {
         let banner = adw::Banner::new("");
         let mut alert_shown = false;
         let mut save = || {
-            sync_folder(
-                &dir,
-                &data,
+            let save = store::save_and_sync(&dir, &data, &store::read_stamp(&dir)).unwrap();
+            show_sync_result(
+                save.folder,
                 Some(window.upcast_ref()),
                 Some(&banner),
                 &mut alert_shown,
