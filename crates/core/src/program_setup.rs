@@ -91,6 +91,7 @@ fn validated_program_path(input: &str, selected_year: Option<CatalogYear>) -> Op
     let input = input.split('#').next().unwrap_or_default().trim();
     let path = input
         .strip_prefix(CatalogEditions::SITE)
+        .or_else(|| input.strip_prefix("http://catalog.northeastern.edu/"))
         .unwrap_or(input)
         .trim_matches('/');
     let relative = if let Some(archived) = path.strip_prefix("archive/") {
