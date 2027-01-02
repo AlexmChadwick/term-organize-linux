@@ -1,5 +1,7 @@
 use super::*;
 
+mod reported;
+
 fn existing_survey() -> SchedulePreferences {
     let mut survey = SchedulePreferences {
         earliest_start: Some(TimeLimit {
@@ -1609,6 +1611,9 @@ fn hours_offered_for_classes_stay_open() {
         "After work I can take classes Tuesdays 6-8pm",
         "I can take classes over dinner Tuesdays 6-8pm",
         "I can take dance classes Tuesdays 6-8pm",
+        "I can do during practice Tuesdays 6-8pm",
+        "I can make it outside my shift Tuesdays 6-8pm",
+        "I can take classes Tuesdays 6-8pm if I have to",
     ] {
         assert_unchanged(text);
     }
@@ -1633,6 +1638,26 @@ fn offered_hours_do_not_hide_a_named_commitment() {
         1080,
         1200,
     );
+}
+
+#[test]
+fn a_job_introduced_like_an_offer_is_still_a_commitment() {
+    let base = existing_survey();
+    for text in [
+        "I can take over a shift Tuesdays 6-8pm",
+        "I can do after school tutoring Tuesdays 6-8pm",
+        "I'm okay with after school work Tuesdays 6-8pm",
+        "I can make it through practice Tuesdays 6-8pm",
+        "I can take over my brother's shift Tuesdays 6-8pm",
+    ] {
+        let p = interpret(text)
+            .unwrap_or_else(|_| panic!("nothing found in {text}"))
+            .applied(&base);
+        assert_eq!(p.blocked_times.len(), 2, "{text}");
+        let block = &p.blocked_times[1];
+        let hours = (block.days, block.start, block.end);
+        assert_eq!(hours, (DaySet::TUESDAY, 1080, 1200), "{text}");
+    }
 }
 
 // Assert every block a request adds after the survey's own block.
@@ -1676,6 +1701,7 @@ fn later_weekdays_in_a_list_keep_the_meaning_of_the_first() {
         "I won't be babysitting 6-8pm on Tuesdays and 6-8pm on Thursdays",
         "I'm open to classes Tuesdays 6-8pm and on Thursdays 6-8pm",
         "I'm open to classes Tuesdays 6-8pm and every Thursday 6-8pm",
+        "I'm open to classes Tuesdays 6-8pm and also Thursdays 6-8pm",
         "I can take classes 6-8pm on Tuesdays, 5-7pm on Thursdays and 2-4pm on Fridays",
         "I can take classes Tuesdays 6-8pm and 5-7pm on Thursdays",
         "I can take classes 6-8pm on Tuesdays and Thursdays 5-7pm",
@@ -1713,6 +1739,11 @@ fn a_commitment_named_after_later_hours_is_not_open_time() {
         "I'm free Mondays 2-4pm and Wednesdays 6-8pm for choir",
         "I'm free 2-4pm on Mondays and 6-8pm on Wednesdays for choir",
         "I can take classes Mondays 2-4pm or Wednesdays 6-8pm for choir",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm I have choir practice",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm I'm at the gym",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm I usually work",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm I have to work",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm for my robotics club",
     ] {
         assert_block(text, "Blocked time", DaySet::WEDNESDAY, 1080, 1200);
     }
@@ -1720,6 +1751,19 @@ fn a_commitment_named_after_later_hours_is_not_open_time() {
         "I'm free Mondays 2-4pm and Wednesdays 6-8pm after work",
         "I'm free Mondays 2-4pm and Wednesdays 6-8pm when I'm not working",
         "I'm free Mondays 2-4pm and Wednesdays 6-8pm for math",
+        "I can take classes Mondays 2-4pm and Wednesdays 6-8pm if I have to",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm outside of work",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm if work allows",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm once I finish work",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm unless I have work",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm for dance class",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm for sports marketing",
+        "I'm free Mondays 2-4pm and Wednesdays 6-8pm work permitting",
+        "I can take classes Tuesdays 6-8pm and Thursdays 6-8pm when I have a ride",
+        "I can take classes Tuesdays 6-8pm and Thursdays 6-8pm instead of working",
+        "I can take classes Tuesdays 6-8pm and Thursdays 6-8pm near my job",
+        "I can take classes Tuesdays 6-8pm and Thursdays 6-8pm for my co-op requirement",
+        "I can take classes 6-8pm on Tuesdays and 5-7pm on Thursdays if I have to",
     ] {
         assert_unchanged(text);
     }
@@ -1926,6 +1970,7 @@ fn an_exception_to_open_time_blocks_only_the_named_hours() {
         "On Mondays I'm available except 2-4pm",
         "I'm free on Mondays except 2-4pm",
         "Mondays are free except 2-4pm",
+        "Mondays are free, except 2-4pm",
     ] {
         assert_block(text, "Blocked time", DaySet::MONDAY, 840, 960);
     }
@@ -2055,6 +2100,9 @@ fn common_commitments_after_an_exception_block_only_their_hours() {
         ("family dinner", "family dinner"),
         ("tutoring math", "tutoring math"),
         ("my lab job", "lab job"),
+        ("sports medicine club", "sports medicine club"),
+        ("robotics club", "robotics club"),
+        ("family business", "family business"),
     ] {
         for (hours, start, end) in [("9-5", 540, 1020), ("2-4pm", 840, 960)] {
             for lead in [
@@ -2074,11 +2122,41 @@ fn unfamiliar_words_after_a_class_exception_change_nothing() {
         "No classes on Mondays except pottery 2-4pm",
         "No classes on Mondays except maybe pottery 2-4pm",
         "No classes on Mondays unless grandma visits 2-4pm",
-        "No classes on Mondays except math 2-4pm and pottery 5-6pm",
         "On Mondays no classes except pottery 2-4pm",
     ] {
         assert_unchanged(text);
     }
+}
+
+#[test]
+fn unfamiliar_words_after_a_readable_exception_keep_the_day() {
+    let hours = [(0, 840), (960, 1440)];
+    for text in [
+        "No classes on Mondays except math 2-4pm and pottery 5-6pm",
+        "No classes on Mondays except 2-4pm, my commute is 5-6pm",
+        "No classes on Mondays except 2-4pm and keep 12-1pm free",
+    ] {
+        assert_blocks(text, DaySet::MONDAY, &hours);
+    }
+    let draft =
+        interpret("No classes on Mondays except 2-4pm and dog walking 5-6pm, Fridays off").unwrap();
+    assert_eq!(draft.days_off, Some(vec![DraftWeekday::Friday]));
+    assert_eq!(draft.blocked_times.map(|blocks| blocks.len()), Some(2));
+}
+
+#[test]
+fn a_request_for_a_free_day_keeps_its_exception() {
+    for text in [
+        "I don't want classes on Mondays except 2-4pm",
+        "I can't take classes on Mondays except 2-4pm",
+        "I don't want any classes on Mondays, except 2-4pm",
+        "Keep Mondays free except 2-4pm",
+        "I want Mondays off except 2-4pm",
+        "Keep Mondays free, except 2-4pm",
+    ] {
+        assert_blocks(text, DaySet::MONDAY, &[(0, 840), (960, 1440)]);
+    }
+    assert_unchanged("I don't have to take classes on Mondays except 2-4pm");
 }
 
 #[test]
@@ -2120,6 +2198,15 @@ fn an_exception_for_classes_still_blocks_the_rest_of_the_day() {
         "No classes on Mondays except I have some free time 2-4pm",
         "No classes on Mondays except after my shift 2-4pm",
         "No classes on Mondays except church history 2-4pm",
+        "No classes on Mondays except sports analytics 2-4pm",
+        "No classes on Mondays except sports marketing 2-4pm",
+        "No classes on Mondays except sports psychology 2-4pm",
+        "No classes on Mondays except family law 2-4pm",
+        "No classes on Mondays except research design 2-4pm",
+        "No classes on Mondays except research ethics 2-4pm",
+        "No classes on Mondays except game programming 2-4pm",
+        "No classes on Mondays except game art 2-4pm",
+        "No classes on Mondays except dance history 2-4pm",
         "No classes on Mondays except CS 2500 2-4pm",
         "On Mondays no classes except math 2-4pm",
         "I want nothing on Mondays except 2-4pm",
