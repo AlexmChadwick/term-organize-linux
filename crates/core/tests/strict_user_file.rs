@@ -1,7 +1,7 @@
 //! A `user.json` that drops anything on decode must not become a write baseline.
 
 use serde_json::json;
-use termorganize_core::model::UserData;
+use termorganize_core::model::{DegreePlan, UserData};
 use termorganize_core::store;
 
 #[test]
@@ -205,6 +205,71 @@ fn schedule_preferences_and_plan_revisions_that_fail_to_decode_are_refused() {
         );
         assert!(store::load_user_checked(&dir).is_ok(), "{ok_revisions}");
     }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn course_equivalences_that_are_not_a_list_are_refused() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = UserData {
+        degree_plans: vec![DegreePlan {
+            name: "My Plan".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let with_equivalences = |value: &serde_json::Value| {
+        let mut file: serde_json::Value =
+            serde_json::from_str(&store::export_json(&local)).unwrap();
+        file["degreePlans"][0]["courseEquivalences"] = value.clone();
+        serde_json::to_vec(&file).unwrap()
+    };
+
+    for bad in [
+        json!("text"),
+        json!(7),
+        json!(-7),
+        json!(1.5),
+        json!(true),
+        json!({"items": []}),
+    ] {
+        let bytes = with_equivalences(&bad);
+        std::fs::write(dir.join("user.json"), &bytes).unwrap();
+
+        let expected = "user.json has invalid degreePlans";
+        assert_eq!(
+            store::read_folder_copy(&dir, &local).err().as_deref(),
+            Some(expected),
+            "{bad}"
+        );
+        assert_eq!(
+            store::load_user_checked(&dir).err().as_deref(),
+            Some(expected),
+            "{bad}"
+        );
+        assert!(store::save_user(&dir, &local).is_err(), "{bad}");
+        // Read-only display still shows the plan.
+        let (readable, _, err) = store::load_readable(&dir);
+        assert_eq!(err.as_deref(), Some(expected), "{bad}");
+        assert_eq!(readable.degree_plans[0].name, "My Plan", "{bad}");
+        assert_eq!(std::fs::read(dir.join("user.json")).unwrap(), bytes);
+    }
+
+    // Null holds nothing to lose, and plans saved before the field existed omit it.
+    for ok in [json!(null), json!([])] {
+        std::fs::write(dir.join("user.json"), with_equivalences(&ok)).unwrap();
+        assert!(store::read_folder_copy(&dir, &local).is_ok(), "{ok}");
+        assert!(store::load_user_checked(&dir).is_ok(), "{ok}");
+    }
+    let mut file: serde_json::Value = serde_json::from_str(&store::export_json(&local)).unwrap();
+    file["degreePlans"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("courseEquivalences");
+    std::fs::write(dir.join("user.json"), serde_json::to_vec(&file).unwrap()).unwrap();
+    assert!(store::load_user_checked(&dir).is_ok());
 
     std::fs::remove_dir_all(dir).unwrap();
 }

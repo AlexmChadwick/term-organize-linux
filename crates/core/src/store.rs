@@ -204,6 +204,18 @@ fn parse_user_text(text: &str) -> Result<UserData, String> {
             }
         }
     }
+    if let Some(plans) = object
+        .get("degreePlans")
+        .and_then(serde_json::Value::as_array)
+    {
+        // `DegreePlan` decodes any other type as an empty list.
+        if plans.iter().any(|plan| {
+            plan.get("courseEquivalences")
+                .is_some_and(|value| !value.is_null() && !value.is_array())
+        }) {
+            return Err("user.json has invalid degreePlans".into());
+        }
+    }
     if let Some(preferences) = object.get("preferences") {
         // A list also decodes as a struct of defaults, so require an object.
         if !preferences.is_object() || AppPreferences::deserialize(preferences).is_err() {
