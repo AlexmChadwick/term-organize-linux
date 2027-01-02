@@ -3473,7 +3473,8 @@ fn parsesTheExport() {
     let plan = result.plan;
     assert_eq!(plan.name, "New Plan");
     assert_eq!(plan.program.as_deref(), Some("CS-B-CSCI-BSCS"));
-    assert_eq!(plan.student_name.as_deref(), Some("SAMPLE STUDENT"));
+    assert!(plan.student_name.is_none());
+    assert!(plan.student_id.is_none());
     assert_eq!(plan.imported_from.as_deref(), Some("view-plan.pdf"));
     assert!(plan.printed_at.is_some());
     assert_eq!(plan.completed.len(), 6);
@@ -3535,7 +3536,8 @@ fn cleansUpExtractionArtifacts() {
     let plan = degree_format::parse(&text, None).unwrap().plan;
     assert_eq!(plan.name, "New Plan");
     assert_eq!(plan.program.as_deref(), Some("CS-B-CSCI-BSCS"));
-    assert_eq!(plan.student_name.as_deref(), Some("SAMPLE STUDENT"));
+    assert!(plan.student_name.is_none());
+    assert!(plan.student_id.is_none());
     assert_eq!(
         plan.completed
             .iter()
@@ -3579,16 +3581,35 @@ fn formatsLikeTheAudit() {
         "Summer Session A 2027 (4.0 Hours) "
     );
     assert_eq!(SEPARATOR.len(), 115);
-    let text = degree_format::text(&plan, degree_format::now_unix(), false);
+    let text = degree_format::text(&plan, degree_format::now_unix());
     assert!(!text.contains("StudentID"));
     assert!(text.contains("Degree Audit Plan Name:\tNew Plan"));
     assert!(text.contains("Program:\t\tCS-B-CSCI-BSCS"));
 }
 
 #[test]
+fn student_headers_stay_out_of_imports_and_exports() {
+    let mut plan = degree_format::parse(
+        "Degree Audit Plan Name: Example\nStudent: NAME_SENTINEL\nStudent ID: ID_SENTINEL",
+        None,
+    )
+    .unwrap()
+    .plan;
+    assert_eq!(plan.student_name, None);
+    assert_eq!(plan.student_id, None);
+    // An older local plan can still have both fields.
+    plan.student_name = Some("NAME_SENTINEL".into());
+    plan.student_id = Some("ID_SENTINEL".into());
+    let pdf = degree_format::pdf(&plan, 0);
+    for text in [degree_format::text(&plan, 0), degree_format::pdf_text(&pdf)] {
+        assert!(!text.contains("SENTINEL"));
+    }
+}
+
+#[test]
 fn pdfRoundTrip() {
     let original = degree_format::parse(SAMPLE_EXPORT, None).unwrap().plan;
-    let pdf = degree_format::pdf(&original, degree_format::now_unix(), true);
+    let pdf = degree_format::pdf(&original, degree_format::now_unix());
     let text = degree_format::pdf_text(&pdf);
     let parsed = degree_format::parse(&text, None).unwrap().plan;
     assert_eq!(parsed.name, original.name);
@@ -3667,7 +3688,7 @@ fn longPlansSpanPages() {
             )
         })
         .collect();
-    let pdf = degree_format::pdf(&plan, degree_format::now_unix(), false);
+    let pdf = degree_format::pdf(&plan, degree_format::now_unix());
     let parsed = degree_format::parse(&degree_format::pdf_text(&pdf), None)
         .unwrap()
         .plan;

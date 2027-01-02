@@ -626,6 +626,7 @@ fn live_sections_update_open_seat_search_and_schedule_inputs() {
         course_number: "2500".into(),
         subject: "CS".into(),
         seats_available: Some(3),
+        wait_capacity: Some(2),
         wait_available: Some(2),
         meetings_faculty: Some(vec![BannerMeetingFaculty {
             faculty: Some(vec![BannerFaculty {

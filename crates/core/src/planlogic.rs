@@ -961,7 +961,8 @@ pub fn set_chosen_credits(data: &mut UserData, edit: CreditEdit, credits: f64) {
 /// Fills a missing variable-credit choice with the default, and clamps a saved
 /// choice into a new range. A chosen value is not replaced with the default.
 /// Fixed-credit rows are left as they were saved.
-pub fn clamp_saved_credits(data: &mut UserData, courses: &[Course]) {
+/// Only schedules for the loaded catalog can use its credit range.
+pub fn clamp_saved_credits(data: &mut UserData, term: &str, courses: &[Course]) {
     let find = |key: &CourseKey| courses.iter().find(|course| course.key() == *key);
     for plan in &mut data.degree_plans {
         let rows = plan.completed.iter_mut().chain(
@@ -977,7 +978,7 @@ pub fn clamp_saved_credits(data: &mut UserData, courses: &[Course]) {
             }
         }
     }
-    for schedule in &mut data.plans {
+    for schedule in data.plans.iter_mut().filter(|plan| plan.term_code == term) {
         for row in &mut schedule.courses {
             let Some(listed) = find(&row.key) else {
                 continue;

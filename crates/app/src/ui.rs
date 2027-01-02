@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use termorganize_core::banner::{self, BannerClient};
 use termorganize_core::course_info::CourseInfo;
@@ -46,7 +47,7 @@ const AREAS: &[(&str, &str)] = &[
 ];
 
 struct State {
-    index: CatalogIndex,
+    index: Arc<CatalogIndex>,
     data: UserData,
     area: i32,
     query: String,
@@ -71,10 +72,26 @@ struct State {
     term_labels: Vec<String>,
     /// Unordered pair ids the student turned down, newest last. Same store as the Mac prompt.
     dismissed_pairs: Vec<String>,
-    /// Watch items whose last Banner response did not include the CRN.
-    missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    /// `data` before the edit being saved. A failed save goes back to it.
+    settled: UserData,
+    /// Why `user.json` cannot be edited. The window is read-only while this is set.
+    load_error: Option<String>,
+    /// Tells the window that a save failed and its edit was undone.
+    on_save_error: Option<SaveErrorHook>,
+    /// Set while the sync folder holds a copy that must not be overwritten.
+    folder_pause: Option<FolderPause>,
+    /// Tells the window that folder sync was paused or resumed.
+    on_folder_pause: Option<Rc<dyn Fn()>>,
+}
+
+type SaveErrorHook = Rc<dyn Fn(String)>;
+
+/// The sync folder whose `user.json` failed the strict check, and the reason.
+struct FolderPause {
+    folder: String,
+    error: String,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -103,6 +120,10 @@ struct Shell {
     state: Rc<RefCell<State>>,
     content: gtk::Box,
     toast: adw::ToastOverlay,
+    /// Shown while `user.json` needs repair.
+    recovery: adw::Banner,
+    /// Shown while folder sync is paused.
+    folder_paused: adw::Banner,
     window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
     title: adw::WindowTitle,
@@ -126,8 +147,8 @@ struct Shell {
     lookup_queue: course_page::LookupQueue<gap::LookupJob>,
 }
 
-pub(crate) fn course_window_name(key: &CourseKey) -> String {
-    format!("course-{}-{}", key.subject, key.number)
+pub(crate) fn course_window_name(term: &str, key: &CourseKey) -> String {
+    format!("course-{term}-{}-{}", key.subject, key.number)
 }
 
 pub fn run(open: Option<String>, smoke: bool) {
@@ -206,49 +227,14 @@ fn install_actions(app: &adw::Application) {
     app.set_menubar(Some(&menu));
 }
 
-fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
-    let Some(index) = load_index() else {
-        let window = adw::ApplicationWindow::builder()
-            .application(app)
-            .title("Term Organize")
-            .default_width(520)
-            .default_height(240)
-            .build();
-        let label = gtk::Label::new(Some("No catalog snapshot found. Set TERMORGANIZE_DATA to a directory that contains catalog/term-*.catalog, or run Term Organize from the repository."));
-        label.set_wrap(true);
-        label.set_margin_top(24);
-        label.set_margin_bottom(24);
-        label.set_margin_start(24);
-        label.set_margin_end(24);
-        window.set_content(Some(&label));
-        window.present();
-        return;
-    };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
-    if data.preferences.selected_term_code.is_none() {
-        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
-    }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    pull_folder(&mut data);
-    let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    apply_scheme(&data.preferences);
-    let term_name = index.catalog.term.name();
-    let state = Rc::new(RefCell::new(State {
-        index,
+fn initial_state(index: CatalogIndex, data: UserData, stamp: store::FileStamp) -> State {
+    State {
+        index: Arc::new(index),
+        settled: data.clone(),
+        load_error: None,
+        on_save_error: None,
+        folder_pause: None,
+        on_folder_pause: None,
         data,
         area: 0,
         query: String::new(),
@@ -271,10 +257,76 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         course_notes: HashMap::new(),
         term_codes: vec![],
         term_labels: vec![],
-        dismissed_pairs: gap::load_dismissed(),
-        missing_watch: HashSet::new(),
+        dismissed_pairs: Vec::new(),
         stamp,
-    }));
+    }
+}
+
+/// Launch upkeep: remember the term, clamp saved credits, and pull the sync folder.
+fn prepare_data(
+    data: &mut UserData,
+    stamp: &mut store::FileStamp,
+    index: &CatalogIndex,
+) -> Option<FolderPause> {
+    if data.preferences.selected_term_code.is_none() {
+        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
+    }
+    let loaded = data.clone();
+    planlogic::clamp_saved_credits(data, &index.catalog.term.code, &index.catalog.courses);
+    if *data != loaded {
+        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), data, stamp) {
+            *data = saved;
+            *stamp = next;
+        }
+    }
+    let pause = pull_folder(data);
+    let before = serde_json::to_string(data).unwrap_or_default();
+    planlogic::clamp_saved_credits(data, &index.catalog.term.code, &index.catalog.courses);
+    if serde_json::to_string(data).unwrap_or_default() != before {
+        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), data, stamp) {
+            *data = saved;
+            *stamp = next;
+        }
+    }
+    pause
+}
+
+fn present(
+    app: &adw::Application,
+    open: Option<String>,
+    smoke: bool,
+) -> Option<Rc<RefCell<Shell>>> {
+    let Some(index) = load_index() else {
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Term Organize")
+            .default_width(520)
+            .default_height(240)
+            .build();
+        let label = gtk::Label::new(Some("No catalog snapshot found. Set TERMORGANIZE_DATA to a directory that contains catalog/term-*.catalog, or run Term Organize from the repository."));
+        label.set_wrap(true);
+        label.set_margin_top(24);
+        label.set_margin_bottom(24);
+        label.set_margin_start(24);
+        label.set_margin_end(24);
+        window.set_content(Some(&label));
+        window.present();
+        return None;
+    };
+    let (mut data, mut stamp, load_error) = store::load_readable(&store::data_dir());
+    // Startup upkeep edits the file. Leave a damaged one alone until it is repaired.
+    let folder_pause = if load_error.is_none() {
+        prepare_data(&mut data, &mut stamp, &index)
+    } else {
+        None
+    };
+    apply_scheme(&data.preferences);
+    let term_name = index.catalog.term.name();
+    let mut state = initial_state(index, data, stamp);
+    state.load_error = load_error;
+    state.folder_pause = folder_pause;
+    state.dismissed_pairs = gap::load_dismissed();
+    let state = Rc::new(RefCell::new(state));
     load_saved_requirements(&state);
 
     let sidebar = gtk::ListBox::new();
@@ -331,7 +383,15 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
+    let recovery = adw::Banner::new("");
+    recovery.set_widget_name("recovery");
+    recovery.set_button_label(Some("Reload"));
     column.append(&header);
+    column.append(&recovery);
+    let folder_paused = adw::Banner::new("");
+    folder_paused.set_widget_name("folder-paused");
+    folder_paused.set_button_label(Some("Resolve"));
+    column.append(&folder_paused);
     column.append(&split);
     toast.set_child(Some(&column));
 
@@ -351,6 +411,8 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         state,
         content,
         toast: toast.clone(),
+        recovery: recovery.clone(),
+        folder_paused: folder_paused.clone(),
         window: window.clone(),
         split: split.clone(),
         title,
@@ -366,6 +428,16 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
     }));
+    install_save_error_hook(&shell);
+    recovery.connect_button_clicked({
+        let shell = shell.clone();
+        move |_| apply_external_file(&shell)
+    });
+    install_folder_pause_hook(&shell);
+    folder_paused.connect_button_clicked({
+        let shell = shell.clone();
+        move |_| resolve_folder_pause(&shell)
+    });
     gap::install_css();
     gap::install_term_menu(&shell, smoke);
 
@@ -419,14 +491,12 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             apply_link(&shell, link);
         }
     }
-    if !shell
-        .borrow()
-        .state
-        .borrow()
-        .data
-        .preferences
-        .has_completed_onboarding
-    {
+    let greeted = {
+        let shell_ref = shell.borrow();
+        let state = shell_ref.state.borrow();
+        state.load_error.is_some() || state.data.preferences.has_completed_onboarding
+    };
+    if !greeted {
         greet(&shell);
     }
     install_drop(&shell);
@@ -468,6 +538,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
             }
         });
     }
+    Some(shell)
 }
 
 fn fill(widget: &impl IsA<gtk::Widget>) {
@@ -575,6 +646,7 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
             shell_ref.split.shows_content(),
         )
     };
+    sync_recovery(&shell.borrow());
     let page = build_page(shell);
     fill(&page);
     let shell_ref = shell.borrow();
@@ -965,7 +1037,10 @@ fn search_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
                 preview.remove(&child);
             }
             match key {
-                Some(key) => preview.append(&course_page(&shell, &key, true)),
+                Some(key) => {
+                    let index = shell.borrow().state.borrow().index.clone();
+                    preview.append(&course_page(&shell, &index, &key, true));
+                }
                 None => preview.append(&dim_label("Select a course.")),
             }
         }
@@ -1119,10 +1194,19 @@ fn course_list(
             } else {
                 entries.push(menu_action("Save", {
                     let shell = shell.clone();
+                    let term = shell
+                        .borrow()
+                        .state
+                        .borrow()
+                        .index
+                        .catalog
+                        .term
+                        .code
+                        .clone();
                     let row = row_menu.clone();
                     move || {
                         if let Some(key) = CourseKey::parse(&row.widget_name()) {
-                            save_course(&shell, &key);
+                            save_course(&shell, &term, &key);
                         }
                     }
                 }));
@@ -1267,41 +1351,56 @@ fn track_list_selection<T: Clone + 'static>(
     emit();
 }
 
-fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gtk::Widget {
-    let (course, sections) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.course(key).cloned(),
-            state.index.sections_for(key),
-        )
+fn course_page(
+    shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
+    key: &CourseKey,
+    preview: bool,
+) -> gtk::Widget {
+    let Some(course) = index.course(key) else {
+        return gap::missing_course_page(shell, index, key, preview);
     };
-    let Some(course) = course else {
-        return gap::missing_course_page(shell, key, preview);
-    };
+    if !preview {
+        gap::request_course(shell, index, key, false);
+    }
+    listed_course_page(shell, index, course, preview)
+}
+
+fn listed_course_page(
+    shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
+    course: &Course,
+    preview: bool,
+) -> gtk::Widget {
+    let term = index.catalog.term.code.as_str();
+    let sections = index
+        .sections_by_course
+        .get(&course.key())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     root.set_margin_top(18);
     root.set_margin_start(18);
     root.set_margin_end(18);
     root.set_margin_bottom(8);
     let bar = wrapping_box();
-    let save = gtk::Button::with_label("Save");
-    save.connect_clicked({
-        let shell = shell.clone();
-        let key = key.clone();
-        move |_| save_course(&shell, &key)
-    });
+    let save = save_course_button(shell, term, &course.key());
     let refresh_sections = gtk::Button::with_label("Refresh sections");
     refresh_sections.connect_clicked({
         let shell = shell.clone();
-        let key = key.clone();
-        move |_| gap::load_live_course(&shell, &key, true)
+        let key = course.key();
+        let term = term.to_owned();
+        move |_| gap::load_live_course(&shell, &term, &key)
     });
     let add = gtk::Button::with_label("Add to schedule");
+    add.set_widget_name("add-to-schedule");
     add.connect_clicked({
         let shell = shell.clone();
-        let key = key.clone();
-        move |_| add_course_to_plan(&shell, &key)
+        let term = term.to_owned();
+        let course = course.clone();
+        move |_| {
+            add_listed_course(&shell, &term, &course, None);
+        }
     });
     bar.append(&save);
     bar.append(&add);
@@ -1334,11 +1433,11 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     }
     if let Some(prereq) = &course.prereqs {
         root.append(&heading_label("Prerequisites"));
-        root.append(&gap::requisite_block(shell, prereq, "Prerequisites"));
+        root.append(&gap::requisite_block(shell, index, prereq, "Prerequisites"));
     }
     if let Some(coreq) = &course.coreqs {
         root.append(&heading_label("Corequisites"));
-        root.append(&gap::requisite_block(shell, coreq, "Corequisites"));
+        root.append(&gap::requisite_block(shell, index, coreq, "Corequisites"));
     }
     if !course.postreqs.is_empty() {
         root.append(&heading_label("Leads to"));
@@ -1363,15 +1462,13 @@ fn course_page(shell: &Rc<RefCell<Shell>>, key: &CourseKey, preview: bool) -> gt
     let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
     page.set_vexpand(true);
     page.append(&header);
-    page.append(&section_list(shell, &course.title, &sections));
-    if !preview {
-        gap::load_live_course(shell, key, false);
-    }
+    page.append(&section_list(shell, term, &course.title, sections));
     page.upcast()
 }
 
 #[derive(Clone)]
 struct SectionLine {
+    term: String,
     section: CourseSection,
     seats: String,
     style: Option<&'static str>,
@@ -1381,6 +1478,7 @@ struct SectionLine {
 /// Sections under a course. Selection and arrow keys stay inside this list.
 fn section_list(
     shell: &Rc<RefCell<Shell>>,
+    term: &str,
     course_title: &str,
     sections: &[CourseSection],
 ) -> gtk::Widget {
@@ -1395,6 +1493,7 @@ fn section_list(
         .map(|section| {
             let (seats, style) = seat_display(section);
             SectionLine {
+                term: term.to_owned(),
                 seats,
                 style,
                 summary: format!(
@@ -1472,7 +1571,7 @@ fn section_list(
                         move || {
                             let crn = row.widget_name().to_string();
                             if let Some(line) = by_crn.get(&crn) {
-                                watch_section(&shell, &line.section, &course_title);
+                                watch_section(&shell, &line.term, &line.section, &course_title);
                             }
                         }
                     }),
@@ -1636,10 +1735,12 @@ fn fill_section_details(
     let shell_copy = shell.clone();
     copy.connect_clicked(move |_| copy_text(&shell_copy, &crn, "CRN copied"));
     let watch = gtk::Button::with_label("Watch");
+    watch.set_widget_name("watch-section");
     let shell_watch = shell.clone();
+    let term = line.term.clone();
     let section = line.section.clone();
     let course_title = course_title.to_string();
-    watch.connect_clicked(move |_| watch_section(&shell_watch, &section, &course_title));
+    watch.connect_clicked(move |_| watch_section(&shell_watch, &term, &section, &course_title));
     buttons.append(&copy);
     buttons.append(&watch);
     host.append(&buttons);
@@ -2486,17 +2587,7 @@ fn schedule_snapshot(shell: &Rc<RefCell<Shell>>) -> ScheduleSnap {
         .filter(|p| p.term_code == term)
         .map(|p| (p.id, p.name.clone(), p.courses.len(), p.is_primary))
         .collect::<Vec<_>>();
-    let plan = state
-        .plan
-        .and_then(|id| state.data.plans.iter().find(|p| p.id == id).cloned())
-        .or_else(|| {
-            state
-                .data
-                .plans
-                .iter()
-                .find(|p| p.term_code == term)
-                .cloned()
-        });
+    let plan = plan_for_term(&state, &term).cloned();
     let courses = plan
         .as_ref()
         .map(|p| {
@@ -2615,19 +2706,20 @@ fn active_degree_id(state: &State) -> Option<Uuid> {
     shown_degree_plan_id(state.degree, &state.data.degree_plans)
 }
 
+fn plan_for_term<'a>(state: &'a State, term: &str) -> Option<&'a SchedulePlan> {
+    let mut plans = state
+        .data
+        .plans
+        .iter()
+        .filter(|plan| plan.term_code == term);
+    plans
+        .clone()
+        .find(|plan| Some(plan.id) == state.plan)
+        .or_else(|| plans.next())
+}
+
 fn current_plan_id(state: &State) -> Option<Uuid> {
-    let term = &state.index.catalog.term.code;
-    state
-        .plan
-        .filter(|id| state.data.plans.iter().any(|p| p.id == *id))
-        .or_else(|| {
-            state
-                .data
-                .plans
-                .iter()
-                .find(|p| &p.term_code == term)
-                .map(|p| p.id)
-        })
+    plan_for_term(state, &state.index.catalog.term.code).map(|plan| plan.id)
 }
 
 fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
@@ -2930,26 +3022,8 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
 }
 
 fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
-    let rows = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        let now = now_secs();
-        state
-            .data
-            .watchlist
-            .iter()
-            .map(|w| {
-                let missing = state.missing_watch.contains(&w.id());
-                (
-                    w.crn.clone(),
-                    w.course_key.clone(),
-                    format!("{} · {}", w.course_key, w.course_title),
-                    watchlist::row_line(w, missing, now),
-                    w.notify_on_waitlist,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
+    let watched = Rc::new(shell.borrow().state.borrow().data.watchlist.clone());
+    let now = now_secs();
     let root = page_column("Watchlist", "Seat alerts run while Term Organize is open, and termorganize --seat-watch can run from a timer.");
     let check = gtk::Button::with_label("Check seats");
     check.add_css_class("suggested-action");
@@ -2959,7 +3033,7 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         move |_| check_seats(&shell)
     });
     root.append(&check);
-    if rows.is_empty() {
+    if watched.is_empty() {
         let status = adw::StatusPage::new();
         status.set_icon_name(Some("alarm-symbolic"));
         status.set_title("No sections watched");
@@ -2972,12 +3046,9 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
     list.add_css_class("boxed-list");
     list.set_selection_mode(gtk::SelectionMode::Single);
     list.set_activate_on_single_click(false);
-    let watched: Rc<Vec<(String, CourseKey)>> = Rc::new(
-        rows.iter()
-            .map(|(crn, key, _, _, _)| (crn.clone(), key.clone()))
-            .collect(),
-    );
-    for (crn, key, title, seats, wait) in rows {
+    for watch in watched.iter() {
+        let id = watch.id();
+        let seats = watchlist::row_line(watch, now);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.set_margin_top(8);
         row.set_margin_bottom(8);
@@ -2987,21 +3058,35 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         text.set_hexpand(true);
         text.append(
             &gtk::Label::builder()
-                .label(format!("CRN {crn} · {title}"))
+                .label(format!(
+                    "{} · CRN {} · {} · {}",
+                    watch.term_code, watch.crn, watch.course_key, watch.course_title
+                ))
+                .ellipsize(gtk::pango::EllipsizeMode::End)
                 .xalign(0.0)
                 .build(),
         );
         text.append(&dim_label(&seats));
         row.append(&text);
+        let section = format!(
+            "{}, term {}, CRN {}",
+            watch.course_key, watch.term_code, watch.crn
+        );
         let toggle = gtk::CheckButton::with_label("Waitlist");
-        toggle.set_active(wait);
+        toggle.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Waitlist, {section}"
+        ))]);
+        toggle.set_active(watch.notify_on_waitlist);
         let shell_t = shell.clone();
-        let crn_t = crn.clone();
-        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &crn_t, b.is_active()));
+        let toggle_id = id.clone();
+        toggle.connect_toggled(move |b| set_waitlist(&shell_t, &toggle_id, b.is_active()));
         let remove = gtk::Button::with_label("Remove");
+        remove.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Remove, {section}"
+        ))]);
         let shell_r = shell.clone();
-        let crn_r = crn.clone();
-        remove.connect_clicked(move |_| remove_watch(&shell_r, &crn_r));
+        let remove_id = id.clone();
+        remove.connect_clicked(move |_| remove_watch(&shell_r, &remove_id));
         row.append(&toggle);
         row.append(&remove);
         let item = gtk::ListBoxRow::new();
@@ -3011,17 +3096,17 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             vec![
                 menu_action("Open", {
                     let shell = shell.clone();
-                    let key = key.clone();
-                    move || gap::open_course_window(&shell, &key)
+                    let watch = watch.clone();
+                    move || open_watch(&shell, &watch)
                 }),
                 menu_action("Copy CRN", {
                     let shell = shell.clone();
-                    let crn = crn.clone();
+                    let crn = watch.crn.clone();
                     move || copy_text(&shell, &crn, "CRN copied")
                 }),
                 menu_action("Remove", {
                     let shell = shell.clone();
-                    move || remove_watch(&shell, &crn)
+                    move || remove_watch(&shell, &id)
                 }),
             ],
         );
@@ -3031,16 +3116,16 @@ fn watch_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
         let shell = shell.clone();
         let watched = watched.clone();
         move |_, row| {
-            if let Some((_, key)) = watched.get(row.index() as usize) {
-                gap::open_course_window(&shell, key);
+            if let Some(watch) = watched.get(row.index() as usize) {
+                open_watch(&shell, watch);
             }
         }
     });
     attach_delete_key(&list, {
         let shell = shell.clone();
         Rc::new(move |index| {
-            if let Some((crn, _)) = watched.get(index as usize) {
-                remove_watch(&shell, crn);
+            if let Some(watch) = watched.get(index as usize) {
+                remove_watch(&shell, &watch.id());
             }
         })
     });
@@ -3526,7 +3611,7 @@ fn attach_schedule_drop(widget: &impl IsA<gtk::Widget>, shell: &Rc<RefCell<Shell
 }
 
 fn new_schedule(shell: &Rc<RefCell<Shell>>) {
-    let id = {
+    {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
         let term = state.index.catalog.term.code.clone();
@@ -3556,10 +3641,10 @@ fn new_schedule(shell: &Rc<RefCell<Shell>>) {
         state.plan = Some(id);
         state.area = 5;
         state.generated.clear();
-        persist(&mut state);
-        id
-    };
-    let _ = id;
+        if !persist(&mut state) {
+            return;
+        }
+    }
     select_area(shell, 5);
     toast(shell, "New schedule");
 }
@@ -3588,77 +3673,110 @@ fn add_course_to_plan(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     add_pinned_course(shell, key, None);
 }
 
-fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) {
-    let known = shell.borrow().state.borrow().index.course(key).is_some();
-    let chosen_credits = shell
-        .borrow()
-        .state
-        .borrow()
-        .index
-        .course(key)
-        .and_then(|course| {
-            course
-                .is_variable_credit()
-                .then_some(course.default_credits())
-        });
-    if !known {
+/// False when the change could not be saved.
+fn add_pinned_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, crn: Option<&str>) -> bool {
+    let (term, course) = {
+        let shell_ref = shell.borrow();
+        let state = shell_ref.state.borrow();
+        (
+            state.index.catalog.term.code.clone(),
+            state.index.course(key).cloned(),
+        )
+    };
+    let Some(course) = course else {
         toast(shell, "That course isn’t in this term");
-        return;
+        return true;
+    };
+    add_listed_course(shell, &term, &course, crn)
+}
+
+fn add_listed_course(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    course: &Course,
+    crn: Option<&str>,
+) -> bool {
+    let message = insert_course(&mut shell.borrow().state.borrow_mut(), term, course, crn);
+    if let Some(message) = &message {
+        toast(shell, message);
     }
+    message.is_some()
+}
+
+/// Add the course to the term's plan and save. Returns what happened, or `None`
+/// when the save failed and nothing was added.
+fn insert_course(
+    state: &mut State,
+    term: &str,
+    course: &Course,
+    crn: Option<&str>,
+) -> Option<String> {
+    let key = course.key();
+    let chosen_credits = course
+        .is_variable_credit()
+        .then_some(course.default_credits());
+    let mut already_in = None;
+    let id = if let Some(plan) = plan_for_term(state, term) {
+        plan.id
+    } else {
+        let plan = SchedulePlan {
+            id: Uuid::new_v4(),
+            name: "My schedule".into(),
+            term_code: term.into(),
+            courses: vec![],
+            selected_crns: vec![],
+            filters: ScheduleFilters::default(),
+            preferences: None,
+            favorite_combinations: vec![],
+            is_primary: true,
+            created_at: now_secs(),
+            updated_at: now_secs(),
+        };
+        state.data.add_schedule(plan)
+    };
+    if let Some(plan) = state
+        .data
+        .plans
+        .iter_mut()
+        .find(|p| p.id == id && p.term_code == term)
     {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
-        if current_plan_id(&state).is_none() {
-            let plan = SchedulePlan {
-                id: Uuid::new_v4(),
-                name: "My schedule".into(),
-                term_code: term,
-                courses: vec![],
-                selected_crns: vec![],
-                filters: ScheduleFilters::default(),
-                preferences: None,
-                favorite_combinations: vec![],
-                is_primary: true,
-                created_at: now_secs(),
-                updated_at: now_secs(),
-            };
-            let id = state.data.add_schedule(plan);
-            state.plan = Some(id);
-        }
-        let id = current_plan_id(&state).unwrap();
-        if let Some(plan) = state.data.plans.iter_mut().find(|p| p.id == id) {
-            let existing = plan
-                .courses
-                .iter()
-                .filter(|course| &course.key == key)
-                .map(|course| course.pinned_crn.as_deref())
-                .collect::<Vec<_>>();
-            if planlogic::repeated_course_allowed(existing, crn) {
-                let color = plan.next_color_index();
-                let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
-                plan.courses.push(PlanCourse {
-                    id: uuid::Uuid::new_v4(),
-                    key: key.clone(),
-                    is_required: true,
-                    excluded_crns: HashSet::new(),
-                    color_index: color,
-                    pinned_crn: pin.clone(),
-                    degree_row_id: None,
-                    credits: chosen_credits,
-                });
-                if let Some(pin) = pin {
-                    if !plan.selected_crns.iter().any(|item| item == &pin) {
-                        plan.selected_crns.push(pin);
-                    }
+        let existing = plan
+            .courses
+            .iter()
+            .filter(|course| course.key == key)
+            .map(|course| course.pinned_crn.as_deref())
+            .collect::<Vec<_>>();
+        if planlogic::repeated_course_allowed(existing, crn) {
+            let color = plan.next_color_index();
+            let pin = planlogic::chosen_crn(crn).map(|text| text.to_string());
+            plan.courses.push(PlanCourse {
+                id: uuid::Uuid::new_v4(),
+                key: key.clone(),
+                is_required: true,
+                excluded_crns: HashSet::new(),
+                color_index: color,
+                pinned_crn: pin.clone(),
+                degree_row_id: None,
+                credits: chosen_credits,
+            });
+            if let Some(pin) = pin {
+                if !plan.selected_crns.iter().any(|item| item == &pin) {
+                    plan.selected_crns.push(pin);
                 }
-                plan.updated_at = now_secs();
             }
+            plan.updated_at = now_secs();
+        } else {
+            already_in = Some(plan.name.clone());
         }
-        state.generated.clear();
-        persist(&mut state);
     }
-    toast(shell, &format!("Added {key}"));
+    if state.index.catalog.term.code == term {
+        state.plan = Some(id);
+        state.generated.clear();
+    }
+    if let Some(plan) = already_in {
+        return Some(format!("{key} is already in {plan} for term {term}"));
+    }
+    persist(state).then(|| format!("Added {key} to term {term}"))
 }
 
 fn remove_plan_course(shell: &Rc<RefCell<Shell>>, plan_id: Uuid, row_id: Uuid) {
@@ -3822,7 +3940,9 @@ fn apply_nl(shell: &Rc<RefCell<Shell>>, text: &str) {
                         note = prefs.summary_parts().join(" · ");
                         plan.preferences = Some(prefs);
                         plan.updated_at = now_secs();
-                        persist(&mut state);
+                        if !persist(&mut state) {
+                            return;
+                        }
                     }
                 } else {
                     note = "Make a schedule first".into();
@@ -3927,9 +4047,8 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let Some(plan) = state.data.degree_plans.iter().find(|p| p.id == id) else {
             return;
         };
-        let include = state.data.preferences.include_student_in_export;
         (
-            degree_format::pdf(plan, degree_format::now_unix(), include),
+            degree_format::pdf(plan, degree_format::now_unix()),
             format!("{}.pdf", plan.name),
         )
     };
@@ -3940,10 +4059,7 @@ fn export_user(shell: &Rc<RefCell<Shell>>) {
     let text = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        store::export_json(
-            &state.data,
-            state.data.preferences.include_student_in_export,
-        )
+        store::export_json(&state.data)
     };
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
@@ -4010,7 +4126,9 @@ fn add_degree_course(shell: &Rc<RefCell<Shell>>, text: &str) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
         repeat
     };
     if let Some(message) = repeat {
@@ -4077,7 +4195,9 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
                 .courses
                 .push(DegreePlanCourse::catalog(key, title, credits));
         }
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
         n
     };
     toast(
@@ -4111,7 +4231,9 @@ fn autofill_schedule(shell: &Rc<RefCell<Shell>>) {
     }
     for (offset, key) in keys.0.iter().enumerate() {
         let crn = keys.1.get(offset).and_then(|crn| crn.as_deref());
-        add_pinned_course(shell, key, crn);
+        if !add_pinned_course(shell, key, crn) {
+            break;
+        }
     }
     refresh(shell);
 }
@@ -4128,13 +4250,25 @@ fn load_requirements(shell: &Rc<RefCell<Shell>>) {
         return;
     };
     shell.borrow().state.borrow_mut().degree = Some(id);
+    let url = match banner::requirements_url(&path) {
+        Ok(url) => url,
+        Err(refusal) => {
+            // Nothing was requested, so this is not a connection failure.
+            let (first, rest) = refusal.split_at(1);
+            toast(
+                shell,
+                &format!(
+                    "{}{rest}. Open a saved HTML file instead.",
+                    first.to_uppercase()
+                ),
+            );
+            return;
+        }
+    };
     toast(shell, "Loading the catalog page…");
     let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
-        let client = BannerClient {
-            base: "https://catalog.northeastern.edu".into(),
-        };
-        let _ = tx.send(client.get(&path));
+        let _ = tx.send(BannerClient::default().get(&url));
     });
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
@@ -4199,7 +4333,9 @@ fn import_degree(shell: &Rc<RefCell<Shell>>) {
                 let id = state.data.add_degree_plan(plan);
                 state.degree = Some(id);
                 state.area = 6;
-                persist(&mut state);
+                if !persist(&mut state) {
+                    return;
+                }
                 drop(state);
                 drop(shell_ref);
                 select_area(&shell, 6);
@@ -4219,17 +4355,27 @@ fn import_pdf(path: &std::path::Path) -> Result<DegreePlan, String> {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let name = path.file_name().and_then(|s| s.to_str());
-    degree_format::parse(&text, name)
+    degree_format::parse(&text, None)
         .map(|r| r.plan)
         .map_err(|e| e.to_string())
 }
 
-fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+fn save_course_button(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) -> gtk::Button {
+    let save = gtk::Button::with_label("Save");
+    save.set_widget_name("save-course");
+    save.connect_clicked({
+        let shell = shell.clone();
+        let term = term.to_owned();
+        let key = key.clone();
+        move |_| save_course(&shell, &term, &key)
+    });
+    save
+}
+
+fn save_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
         if !state
             .data
             .saved
@@ -4237,20 +4383,24 @@ fn save_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             .any(|s| s.term_code == term && s.key == *key)
         {
             state.data.saved.push(SavedCourse {
-                term_code: term,
+                term_code: term.into(),
                 key: key.clone(),
                 saved_at: now_secs(),
             });
-            persist(&mut state);
+            if !persist(&mut state) {
+                return;
+            }
         }
     }
     toast(shell, "Saved");
 }
 
-fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+fn remember_recent(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
     let shell = shell.borrow();
     let mut state = shell.state.borrow_mut();
-    let term = state.index.catalog.term.code.clone();
+    if state.load_error.is_some() {
+        return;
+    }
     state
         .data
         .recents
@@ -4258,7 +4408,7 @@ fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     state.data.recents.insert(
         0,
         RecentCourse {
-            term_code: term,
+            term_code: term.into(),
             key: key.clone(),
             viewed_at: now_secs(),
         },
@@ -4267,16 +4417,29 @@ fn remember_recent(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
     persist(&mut state);
 }
 
-fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &str) {
+fn open_watch(shell: &Rc<RefCell<Shell>>, watch: &WatchItem) {
+    if shell.borrow().state.borrow().index.catalog.term.code != watch.term_code {
+        let Some(index) = index_for_code(&watch.term_code) else {
+            toast(
+                shell,
+                &format!("Download term {} to open this course.", watch.term_code),
+            );
+            return;
+        };
+        gap::install_index(shell, index);
+    }
+    gap::open_course_window(shell, &watch.course_key);
+}
+
+fn watch_section(shell: &Rc<RefCell<Shell>>, term: &str, section: &CourseSection, title: &str) {
     let already = {
         let shell = shell.borrow();
         let state = shell.state.borrow();
-        let term = &state.index.catalog.term.code;
         state
             .data
             .watchlist
             .iter()
-            .any(|w| &w.term_code == term && w.crn == section.crn)
+            .any(|w| w.term_code == term && w.crn == section.crn)
     };
     if already {
         toast(shell, "Already watched");
@@ -4285,34 +4448,33 @@ fn watch_section(shell: &Rc<RefCell<Shell>>, section: &CourseSection, title: &st
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        let term = state.index.catalog.term.code.clone();
         state.data.watchlist.push(WatchItem {
-            term_code: term,
+            term_code: term.into(),
             course_title: title.into(),
             added_at: now_secs(),
             ..WatchItem::seed(section)
         });
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
     }
     toast(shell, "Watching that section");
 }
 
-fn set_waitlist(shell: &Rc<RefCell<Shell>>, crn: &str, on: bool) {
+fn set_waitlist(shell: &Rc<RefCell<Shell>>, id: &str, on: bool) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        if let Some(item) = state.data.watchlist.iter_mut().find(|w| w.crn == crn) {
-            item.notify_on_waitlist = on;
-        }
+        state.data.set_watch_waitlist(id, on);
         persist(&mut state);
     }
 }
 
-fn remove_watch(shell: &Rc<RefCell<Shell>>, crn: &str) {
+fn remove_watch(shell: &Rc<RefCell<Shell>>, id: &str) {
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data.watchlist.retain(|w| w.crn != crn);
+        state.data.remove_watch(id);
         persist(&mut state);
     }
     refresh(shell);
@@ -4506,29 +4668,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
-    let include = adw::SwitchRow::new();
-    include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
-    include.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .include_student_in_export,
-    );
-    include.connect_active_notify({
-        let shell = shell.clone();
-        move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.include_student_in_export = row.is_active();
-            persist(&mut state);
-        }
-    });
-    data_group.add(&include);
+    data_group.set_description(Some("Folder sync copies your data to a folder you choose. On launch the app reads the folder copy if it is newer. Sync pauses if that copy cannot be read."));
     let sync_on = adw::SwitchRow::new();
     sync_on.set_title("Sync with a folder");
     sync_on.set_active(
@@ -4662,12 +4802,21 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
         let Ok(text) = std::fs::read_to_string(path) else {
             return;
         };
-        let imported = store::import_json(&text);
+        let imported = store::import_folder_json(&text, &shell.borrow().state.borrow().data);
+        let imported = match imported {
+            Ok(data) => data,
+            Err(error) => {
+                toast(&shell, &format!("Could not import data ({error})"));
+                return;
+            }
+        };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
             state.data = imported;
-            persist(&mut state);
+            if !persist(&mut state) {
+                return;
+            }
         }
         refresh(&shell);
         toast(&shell, "Data imported");
@@ -4688,7 +4837,7 @@ fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
         let due = {
             let shell_ref = shell.borrow();
             let state = shell_ref.state.borrow();
-            if !state.data.preferences.auto_refresh_seats {
+            if state.load_error.is_some() || !state.data.preferences.auto_refresh_seats {
                 return glib::ControlFlow::Continue;
             }
             state
@@ -4712,10 +4861,15 @@ fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
 fn check_seats(shell: &Rc<RefCell<Shell>>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static BUSY: AtomicBool = AtomicBool::new(false);
+    // The result could not be saved, so do not ask Banner for it.
+    if shell.borrow().state.borrow().load_error.is_some() {
+        toast(shell, READ_ONLY_NOTICE);
+        return;
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    let (watched, snapshot, terms) = {
+    let (watched, snapshot, term) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let watched = state.data.watchlist.clone();
@@ -4727,84 +4881,61 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
             return;
         }
         let snapshot = state.index.catalog.sections.clone();
-        let mut terms: Vec<String> = watched.iter().map(|item| item.term_code.clone()).collect();
-        terms.sort();
-        terms.dedup();
-        (watched, snapshot, terms)
+        (watched, snapshot, state.index.catalog.term.code.clone())
     };
     toast(shell, "Checking watched sections with Banner…");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let client = BannerClient::default();
-        let mut live = HashMap::new();
-        let mut error = None;
-        for term in &terms {
-            let items: Vec<_> = watched
-                .iter()
-                .filter(|item| &item.term_code == term)
-                .cloned()
-                .collect();
-            let mut keys: Vec<(String, String)> = items
-                .iter()
-                .map(|item| {
-                    (
-                        item.course_key.subject.clone(),
-                        item.course_key.number.clone(),
-                    )
-                })
-                .collect();
-            keys.sort();
-            keys.dedup();
-            let pairs: Vec<(String, CourseKey)> = items
-                .iter()
-                .map(|item| (item.crn.clone(), item.course_key.clone()))
-                .collect();
-            match client.live_seats_for_keys(term, &keys) {
-                Ok(seats) => {
-                    live.insert(
-                        term.clone(),
-                        banner::sections_with_live_seats(&snapshot, &pairs, &seats),
-                    );
-                }
-                Err(message) => error = Some(message),
-            }
-        }
-        let _ = tx.send((live, error));
+        let result = watchlist::fetch(&watched, &term, &snapshot, |term, keys| {
+            client.live_seats_for_keys(term, keys)
+        });
+        let _ = tx.send((watched, result));
     });
     let shell = shell.clone();
     glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
-        Ok((live, error)) => {
+        Ok((watched, result)) => {
             BUSY.store(false, Ordering::SeqCst);
-            if live.is_empty() {
+            let message = result.errors.join(", ");
+            if result.live.is_empty() {
                 toast(
                     &shell,
-                    &format!(
-                        "Banner unreachable ({}). Showing the last check.",
-                        error.unwrap_or_else(|| "no response".into())
-                    ),
+                    &format!("Seat check failed for {message}. Showing the last check."),
                 );
                 return glib::ControlFlow::Break;
             }
-            let alerts = {
+            let saved = {
                 let shell_ref = shell.borrow();
                 let mut state = shell_ref.state.borrow_mut();
-                let report = watchlist::compare(&state.data.watchlist, &live, now_secs());
-                state.missing_watch = report.missing_ids.iter().cloned().collect();
-                state.data.watchlist = report.items;
-                persist(&mut state);
-                report.alerts
+                commit_seat_check(&store::data_dir(), &mut state, &watched, &result)
             };
-            if let Some(message) = error {
+            let alerts = match saved {
+                Ok(alerts) => alerts,
+                Err(error) => {
+                    toast(
+                        &shell,
+                        &format!(
+                            "Could not save the seat check ({error}). Check seats again to retry."
+                        ),
+                    );
+                    return glib::ControlFlow::Break;
+                }
+            };
+            if !result.errors.is_empty() {
                 toast(
                     &shell,
-                    &format!("Some terms could not be checked ({message})."),
+                    &format!("Some seats could not be checked: {message}."),
                 );
             }
             for alert in alerts {
                 let _ = std::process::Command::new("notify-send")
-                    .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
+                    .args([
+                        "--app-name=Term Organize",
+                        &alert.notification_title(),
+                        &alert.body(),
+                    ])
                     .status();
-                toast(&shell, &alert.title());
+                toast(&shell, &alert.notification_title());
             }
             refresh(&shell);
             glib::ControlFlow::Break
@@ -4840,19 +4971,262 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
     });
 }
 
-fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
-        state.stamp = stamp;
+fn commit_seat_check(
+    dir: &std::path::Path,
+    state: &mut State,
+    watched: &[WatchItem],
+    result: &watchlist::Refresh,
+) -> Result<Vec<watchlist::WatchlistAlert>, String> {
+    let alerts = result.commit(dir, watched, now_secs(), &mut state.data, &mut state.stamp)?;
+    state.settled = state.data.clone();
+    if let Some(alerts) = alerts {
+        state.update_folder();
+        Ok(alerts)
+    } else {
+        Ok(Vec::new())
     }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
+}
+
+impl State {
+    /// Take data that matches the file on disk.
+    fn adopt(&mut self, data: UserData, stamp: store::FileStamp) {
+        self.settled = data.clone();
+        self.data = data;
+        self.stamp = stamp;
+        self.load_error = None;
+    }
+
+    /// Copy the saved data to the sync folder, unless that would replace a copy
+    /// this app could not read. The pause lasts until the user resolves it.
+    fn update_folder(&mut self) {
+        let folder = sync_path(&self.data);
+        let was_paused = self.folder_pause.is_some();
+        if let (Some(pause), Some(folder)) = (&self.folder_pause, &folder) {
+            if pause.folder == *folder {
+                return;
+            }
+        }
+        self.folder_pause = folder.and_then(|folder| {
+            let error = sync_folder(&self.data).err()?;
+            Some(FolderPause { folder, error })
+        });
+        if was_paused || self.folder_pause.is_some() {
+            if let Some(report) = &self.on_folder_pause {
+                report();
+            }
         }
     }
+
+    fn reload_user_file(&mut self, dir: &std::path::Path) -> Result<bool, String> {
+        if self.load_error.is_some() {
+            // Nothing was edited while read-only, so there is nothing to merge.
+            let (data, stamp, error) = store::load_readable(dir);
+            self.adopt(data, stamp);
+            self.load_error = error;
+            return Ok(true);
+        }
+        let Some((data, stamp)) = store::fold_external(dir, &self.data, &self.stamp)? else {
+            return Ok(false);
+        };
+        self.adopt(data, stamp);
+        Ok(true)
+    }
+}
+
+/// Save the edit just made to `state.data`. When that fails, undo the edit and
+/// report it, so the window never keeps a change that is not on disk.
+fn persist(state: &mut State) -> bool {
+    match store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
+        Ok((data, stamp)) => {
+            state.adopt(data, stamp);
+            state.update_folder();
+            true
+        }
+        Err(error) => {
+            state.data = state.settled.clone();
+            if let Some(report) = &state.on_save_error {
+                report(error);
+            }
+            false
+        }
+    }
+}
+
+const READ_ONLY_NOTICE: &str = "Changes are blocked until user.json is repaired.";
+
+fn install_save_error_hook(shell: &Rc<RefCell<Shell>>) {
+    let weak = Rc::downgrade(shell);
+    let hook: SaveErrorHook = Rc::new(move |error| {
+        let weak = weak.clone();
+        // The caller still holds the state, and may be inside a pointer click.
+        glib::timeout_add_local_once(Duration::from_millis(250), move || {
+            let Some(shell) = weak.upgrade() else { return };
+            // Settings rows would keep showing the value that was undone.
+            for window in gtk::Window::list_toplevels() {
+                if let Ok(settings) = window.downcast::<adw::PreferencesWindow>() {
+                    settings.close();
+                }
+            }
+            apply_scheme(&shell.borrow().state.borrow().data.preferences);
+            refresh(&shell);
+            let read_only = shell.borrow().state.borrow().load_error.is_some();
+            if read_only {
+                toast(&shell, READ_ONLY_NOTICE);
+            } else {
+                toast(
+                    &shell,
+                    &format!("Could not save, so the change was undone ({error}). Try again."),
+                );
+            }
+        });
+    });
+    shell.borrow().state.borrow_mut().on_save_error = Some(hook);
+}
+
+/// Show why the window is read-only, or hide the banner once the file is repaired.
+fn sync_recovery(shell: &Shell) {
+    let state = shell.state.borrow();
+    if let Some(error) = &state.load_error {
+        shell.recovery.set_title(&glib::markup_escape_text(&format!(
+            "Read-only: showing the saved records that could be read. {error}. Repair the file, then reload."
+        )));
+    }
+    shell.recovery.set_revealed(state.load_error.is_some());
+    if let Some(pause) = &state.folder_pause {
+        shell
+            .folder_paused
+            .set_title(&glib::markup_escape_text(&format!(
+                "Folder sync is paused. The folder copy was not read: {}. Changes are saved on this computer only.",
+                pause.error
+            )));
+    }
+    shell
+        .folder_paused
+        .set_revealed(state.folder_pause.is_some());
+}
+
+fn install_folder_pause_hook(shell: &Rc<RefCell<Shell>>) {
+    let weak = Rc::downgrade(shell);
+    let hook: Rc<dyn Fn()> = Rc::new(move || {
+        let weak = weak.clone();
+        // The caller still holds the state.
+        glib::idle_add_local_once(move || {
+            if let Some(shell) = weak.upgrade() {
+                sync_recovery(&shell.borrow());
+            }
+        });
+    });
+    shell.borrow().state.borrow_mut().on_folder_pause = Some(hook);
+}
+
+fn resolve_folder_pause(shell: &Rc<RefCell<Shell>>) {
+    let dialog = adw::AlertDialog::new(
+        Some("Folder sync is paused"),
+        Some("Read Folder Copy loads a repaired copy in place of the data on this computer, so changes made on this computer since the pause are lost, apart from the color scheme, seat check interval and folder settings. Replace Folder Copy overwrites the folder copy with the data on this computer, and anything saved only in the folder is lost."),
+    );
+    dialog.add_response("keep", "Keep Paused");
+    dialog.add_response("read", "Read Folder Copy");
+    dialog.add_response("replace", "Replace Folder Copy");
+    for response in ["read", "replace"] {
+        dialog.set_response_appearance(response, adw::ResponseAppearance::Destructive);
+    }
+    dialog.set_default_response(Some("keep"));
+    dialog.set_close_response("keep");
+    let window = shell.borrow().window.clone();
+    let shell = shell.clone();
+    dialog.connect_response(None, move |_, response| match response {
+        "read" => load_paused_folder(&shell),
+        "replace" => replace_paused_folder(&shell),
+        _ => {}
+    });
+    dialog.present(Some(&window));
+}
+
+/// Take the folder copy once it passes the check. Until then sync stays paused.
+fn load_paused_folder(shell: &Rc<RefCell<Shell>>) {
+    let message = {
+        let shell_ref = shell.borrow();
+        let mut state = shell_ref.state.borrow_mut();
+        let state = &mut *state;
+        let Some(pause) = &mut state.folder_pause else {
+            return;
+        };
+        match store::read_folder_copy(std::path::Path::new(&pause.folder), &state.data) {
+            Err(error) => {
+                pause.error = error;
+                "The folder copy still cannot be read"
+            }
+            Ok(copy) => {
+                let found = copy.is_some();
+                if let Some(copy) = copy {
+                    take_folder_copy(&mut state.data, copy);
+                }
+                // A failed save is undone and reported, and sync stays paused.
+                if !persist(state) {
+                    return;
+                }
+                state.folder_pause = None;
+                state.update_folder();
+                if found {
+                    "Folder copy loaded"
+                } else {
+                    "Folder sync resumed"
+                }
+            }
+        }
+    };
+    refresh(shell);
+    toast(shell, message);
+}
+
+/// The user chose to give up the unreadable folder copy.
+fn replace_paused_folder(shell: &Rc<RefCell<Shell>>) {
+    let message = {
+        let shell_ref = shell.borrow();
+        let mut state = shell_ref.state.borrow_mut();
+        let state = &mut *state;
+        let Some(pause) = &state.folder_pause else {
+            return;
+        };
+        if state.load_error.is_some() {
+            READ_ONLY_NOTICE.to_string()
+        } else {
+            match write_folder_copy(std::path::Path::new(&pause.folder), &state.data) {
+                Ok(()) => {
+                    state.folder_pause = None;
+                    "Folder copy replaced".to_string()
+                }
+                Err(error) => format!("Could not replace the folder copy ({error})"),
+            }
+        }
+    };
+    refresh(shell);
+    toast(shell, &message);
+}
+
+/// The folder to sync with, when sync is on.
+fn sync_path(data: &UserData) -> Option<String> {
+    data.preferences
+        .folder_sync_path
+        .clone()
+        .filter(|_| data.preferences.folder_sync_enabled)
+}
+
+/// Write the folder copy. An existing copy that fails the strict check is left
+/// alone and returned as an error.
+fn sync_folder(data: &UserData) -> Result<(), String> {
+    if let Some(folder) = sync_path(data) {
+        let folder = PathBuf::from(folder);
+        store::read_folder_copy(&folder, data)?;
+        let _ = write_folder_copy(&folder, data);
+    }
+    Ok(())
+}
+
+fn write_folder_copy(folder: &std::path::Path, data: &UserData) -> Result<(), String> {
+    std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    std::fs::write(folder.join("user.json"), store::export_json(data))
+        .map_err(|error| error.to_string())
 }
 
 /// Reloads `user.json` when another process writes it. Events are debounced so a
@@ -4918,46 +5292,44 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
             .reload_pane_share
             .set(content_pane_share(&shell_ref.content));
     }
-    let (data, stamp) = {
-        let shell = shell.borrow();
-        let state = shell.state.borrow();
-        (state.data.clone(), state.stamp.clone())
-    };
-    let Ok(Some((data, stamp))) = store::fold_external(&store::data_dir(), &data, &stamp) else {
-        return;
-    };
-    {
-        let shell = shell.borrow();
-        let mut state = shell.state.borrow_mut();
-        state.data = data;
-        state.stamp = stamp;
+    let changed = shell
+        .borrow()
+        .state
+        .borrow_mut()
+        .reload_user_file(&store::data_dir());
+    if matches!(changed, Ok(true)) {
+        refresh(shell);
+    } else {
+        sync_recovery(&shell.borrow());
     }
-    refresh(shell);
 }
 
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
+/// Read the folder copy at launch when it is newer. A copy that fails the check
+/// pauses sync whatever its age, because the next save would replace it.
+fn pull_folder(data: &mut UserData) -> Option<FolderPause> {
+    let folder = sync_path(data)?;
+    let dir = std::path::Path::new(&folder);
+    let copy = match store::read_folder_copy(dir, data) {
+        Ok(copy) => copy?,
+        Err(error) => return Some(FolderPause { folder, error }),
     };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
-        }
+    let modified = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if store::should_pull_folder(
+        modified(&dir.join("user.json")),
+        modified(&store::user_path()),
+    ) {
+        take_folder_copy(data, copy);
     }
+    None
+}
+
+/// The color scheme and seat interval stay with this computer.
+fn take_folder_copy(data: &mut UserData, copy: UserData) {
+    let scheme = data.preferences.color_scheme.clone();
+    let minutes = data.preferences.seat_check_minutes;
+    *data = copy;
+    data.preferences.color_scheme = scheme;
+    data.preferences.seat_check_minutes = minutes;
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
@@ -5412,21 +5784,28 @@ fn update_prefs(shell: &Rc<RefCell<Shell>>, change: impl FnOnce(&mut SchedulePre
     refresh(shell);
 }
 
-fn replace_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    let name = course_window_name(key);
+fn course_window_frame(page: &gtk::Widget) -> adw::Clamp {
+    page.set_vexpand(true);
+    let clamp = adw::Clamp::new();
+    clamp.set_maximum_size(760);
+    clamp.set_tightening_threshold(480);
+    clamp.set_vexpand(true);
+    clamp.set_child(Some(page));
+    clamp
+}
+
+fn replace_course_window(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    key: &CourseKey,
+    build: impl Fn() -> gtk::Widget,
+) {
+    let name = course_window_name(term, key);
     let windows = shell.borrow().windows.borrow().clone();
     for window in windows {
-        if window.widget_name().as_str() != name || !window.is_visible() {
-            continue;
+        if window.widget_name().as_str() == name && window.is_visible() {
+            window.set_content(Some(&course_window_frame(&build())));
         }
-        let page = course_page(shell, key, false);
-        page.set_vexpand(true);
-        let clamp = adw::Clamp::new();
-        clamp.set_maximum_size(760);
-        clamp.set_tightening_threshold(480);
-        clamp.set_vexpand(true);
-        clamp.set_child(Some(&page));
-        window.set_content(Some(&clamp));
     }
 }
 
@@ -5488,7 +5867,9 @@ fn install_drop(shell: &Rc<RefCell<Shell>>) {
                 let id = state.data.add_degree_plan(plan);
                 state.degree = Some(id);
                 state.area = 6;
-                persist(&mut state);
+                if !persist(&mut state) {
+                    return false;
+                }
                 std::mem::drop(state);
                 std::mem::drop(shell_ref);
                 select_area(&dropped, 6);
@@ -5561,11 +5942,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
                 .degree
                 .and_then(|id| state.data.degree_plans.iter().find(|p| p.id == id))
             {
-                lines.push(degree_format::text(
-                    plan,
-                    degree_format::now_unix(),
-                    state.data.preferences.include_student_in_export,
-                ));
+                lines.push(degree_format::text(plan, degree_format::now_unix()));
             }
         }
         _ => {
@@ -5639,6 +6016,385 @@ fn now_secs() -> f64 {
 
 fn background_commandline(command: &[String]) -> glib::Variant {
     glib::Variant::array_from_iter::<String>(command.iter().map(|part| part.to_variant()))
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    pub(super) fn index(term: &str, seats: i32) -> CatalogIndex {
+        CatalogIndex::build(
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "term": {"code":term, "bannerDescription":term},
+                "courses":[{"subject":"CS","number":"3000","title":"Example","detailsLoaded":true}],
+                "sections":[{
+                    "subject":"CS","number":"3000","crn":"1","seatsRemaining":seats,
+                    "instructors":[],"restrictions":[]
+                }],
+                "subjects":[], "attributes":[], "campuses":[]
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn missing_status_is_shared_with_the_timer_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let catalog = index("202710", 2);
+        let mut data = UserData::default();
+        for term in ["202710", "202730"] {
+            data.watchlist.push(WatchItem {
+                term_code: term.into(),
+                ..WatchItem::seed(&catalog.catalog.sections[0])
+            });
+        }
+        store::save_user(&dir, &data).unwrap();
+        let (data, stamp) = store::load_stamped(&dir);
+        let mut state = initial_state(catalog, data, stamp);
+        let rows = |data: &UserData| -> Vec<String> {
+            let line = |row| watchlist::row_line(row, 5.);
+            data.watchlist.iter().map(line).collect()
+        };
+        let gone = "No longer listed · just now";
+        let delisted =
+            |watches: &[WatchItem]| watchlist::fetch(watches, "", &[], |_, _| Ok(vec![]));
+
+        // The desktop finds both sections missing, then the timer does too.
+        let requested = state.data.watchlist.clone();
+        delisted(&requested)
+            .commit(&dir, &requested, 1., &mut state.data, &mut state.stamp)
+            .unwrap();
+        assert_eq!(rows(&state.data), [gone, gone]);
+        let (mut timer, mut stamp) = store::load_stamped_checked(&dir).unwrap();
+        let requested = timer.watchlist.clone();
+        delisted(&requested)
+            .commit(&dir, &requested, 2., &mut timer, &mut stamp)
+            .unwrap();
+        assert!(state.reload_user_file(&dir).unwrap());
+        assert_eq!(state.data.watchlist[0].last_checked_at, Some(2.));
+        assert_eq!(state.data.watchlist[0].last_seats_remaining, 2);
+        assert_eq!(rows(&state.data), [gone, gone]);
+
+        // Only the first term answers. The second keeps its missing status.
+        let open = banner::LiveSeat::from(&index("202710", 2).catalog.sections[0]);
+        let requested = timer.watchlist.clone();
+        let recovery = watchlist::fetch(&requested, "", &[], |term, _| match term {
+            "202710" => Ok(vec![open.clone()]),
+            _ => Err("offline".into()),
+        });
+        recovery
+            .commit(&dir, &requested, 3., &mut timer, &mut stamp)
+            .unwrap();
+        assert!(state.reload_user_file(&dir).unwrap());
+        assert_eq!(rows(&state.data), ["2 open · just now", gone]);
+        let (restarted, _) = store::load_stamped_checked(&dir).unwrap();
+        assert_eq!(rows(&restarted), rows(&state.data));
+
+        // A desktop outage for the recovered term does not bring the flag back.
+        let requested = state.data.watchlist.clone();
+        let outage = watchlist::fetch(&requested, "", &[], |term, _| match term {
+            "202710" => Err("offline".into()),
+            _ => Ok(vec![]),
+        });
+        assert!(commit_seat_check(&dir, &mut state, &requested, &outage)
+            .unwrap()
+            .is_empty());
+        assert_eq!(state.data.watchlist[0].last_checked_at, Some(3.));
+        assert!(!state.data.watchlist[0].is_missing);
+        assert!(state.data.watchlist[1].is_missing);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_discarded_plan_blocks_desktop_and_timer_writes() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = dir.join("user.json");
+        let mut data = UserData::default();
+        data.create_plan("Fall", "202710");
+        data.add_degree_plan(DegreePlan::default());
+        data.watchlist.push(WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&index("202710", 0).catalog.sections[0])
+        });
+        store::save_user(&dir, &data).unwrap();
+        let (original, stamp) = store::load_stamped_checked(&dir).unwrap();
+        let requested = &original.watchlist;
+        let result = watchlist::fetch(requested, "", &[], |_, _| Ok(vec![]));
+        for field in ["plans", "degreePlans"] {
+            let mut file = serde_json::to_value(&original).unwrap();
+            let mut bad = file[field][0].clone();
+            bad["id"] = serde_json::json!("invalid-uuid");
+            file[field].as_array_mut().unwrap().push(bad);
+            let damaged = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &damaged).unwrap();
+
+            let (shown, _, error) = store::load_readable(&dir);
+            assert_eq!(shown, original);
+            assert!(error.unwrap().contains(field));
+            assert!(store::load_stamped_checked(&dir).is_err());
+            // Both callers may have read the good file before it was damaged.
+            let mut desktop = initial_state(index("202710", 0), original.clone(), stamp.clone());
+            assert!(commit_seat_check(&dir, &mut desktop, requested, &result).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            let (mut timer, mut baseline) = (original.clone(), stamp.clone());
+            assert!(result
+                .commit(&dir, requested, 2., &mut timer, &mut baseline)
+                .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            assert!(!dir.join("user.json.bak").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skipped_checks_leave_a_newer_folder_plan_and_both_file_times_alone() {
+        use std::fs;
+        use std::time::SystemTime;
+
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        let local = dir.join("user.json");
+        let remote = folder.join("user.json");
+        let catalog = index("202710", 2);
+        let section = &catalog.catalog.sections[0];
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        let first = WatchItem {
+            term_code: "202710".into(),
+            last_waitlist_count: Some(3),
+            last_waitlist_remaining: 7,
+            last_seats_remaining: 0,
+            ..WatchItem::seed(section)
+        };
+        data.watchlist = vec![
+            first.clone(),
+            WatchItem {
+                crn: "2".into(),
+                ..first
+            },
+        ];
+        store::save_user(&dir, &data).unwrap();
+        data.create_plan("Newer folder plan", "202710");
+        sync_folder(&data).unwrap();
+        for (path, seconds) in [(&local, 100), (&remote, 200)] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+                .unwrap();
+        }
+        let snapshot = || {
+            [&local, &remote].map(|path| {
+                (
+                    fs::read(path).unwrap(),
+                    fs::metadata(path).unwrap().modified().unwrap(),
+                )
+            })
+        };
+        let before = snapshot();
+        let (mut timer, mut stamp) = store::load_stamped_checked(&dir).unwrap();
+        let requested = timer.watchlist.clone();
+        let omitted = |item: &WatchItem| banner::LiveSeat {
+            crn: item.crn.clone(),
+            waitlist_count: None,
+            waitlist_remaining: None,
+            ..banner::LiveSeat::from(section)
+        };
+        let failed = watchlist::fetch(&requested, "", &[], |_, _| {
+            Ok(requested.iter().map(omitted).collect())
+        });
+        assert_eq!(failed.errors.len(), 2);
+        failed
+            .commit(&dir, &requested, 1., &mut timer, &mut stamp)
+            .unwrap();
+        assert_eq!(snapshot(), before);
+        let mut desktop = initial_state(catalog.clone(), timer, stamp);
+        commit_seat_check(&dir, &mut desktop, &requested, &failed).unwrap();
+        assert_eq!(snapshot(), before);
+        assert!(!dir.join("user.json.bak").exists());
+
+        desktop.data =
+            store::import_folder_json(&fs::read_to_string(&remote).unwrap(), &desktop.data)
+                .unwrap();
+        // A missing section in the same response is a valid observation.
+        let mixed = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![omitted(&requested[0])]));
+        assert_eq!(mixed.errors.len(), 1);
+        commit_seat_check(&dir, &mut desktop, &requested, &mixed).unwrap();
+        for path in [&dir, &folder] {
+            let saved = store::load_user_checked(path).unwrap();
+            assert_eq!(saved.plans[0].name, "Newer folder plan");
+            assert_eq!(saved.watchlist[0], requested[0]);
+            assert!(saved.watchlist[1].is_missing);
+        }
+
+        // An otherwise valid result that lost a race must not commit again.
+        let after = snapshot();
+        commit_seat_check(&dir, &mut desktop, &requested, &mixed).unwrap();
+        assert_eq!(snapshot(), after);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_copy_that_fails_the_check_survives_a_seat_check() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        let remote = folder.join("user.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        let catalog = index("202710", 0);
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        data.add_degree_plan(DegreePlan::default());
+        data.watchlist = vec![WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&catalog.catalog.sections[0])
+        }];
+        for (reason, damage) in [
+            ("invalid degreePlans", "plan"),
+            ("unknown newer version", "version"),
+            ("invalid saved", "saved"),
+        ] {
+            store::save_user(&dir, &data).unwrap();
+            let mut file: serde_json::Value =
+                serde_json::from_str(&store::export_json(&data)).unwrap();
+            if damage == "plan" {
+                let plans = file["degreePlans"].as_array_mut().unwrap();
+                plans.push(serde_json::json!({"id": "broken"}));
+            } else if damage == "saved" {
+                // A saved course without its term does not decode.
+                file["saved"] = serde_json::json!([{"key": {"subject": "CS", "number": "3000"}}]);
+            } else {
+                file["version"] = serde_json::json!(99);
+            }
+            let kept = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&remote, &kept).unwrap();
+
+            let (loaded, stamp) = store::load_stamped_checked(&dir).unwrap();
+            let mut pulled = loaded.clone();
+            assert!(pull_folder(&mut pulled).unwrap().error.contains(reason));
+            assert_eq!(pulled, loaded);
+
+            // The copy may also turn bad while the window is open.
+            let mut state = initial_state(catalog.clone(), loaded, stamp);
+            let reports = Rc::new(Cell::new(0));
+            state.on_folder_pause = Some(Rc::new({
+                let reports = reports.clone();
+                move || reports.set(reports.get() + 1)
+            }));
+            let requested = state.data.watchlist.clone();
+            let result = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![]));
+            commit_seat_check(&dir, &mut state, &requested, &result).unwrap();
+            assert!(store::load_user_checked(&dir).unwrap().watchlist[0].is_missing);
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+            assert!(state.folder_pause.as_ref().unwrap().error.contains(reason));
+            assert_eq!(reports.get(), 1);
+
+            // Another folder is not affected by the pause.
+            let other = dir.join("other");
+            state.data.preferences.folder_sync_path = Some(other.display().to_string());
+            state.update_folder();
+            assert!(state.folder_pause.is_none());
+            assert_eq!(reports.get(), 2);
+            assert!(store::load_user_checked(&other).unwrap().watchlist[0].is_missing);
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_seat_write_keeps_the_baseline_flags_and_folder_until_retry() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("private-sync-sentinel");
+        let index = index("202710", 0);
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.display().to_string());
+        data.add_degree_plan(DegreePlan {
+            student_name: Some("NAME_SENTINEL".into()),
+            student_id: Some("ID_SENTINEL".into()),
+            imported_from: Some("SOURCE_SENTINEL.pdf".into()),
+            ..DegreePlan::default()
+        });
+        let first = WatchItem {
+            term_code: "202710".into(),
+            is_missing: true,
+            ..WatchItem::seed(&index.catalog.sections[0])
+        };
+        let second = WatchItem {
+            crn: "2".into(),
+            is_missing: false,
+            ..first.clone()
+        };
+        data.watchlist = vec![first.clone(), second.clone()];
+        store::save_user(&dir, &data).unwrap();
+        sync_folder(&data).unwrap();
+        let (original, stamp) = store::load_stamped(&dir);
+        let mut state = initial_state(index, original.clone(), stamp.clone());
+        let mut open = state.index.catalog.sections[0].clone();
+        open.seats_remaining = 2;
+        let result = watchlist::Refresh {
+            live: HashMap::from([(first.term_code.clone(), vec![banner::LiveSeat::from(&open)])]),
+            errors: vec![],
+        };
+        // Block the atomic write without changing the readable baseline.
+        let temp = dir.join("user.json.tmp");
+        std::fs::create_dir(&temp).unwrap();
+        assert!(commit_seat_check(&dir, &mut state, &original.watchlist, &result).is_err());
+        assert_eq!(state.data, original);
+        assert_eq!(state.stamp.hash, stamp.hash);
+        assert_eq!(store::load_user_checked(&dir).unwrap(), original);
+        assert_eq!(
+            store::load_user_checked(&folder).unwrap().watchlist,
+            original.watchlist
+        );
+
+        std::fs::remove_dir(temp).unwrap();
+        let alerts = commit_seat_check(&dir, &mut state, &original.watchlist, &result).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].crn, first.crn);
+        assert!(!state.data.watchlist[0].is_missing);
+        assert!(state.data.watchlist[1].is_missing);
+        assert_eq!(state.settled, state.data);
+        let (saved, stamp) = store::load_stamped(&dir);
+        assert_eq!(saved.watchlist[0].last_seats_remaining, 2);
+        assert_eq!(
+            store::load_user_checked(&folder).unwrap().watchlist,
+            saved.watchlist
+        );
+        let shared = std::fs::read_to_string(folder.join("user.json")).unwrap();
+        for sentinel in [
+            "private-sync-sentinel",
+            "NAME_SENTINEL",
+            "ID_SENTINEL",
+            "SOURCE_SENTINEL",
+        ] {
+            assert!(!shared.contains(sentinel));
+        }
+        let json: serde_json::Value = serde_json::from_str(&shared).unwrap();
+        assert!(json["preferences"].get("folderSyncPath").is_none());
+        let plan = &json["degreePlans"][0];
+        assert!(plan.get("studentName").is_none());
+        assert!(plan.get("studentId").is_none());
+        assert!(plan.get("importedFrom").is_none());
+        assert_eq!(
+            saved.preferences.folder_sync_path,
+            original.preferences.folder_sync_path
+        );
+        assert_eq!(saved.degree_plans, original.degree_plans);
+        let requested = saved.watchlist.clone();
+        let mut restarted = initial_state(Arc::unwrap_or_clone(state.index), saved, stamp);
+        assert!(commit_seat_check(&dir, &mut restarted, &requested, &result)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            restarted.data.watchlist[0].last_notified_at,
+            requested[0].last_notified_at
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

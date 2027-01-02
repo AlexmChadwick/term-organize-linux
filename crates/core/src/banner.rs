@@ -492,7 +492,11 @@ fn coerce_section_ints(value: &mut serde_json::Value) {
         "crossListAvailable",
     ] {
         if let Some(number) = obj.get(key).and_then(|v| v.as_f64()) {
-            obj.insert(key.to_string(), serde_json::json!(number.round() as i64));
+            // Banner also sends whole counts as 2.0. Leave fractions for
+            // deserialization to reject instead of rounding away a queue.
+            if number.fract() == 0.0 {
+                obj.insert(key.to_string(), serde_json::json!(number as i64));
+            }
         }
     }
 }
@@ -638,6 +642,36 @@ fn jitter_seconds() -> f64 {
     f64::from(nanos % 501) / 1000.0
 }
 
+const OTHER_HOST_REFUSED: &str = "a redirect to another site was refused";
+
+/// An agent that can only look up the host in `url`. Redirects within that site
+/// are followed, and a redirect to any other host fails before it is contacted.
+fn same_host_agent(url: &str) -> ureq::Agent {
+    let host = ureq::get(url)
+        .request_url()
+        .map(|parsed| parsed.host().to_owned())
+        .unwrap_or_default();
+    ureq::AgentBuilder::new()
+        .resolver(move |netloc: &str| {
+            // ureq passes `host:port`.
+            if netloc.rsplit_once(':').map(|(name, _)| name) != Some(host.as_str()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    OTHER_HOST_REFUSED,
+                ));
+            }
+            std::net::ToSocketAddrs::to_socket_addrs(netloc).map(Iterator::collect)
+        })
+        .build()
+}
+
+fn left_requested_host(error: &ureq::Error) -> bool {
+    error.kind() == ureq::ErrorKind::Dns
+        && std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some_and(|source| source.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 enum Attempt {
     Ready(Box<ureq::Response>),
     Retry(String),
@@ -650,6 +684,7 @@ fn classify(result: Result<ureq::Response, ureq::Error>) -> Attempt {
         Err(ureq::Error::Status(code, _)) if !should_retry_status(code) => {
             Attempt::Stop(format!("HTTP {code}"))
         }
+        Err(error) if left_requested_host(&error) => Attempt::Stop(OTHER_HOST_REFUSED.into()),
         Err(error) => Attempt::Retry(error.to_string()),
     }
 }
@@ -686,30 +721,83 @@ fn sections_of(value: &serde_json::Value) -> Result<Vec<crate::catalog::BannerSe
     Ok(sections)
 }
 
+/// Banner's total includes nearby course numbers. Validate the complete search
+/// before filtering it to the exact course that was requested.
+#[derive(Default)]
+struct CoursePages {
+    total: Option<usize>,
+    crns: HashSet<String>,
+}
+
+impl CoursePages {
+    fn read(
+        &mut self,
+        page: &serde_json::Value,
+        term: Option<&str>,
+        key: &CourseKey,
+        page_size: usize,
+    ) -> Result<Vec<BannerSection>, String> {
+        let success = page.get("success");
+        if success.is_some_and(|flag| flag.as_bool() != Some(true)) {
+            return Err("Banner did not return a successful section search".into());
+        }
+        if let Some(value) = page.get("totalCount") {
+            let total = value
+                .as_u64()
+                .filter(|&n| n <= i32::MAX as u64)
+                .ok_or("Banner returned an invalid section total")?
+                as usize;
+            if self.total.is_some_and(|expected| expected != total) {
+                return Err("Banner changed the section total during a search".into());
+            }
+            self.total = Some(total);
+        }
+        let rows = match page.get("data") {
+            Some(serde_json::Value::Array(rows)) => rows.as_slice(),
+            Some(serde_json::Value::Null) if success.is_some() => &[],
+            _ => return Err("Banner did not return a section list".into()),
+        };
+        let complete = match self.total {
+            Some(total) => total
+                .checked_sub(self.crns.len())
+                .is_some_and(|remaining| rows.len() == remaining.min(page_size)),
+            None => rows.len() < page_size,
+        };
+        if !complete {
+            return Err("Banner returned an inconsistent section list".into());
+        }
+        if let Some(term) = term {
+            if rows.iter().any(|row| {
+                row.get("term")
+                    .is_some_and(|value| value.as_str() != Some(term))
+            }) {
+                return Err("Banner returned sections for a different term".into());
+            }
+        }
+        let mut sections = Vec::new();
+        for row in sections_of(page)? {
+            if row.subject.trim().is_empty()
+                || row.course_number.trim().is_empty()
+                || row.course_reference_number.trim().is_empty()
+            {
+                return Err("Banner returned a section without a course or CRN".into());
+            }
+            if !self.crns.insert(row.course_reference_number.clone()) {
+                return Err("Banner repeated a CRN in its section list".into());
+            }
+            if row.subject == key.subject && row.course_number == key.number {
+                sections.push(row);
+            }
+        }
+        Ok(sections)
+    }
+}
+
 fn course_sections(
     page: &serde_json::Value,
     key: &CourseKey,
 ) -> Result<Vec<BannerSection>, String> {
-    if page.get("success").and_then(|value| value.as_bool()) == Some(false) {
-        return Err("Banner did not return a successful section search".into());
-    }
-    match page.get("data") {
-        Some(serde_json::Value::Array(_)) => {}
-        None | Some(serde_json::Value::Null)
-            if page.get("success").and_then(|value| value.as_bool()) == Some(true) =>
-        {
-            return Ok(Vec::new());
-        }
-        _ => return Err("Banner did not return a section list".into()),
-    }
-    Ok(sections_of(page)?
-        .into_iter()
-        .filter(|section| {
-            section.subject == key.subject
-                && section.course_number == key.number
-                && !section.course_reference_number.is_empty()
-        })
-        .collect())
+    CoursePages::default().read(page, None, key, usize::MAX)
 }
 
 fn faculty_instructors(body: &str) -> Result<Vec<Instructor>, String> {
@@ -762,12 +850,28 @@ pub fn join_url(base: &str, path: &str) -> String {
     )
 }
 
+/// The page to load for a catalog path or a pasted catalog address. Any other
+/// site is refused, so requirements only ever come from the university catalog.
+pub fn requirements_url(path: &str) -> Result<String, String> {
+    const HOST: &str = "catalog.northeastern.edu";
+    let path = path.trim();
+    let Some((_, rest)) = path.split_once("://") else {
+        return Ok(join_url(&format!("https://{HOST}"), path));
+    };
+    let (host, page) = rest.split_once('/').unwrap_or((rest, ""));
+    if !host.eq_ignore_ascii_case(HOST) {
+        return Err(format!("only pages on {HOST} can be loaded"));
+    }
+    Ok(format!("https://{HOST}/{page}"))
+}
+
 impl BannerClient {
     pub fn get(&self, path: &str) -> Result<String, String> {
         let url = join_url(&self.base, path);
         perform(|| {
             classify(
-                ureq::get(&url)
+                same_host_agent(&url)
+                    .get(&url)
                     .timeout(std::time::Duration::from_secs(20))
                     .call(),
             )
@@ -938,20 +1042,18 @@ impl BannerClient {
     }
 
     /// Open a Banner search session and read current seats for one course.
-    /// Falls back to the bundled snapshot when Banner is unreachable.
+    /// Propagate failures so callers can keep the last successful check.
     pub fn live_seats(
         &self,
         term: &str,
         subject: &str,
         number: &str,
     ) -> Result<Vec<LiveSeat>, String> {
-        let cookie = self.open_session(term)?;
-        let page = self.search_page(&cookie, term, Some(subject), Some(number), 0, 500)?;
-        parse_live_seats(
-            &serde_json::to_string(&page).map_err(|e| e.to_string())?,
-            subject,
-            number,
-        )
+        let key = CourseKey {
+            subject: subject.into(),
+            number: number.into(),
+        };
+        live_counts(self.fetch_course_sections(term, &key)?)
     }
 
     /// Current seats for each distinct subject and number. One failure fails the batch
@@ -965,9 +1067,10 @@ impl BannerClient {
         let mut seen = HashSet::new();
         for (subject, number) in keys {
             for seat in self.live_seats(term, subject, number)? {
-                if seen.insert(seat.crn.clone()) {
-                    all.push(seat);
+                if !seen.insert(seat.crn.clone()) {
+                    return Err("Banner returned the same CRN for multiple courses".into());
                 }
+                all.push(seat);
             }
         }
         Ok(all)
@@ -1015,7 +1118,8 @@ impl BannerClient {
         let body = session_form_body(term);
         let opened = perform(|| {
             classify(
-                ureq::post(&url)
+                same_host_agent(&url)
+                    .post(&url)
                     .set(
                         "Content-Type",
                         "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1052,7 +1156,8 @@ impl BannerClient {
         let cookie = cookie.to_string();
         let body = perform(|| {
             classify(
-                ureq::get(&url)
+                same_host_agent(&url)
+                    .get(&url)
                     .set("Cookie", &cookie)
                     .timeout(std::time::Duration::from_secs(40))
                     .call(),
@@ -1140,46 +1245,29 @@ impl BannerClient {
         term: &str,
         key: &CourseKey,
     ) -> Result<Vec<crate::catalog::BannerSection>, String> {
-        const PAGE_SIZE: i32 = 500;
+        self.fetch_course_pages(term, key, 500)
+    }
+
+    fn fetch_course_pages(
+        &self,
+        term: &str,
+        key: &CourseKey,
+        page_size: i32,
+    ) -> Result<Vec<BannerSection>, String> {
         let cookie = self.open_session(term)?;
-        let mut offset = 0;
+        let mut pages = CoursePages::default();
         let mut sections = Vec::new();
-        let mut seen = HashSet::new();
         loop {
             let page = self.search_page(
                 &cookie,
                 term,
                 Some(&key.subject),
                 Some(&key.number),
-                offset,
-                PAGE_SIZE,
+                pages.crns.len() as i32,
+                page_size,
             )?;
-            let total = page
-                .get("totalCount")
-                .and_then(|value| value.as_i64())
-                .unwrap_or(0);
-            let success = page.get("success").and_then(|value| value.as_bool());
-            let rows = page.get("data").and_then(|value| value.as_array());
-            if success == Some(false)
-                || (rows.is_none() && success != Some(true))
-                || (total > i64::from(offset) && rows.is_none_or(Vec::is_empty))
-            {
-                return Err("Banner returned an incomplete section list".into());
-            }
-            if rows.into_iter().flatten().any(|row| {
-                row.get("term")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|row_term| !row_term.is_empty() && row_term != term)
-            }) {
-                return Err("Banner returned sections for a different term".into());
-            }
-            sections.extend(
-                course_sections(&page, key)?
-                    .into_iter()
-                    .filter(|section| seen.insert(section.course_reference_number.clone())),
-            );
-            offset += PAGE_SIZE;
-            if total <= i64::from(offset) {
+            sections.extend(pages.read(&page, Some(term), key, page_size as usize)?);
+            if pages.total.is_none_or(|total| pages.crns.len() == total) {
                 return Ok(sections);
             }
         }
@@ -1200,7 +1288,8 @@ impl BannerClient {
                 let url = format!("{}classSearch/resetDataForm", self.ssb());
                 let _ = perform(|| {
                     classify(
-                        ureq::post(&url)
+                        same_host_agent(&url)
+                            .post(&url)
                             .set("Cookie", &cookie)
                             .timeout(std::time::Duration::from_secs(20))
                             .call(),
@@ -1322,7 +1411,8 @@ impl BannerClient {
         );
         perform(|| {
             classify(
-                ureq::post(&url)
+                same_host_agent(&url)
+                    .post(&url)
                     .set(
                         "Content-Type",
                         "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1343,7 +1433,8 @@ impl BannerClient {
         let body = section_form_body(term, crn);
         perform(|| {
             classify(
-                ureq::post(&url)
+                same_host_agent(&url)
+                    .post(&url)
                     .set(
                         "Content-Type",
                         "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1578,129 +1669,104 @@ impl crate::course_info::CourseInfoSource for BannerClient {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSeat {
+    pub course_key: CourseKey,
     pub crn: String,
+    pub section_number: String,
+    pub class_type: String,
     pub seats_remaining: i32,
-    pub waitlist_remaining: i32,
-    pub waitlist_count: i32,
+    /// A queue count alone does not establish how much room remains.
+    pub waitlist_remaining: Option<i32>,
+    /// `None` when the response had no waitlist fields.
+    pub waitlist_count: Option<i32>,
     pub waitlist_capacity: i32,
     pub seat_capacity: i32,
 }
 
 pub fn parse_live_seats(json: &str, subject: &str, number: &str) -> Result<Vec<LiveSeat>, String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let mut seats = Vec::new();
-    let Some(rows) = value.get("data").and_then(|d| d.as_array()) else {
-        if value.get("success").and_then(|v| v.as_bool()) == Some(true) {
-            return Ok(Vec::new());
-        }
-        return Err("Banner did not return a section list".into());
+    let key = CourseKey {
+        subject: subject.into(),
+        number: number.into(),
     };
-    for item in rows {
-        let crn = item
-            .get("courseReferenceNumber")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if crn.is_empty() {
-            continue;
-        }
-        let same_subject = item.get("subject").and_then(|v| v.as_str()) == Some(subject);
-        let same_number = item.get("courseNumber").and_then(|v| v.as_str()) == Some(number);
-        if !same_subject || !same_number {
-            continue;
-        }
-        let seats_remaining = item
-            .get("crossListAvailable")
-            .and_then(|v| v.as_i64())
-            .or_else(|| item.get("seatsAvailable").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-        let waitlist_remaining = item
-            .get("waitAvailable")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        let waitlist_count = item.get("waitCount").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        let waitlist_capacity = item
-            .get("waitCapacity")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        let seat_capacity = item
-            .get("maximumEnrollment")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
-        seats.push(LiveSeat {
-            crn,
-            seats_remaining,
-            waitlist_remaining,
-            waitlist_count,
-            waitlist_capacity,
-            seat_capacity,
-        });
-    }
-    Ok(seats)
+    live_counts(course_sections(&value, &key)?)
 }
 
-/// Overlay a live seat response onto the snapshot sections a watchlist cares about.
-/// A watched CRN that Banner did not return is omitted, so the comparison can mark it missing.
+fn live_counts(rows: Vec<BannerSection>) -> Result<Vec<LiveSeat>, String> {
+    rows.into_iter()
+        .map(|row| {
+            let (waitlist_count, waitlist_remaining) = row.waitlist_counts()?;
+            Ok(LiveSeat {
+                course_key: CourseKey {
+                    subject: row.subject,
+                    number: row.course_number,
+                },
+                crn: row.course_reference_number,
+                section_number: row.sequence_number.unwrap_or_default(),
+                class_type: row.schedule_type_description.unwrap_or_default(),
+                seats_remaining: row
+                    .cross_list_available
+                    .or(row.seats_available)
+                    .ok_or("Banner omitted available seats")?,
+                waitlist_remaining,
+                waitlist_count,
+                waitlist_capacity: row.wait_capacity.unwrap_or(0),
+                seat_capacity: row
+                    .cross_list_capacity
+                    .or(row.maximum_enrollment)
+                    .unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+impl LiveSeat {
+    pub fn open_seats(&self) -> i32 {
+        open_seats(self.seats_remaining, self.waitlist_count.unwrap_or(0))
+    }
+}
+
+impl From<&CourseSection> for LiveSeat {
+    fn from(section: &CourseSection) -> Self {
+        Self {
+            course_key: section.course_key(),
+            crn: section.crn.clone(),
+            section_number: section.section_number.clone(),
+            class_type: section.class_type.clone(),
+            seats_remaining: section.seats_remaining,
+            seat_capacity: section.seat_capacity,
+            waitlist_count: Some(section.waitlist_count),
+            waitlist_capacity: section.waitlist_capacity,
+            waitlist_remaining: Some(section.waitlist_remaining),
+        }
+    }
+}
+
+/// Only borrow labels from matching snapshot rows. Counts, including unknown
+/// waitlist availability, must come from the current response.
 pub fn sections_with_live_seats(
     snapshot: &[CourseSection],
     watched: &[(String, CourseKey)],
-    seats: &[LiveSeat],
-) -> Vec<CourseSection> {
-    let by_crn: HashMap<&str, &LiveSeat> =
-        seats.iter().map(|seat| (seat.crn.as_str(), seat)).collect();
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for (crn, key) in watched {
-        let Some(seat) = by_crn.get(crn.as_str()) else {
-            continue;
-        };
-        let mut section = snapshot
-            .iter()
-            .find(|section| &section.crn == crn)
-            .cloned()
-            .unwrap_or_else(|| section_from_seat(crn, key, seat));
-        section.seats_remaining = seat.seats_remaining;
-        section.waitlist_remaining = seat.waitlist_remaining;
-        section.waitlist_count = seat.waitlist_count;
-        section.waitlist_capacity = seat.waitlist_capacity;
-        section.seat_capacity = seat.seat_capacity;
-        if seen.insert(section.crn.clone()) {
-            out.push(section);
-        }
-    }
-    out
-}
-
-fn section_from_seat(crn: &str, key: &CourseKey, seat: &LiveSeat) -> CourseSection {
-    CourseSection {
-        crn: crn.to_string(),
-        subject: key.subject.clone(),
-        number: key.number.clone(),
-        title: String::new(),
-        section_number: String::new(),
-        part_of_term: String::new(),
-        seat_capacity: seat.seat_capacity,
-        seats_remaining: seat.seats_remaining,
-        enrollment: 0,
-        waitlist_capacity: 0,
-        waitlist_count: seat.waitlist_count,
-        waitlist_remaining: seat.waitlist_remaining,
-        class_type: String::new(),
-        honors: false,
-        campus: String::new(),
-        instruction_method: None,
-        meetings: Vec::new(),
-        instructors: None,
-        cross_list_crns: Vec::new(),
-        attributes: Vec::new(),
-        description: None,
-        prereqs: None,
-        coreqs: None,
-        credit_hours: None,
-        credit_hour_low: None,
-        credit_hour_high: None,
-        restrictions: None,
-    }
+    seats: Vec<LiveSeat>,
+) -> Vec<LiveSeat> {
+    let watched: HashSet<_> = watched.iter().map(|(crn, key)| (key, crn)).collect();
+    seats
+        .into_iter()
+        .filter(|seat| watched.contains(&(&seat.course_key, &seat.crn)))
+        .map(|mut seat| {
+            if let Some(section) = snapshot
+                .iter()
+                .find(|s| s.crn == seat.crn && s.course_key() == seat.course_key)
+            {
+                if seat.section_number.is_empty() {
+                    seat.section_number.clone_from(&section.section_number);
+                }
+                if seat.class_type.is_empty() {
+                    seat.class_type.clone_from(&section.class_type);
+                }
+            }
+            seat
+        })
+        .collect()
 }
 
 /// `09/09/2026` becomes `2026-09-09`. An ISO date is kept. Empty stays absent.
@@ -1771,7 +1837,7 @@ mod tests {
         course_sections, faculty_instructors, faculty_url, parse_live_seats, search_url,
         section_form_body, session_form_body, term_list_url, BannerClient, LiveSeat,
     };
-    use crate::{catalog, model::*};
+    use crate::{catalog, model::*, watchlist};
     use std::collections::HashMap;
 
     struct FixtureRequest {
@@ -1829,6 +1895,59 @@ mod tests {
             recorded
         });
         (client, server)
+    }
+
+    #[test]
+    fn redirects_stay_on_the_requested_host() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // A missing trailing slash on the catalog site is answered this way.
+        let (client, server) = tcp_fixture([
+            ("301 Moved Permanently", "Location: /page/\r\n", ""),
+            ("200 OK", "", "page"),
+        ]);
+        assert_eq!(client.get("/page").unwrap(), "page");
+        let lines: Vec<_> = server.join().unwrap().into_iter().map(|r| r.line).collect();
+        assert_eq!(lines, ["GET /page HTTP/1.1", "GET /page/ HTTP/1.1"]);
+
+        // The same machine under another name stands in for another site.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let location: &'static str = format!(
+            "Location: http://localhost:{}/page\r\n",
+            other.local_addr().unwrap().port()
+        )
+        .leak();
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicUsize::new(0));
+        let watcher = {
+            let (contacts, stop) = (contacts.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while stop.load(Ordering::SeqCst) == 0 {
+                    if other.accept().is_ok() {
+                        contacts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                // Count a connection still waiting when the requests ended.
+                while other.accept().is_ok() {
+                    contacts.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        // One response per request: a refused redirect is not retried.
+        let (client, server) =
+            tcp_fixture([("302 Found", location, ""), ("302 Found", location, "")]);
+        let get = client.get("/page");
+        let post = client.open_session("202710");
+        stop.store(1, Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
+        assert_eq!(get.unwrap_err(), "a redirect to another site was refused");
+        assert_eq!(post.unwrap_err(), "a redirect to another site was refused");
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[test]
@@ -1930,6 +2049,79 @@ mod tests {
                 request.headers.contains("cookie: jsessionid=fixture"),
                 path.ends_with("/searchResults")
             );
+        }
+    }
+
+    #[test]
+    fn watch_seeded_from_refreshed_queue_alerts_on_the_first_clear_check() {
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let queued = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+             "seatsAvailable":2,"waitCapacity":10,"waitAvailable":7}]}"#,
+        );
+        let clear = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+             "seatsAvailable":2,"waitCapacity":10,"waitAvailable":10}]}"#,
+        );
+        let (client, server) = tcp_fixture([
+            session,
+            queued,
+            ("200 OK", "", r#"{"fmt":[]}"#),
+            ("404 Not Found", "", ""),
+            session,
+            clear,
+        ]);
+        let mut catalog: TermCatalog = serde_json::from_value(serde_json::json!({
+            "version":1,"term":{"code":"202710","bannerDescription":"Fall"},
+            "courses":[{"subject":"CS","number":"3000","title":"Example"}],
+            "sections":[],"subjects":[],"attributes":[],"campuses":[]
+        }))
+        .unwrap();
+        let key = CourseKey::parse("CS 3000").unwrap();
+        assert!(client.refresh_course(&mut catalog, &key, 1.).unwrap());
+        let section = &catalog.sections[0];
+        assert_eq!((section.seats_remaining, section.waitlist_count), (2, 3));
+        let items = [WatchItem {
+            term_code: catalog.term.code.clone(),
+            ..WatchItem::seed(section)
+        }];
+        assert_eq!(items[0].last_seats_remaining, 0);
+        assert_eq!(items[0].last_waitlist_remaining, 7);
+        let result = watchlist::fetch(
+            &items,
+            &catalog.term.code,
+            &catalog.sections,
+            |term, keys| client.live_seats_for_keys(term, keys),
+        );
+        server.join().unwrap();
+        let outcome = result.compare(&items, 2.);
+        assert_eq!(outcome.alerts.len(), 1);
+        assert_eq!(outcome.alerts[0].kind, watchlist::AlertKind::Seats);
+        assert_eq!(outcome.alerts[0].seats_remaining, 2);
+        assert!(result.compare(&outcome.items, 3.).alerts.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_queue_cannot_seed_an_open_watch() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        for fields in [
+            r#""waitAvailable":7"#,
+            r#""waitCapacity":10"#,
+            r#""waitCapacity":10,"waitCount":0,"waitAvailable":7"#,
+        ] {
+            let body = format!(
+                r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2,{fields}}}]}}"#
+            );
+            let rows = course_sections(&serde_json::from_str(&body).unwrap(), &key).unwrap();
+            let sections = catalog::make_sections(&rows, &HashMap::new());
+            assert!(!sections[0].is_open());
+            assert_eq!(WatchItem::seed(&sections[0]).last_seats_remaining, 0);
         }
     }
 
@@ -2062,18 +2254,435 @@ mod tests {
         assert!(faculty_instructors(r#"{"fmt":[]}"#).unwrap().is_empty());
     }
 
+    fn present_watch() -> WatchItem {
+        WatchItem {
+            term_code: "202710".into(),
+            last_checked_at: Some(1.),
+            last_notified_at: Some(0.5),
+            ..WatchItem::seed(&section_shell("1", 0, 40))
+        }
+    }
+
+    fn check_response(
+        watch: &WatchItem,
+        response: Result<Vec<LiveSeat>, String>,
+    ) -> watchlist::Outcome {
+        let items = std::slice::from_ref(watch);
+        let result = watchlist::fetch(items, "", &[], |_, _| response.clone());
+        result.compare(items, 2.)
+    }
+
+    fn assert_check_failed(response: Result<Vec<LiveSeat>, String>) {
+        let watch = present_watch();
+        let report = check_response(&watch, response);
+        assert!(report.checked_term_codes.is_empty());
+        assert!(report.missing_ids.is_empty());
+        assert!(report.alerts.is_empty());
+        assert_eq!(report.items, [watch]);
+    }
+
+    #[test]
+    fn failed_or_incomplete_search_is_not_a_missing_watch() {
+        for body in [
+            r#"{"success":false,"data":[]}"#,
+            r#"{"success":"true","data":[]}"#,
+            r#"{"success":null,"data":[]}"#,
+            r#"{"success":1,"data":[]}"#,
+            r#"{"success":true,"data":{}}"#,
+            r#"{"success":true,"totalCount":1,"data":null}"#,
+            r#"{"success":true,"totalCount":"1","data":null}"#,
+            r#"{"success":true,"totalCount":null,"data":[]}"#,
+            r#"{"success":true,"totalCount":-1,"data":[]}"#,
+            r#"{"success":true,"totalCount":0.5,"data":[]}"#,
+            r#"{"success":true,"totalCount":0,"data":[
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":2}]}"#,
+            r#"{"success":true,"totalCount":2,"data":[
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":2},
+                {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":2}]}"#,
+            r#"{"success":true,"data":[{}]}"#,
+            r#"{"data":[{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000"}]}"#,
+        ] {
+            assert_check_failed(parse_live_seats(body, "CS", "3000"));
+        }
+        let watch = present_watch();
+        for data in ["null", "[]"] {
+            let body = format!(r#"{{"success":true,"totalCount":0,"data":{data}}}"#);
+            let report = check_response(&watch, parse_live_seats(&body, "CS", "3000"));
+            assert_eq!(report.missing_ids, [watch.id()]);
+            assert_eq!(report.items[0].last_checked_at, Some(2.));
+            assert_eq!(report.items[0].last_notified_at, watch.last_notified_at);
+        }
+    }
+
+    #[test]
+    fn live_search_requires_distinct_pages_and_keeps_the_initial_total() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let first = (
+            "200 OK",
+            "",
+            r#"{"totalCount":3,"data":[
+            {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3000","seatsAvailable":0}]}"#,
+        );
+        let middle = (
+            "200 OK",
+            "",
+            r#"{"data":[
+            {"courseReferenceNumber":"3","subject":"CS","courseNumber":"3000","seatsAvailable":0}]}"#,
+        );
+        let last = (
+            "200 OK",
+            "",
+            r#"{"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2}]}"#,
+        );
+        for second in [
+            first,
+            (
+                "200 OK",
+                "",
+                r#"{"totalCount":2,"data":[
+                {"courseReferenceNumber":"3","subject":"CS","courseNumber":"3000","seatsAvailable":0}]}"#,
+            ),
+            ("200 OK", "", r#"{"success":true,"data":null}"#),
+            (
+                "200 OK",
+                "",
+                r#"{"success":true,"totalCount":"1","data":null}"#,
+            ),
+        ] {
+            let (client, server) = tcp_fixture([session, first, second]);
+            assert_check_failed(
+                client
+                    .fetch_course_pages("202710", &key, 1)
+                    .and_then(super::live_counts),
+            );
+            server.join().unwrap();
+        }
+        let (client, server) = tcp_fixture([session, first, middle, last]);
+        let response = client
+            .fetch_course_pages("202710", &key, 1)
+            .and_then(super::live_counts);
+        let report = check_response(&present_watch(), response);
+        assert_eq!(report.alerts.len(), 1);
+        assert_eq!(report.alerts[0].crn, "1");
+        let requests = server.join().unwrap();
+        assert!(requests[3].line.contains("pageOffset=2&"));
+    }
+
+    #[test]
+    fn live_search_rejects_the_wrong_term_then_recovers_with_queue_counts() {
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let page = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[{"term":"202710",
+            "courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+            "crossListCapacity":50,"maximumEnrollment":20,"crossListAvailable":2.0,
+            "seatsAvailable":0,"waitCapacity":10,"waitAvailable":8}]}"#,
+        );
+        let (client, server) = tcp_fixture([session, page, session, page]);
+        assert!(client.live_seats("202730", "CS", "3000").is_err());
+        let seats = client.live_seats("202710", "CS", "3000").unwrap();
+        assert_eq!(
+            (
+                seats[0].seats_remaining,
+                seats[0].seat_capacity,
+                seats[0].waitlist_count
+            ),
+            (2, 50, Some(2))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn crn_reassigned_to_another_course_does_not_open_the_original_watch() {
+        let session = ("200 OK", "Set-Cookie: JSESSIONID=fixture\r\n", "{}");
+        let empty = ("200 OK", "", r#"{"success":true,"data":[]}"#);
+        let other = (
+            "200 OK",
+            "",
+            r#"{"success":true,"data":[
+            {"courseReferenceNumber":"1","subject":"CS","courseNumber":"3500","seatsAvailable":9},
+            {"courseReferenceNumber":"2","subject":"CS","courseNumber":"3500","seatsAvailable":2}
+        ]}"#,
+        );
+        let (client, server) = tcp_fixture([session, empty, session, other]);
+        let first = present_watch();
+        let second = WatchItem {
+            crn: "2".into(),
+            course_key: CourseKey::parse("CS 3500").unwrap(),
+            ..first.clone()
+        };
+        let items = [first, second];
+        // Both cached rows still describe CS 3000.
+        let snapshot = [section_shell("1", 0, 40), section_shell("2", 0, 40)];
+        let result = watchlist::fetch(&items, "202710", &snapshot, |term, keys| {
+            client.live_seats_for_keys(term, keys)
+        });
+        server.join().unwrap();
+        assert!(result.errors.is_empty());
+        let outcome = result.compare(&items, 2.);
+        assert_eq!(outcome.missing_ids, [items[0].id()]);
+        assert_eq!(outcome.items[0].last_seats_remaining, 0);
+        assert_eq!(outcome.items[1].last_seats_remaining, 2);
+        assert_eq!(outcome.alerts.len(), 1);
+        assert_eq!(outcome.alerts[0].course_key, items[1].course_key);
+        assert_eq!(outcome.alerts[0].crn, "2");
+        assert_eq!(outcome.alerts[0].section_name, "Section 01");
+    }
+
     #[test]
     fn live_seat_json_keeps_exact_course() {
         let json = r#"{"success":true,"totalCount":2,"data":[
-            {"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","seatsAvailable":3,"waitAvailable":1,"maximumEnrollment":40},
+            {"courseReferenceNumber":"12345","subject":"CS","courseNumber":"3000","seatsAvailable":3,"waitCapacity":1,"waitAvailable":1,"maximumEnrollment":40},
             {"courseReferenceNumber":"99999","subject":"CS","courseNumber":"3001","seatsAvailable":8,"waitAvailable":0,"maximumEnrollment":30}
         ]}"#;
         let seats = parse_live_seats(json, "CS", "3000").unwrap();
         assert_eq!(seats.len(), 1);
         assert_eq!(seats[0].crn, "12345");
         assert_eq!(seats[0].seats_remaining, 3);
-        assert_eq!(seats[0].waitlist_remaining, 1);
+        assert_eq!(seats[0].waitlist_remaining, Some(1));
         assert_eq!(seats[0].seat_capacity, 40);
+    }
+
+    #[test]
+    fn invalid_queue_data_preserves_the_check_until_one_verified_opening() {
+        let seats = |fields: &str| {
+            let body = format!(
+                r#"{{"success":true,"data":[{{
+                "courseReferenceNumber":"1","subject":"CS","courseNumber":"3000",
+                "seatsAvailable":2,{fields}
+            }}]}}"#
+            );
+            parse_live_seats(&body, "CS", "3000")
+        };
+        for fields in [
+            r#""waitCapacity":10,"waitAvailable":7,"waitCount":0"#,
+            r#""waitCapacity":10,"waitAvailable":10,"waitCount":2"#,
+            r#""waitCount":-1"#,
+            r#""waitCount":-0.1"#,
+            r#""waitCapacity":-1,"waitCount":0"#,
+            r#""waitCapacity":10,"waitAvailable":-1"#,
+            r#""waitCapacity":10,"waitCount":11"#,
+            r#""waitCapacity":10,"waitAvailable":11"#,
+            r#""waitCapacity":10"#,
+            r#""waitAvailable":7"#,
+            r#""waitAvailable":0"#,
+        ] {
+            assert_check_failed(seats(fields));
+        }
+        let mut watch = present_watch();
+        for fields in [
+            r#""waitCount":3"#,
+            r#""waitCapacity":10,"waitAvailable":7"#,
+            r#""waitCapacity":10,"waitCount":3"#,
+        ] {
+            let report = check_response(&watch, seats(fields));
+            assert_eq!(report.checked_term_codes, ["202710"]);
+            assert!(report.alerts.is_empty());
+            watch = report.items[0].clone();
+            assert_eq!(watch.last_seats_remaining, 0);
+        }
+        let open = r#""waitCapacity":10,"waitAvailable":10,"waitCount":0"#;
+        let report = check_response(&watch, seats(open));
+        assert_eq!(report.alerts.len(), 1);
+        assert_eq!(report.alerts[0].kind, watchlist::AlertKind::Seats);
+        assert!(check_response(&report.items[0], seats(open))
+            .alerts
+            .is_empty());
+    }
+
+    #[test]
+    fn count_only_check_holds_seats_without_resetting_waitlist_room() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut watch = present_watch();
+        watch.notify_on_waitlist = true;
+        watch.last_waitlist_remaining = 7;
+        let complete = r#""waitCapacity":10,"waitCount":3,"waitAvailable":7"#;
+        for (time, fields, room) in [
+            (2., complete, Some(7)),
+            (3., r#""waitCount":10"#, None),
+            (4., complete, Some(7)),
+        ] {
+            let body = format!(
+                r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2,{fields}}}]}}"#
+            );
+            let items = std::slice::from_ref(&watch);
+            let result =
+                watchlist::fetch(items, "", &[], |_, _| parse_live_seats(&body, "CS", "3000"));
+            assert_eq!(result.live["202710"][0].waitlist_remaining, room);
+            let outcome = result.compare(items, time);
+            assert!(outcome.alerts.is_empty());
+            watch = outcome.items.into_iter().next().unwrap();
+            assert_eq!(watch.last_checked_at, Some(time));
+            assert_eq!(watch.last_notified_at, Some(0.5));
+            assert_eq!(watch.last_seats_remaining, 0);
+            assert_eq!(watch.last_waitlist_remaining, 7);
+            let expected = if room.is_some() {
+                "Full · 7 waitlist spots open · just now"
+            } else {
+                "Full · just now"
+            };
+            assert_eq!(watchlist::row_line(&watch, time), expected);
+            let saved = UserData {
+                watchlist: vec![watch],
+                ..UserData::default()
+            };
+            crate::store::save_user(&dir, &saved).unwrap();
+            watch = crate::store::load_user_checked(&dir)
+                .unwrap()
+                .watchlist
+                .remove(0);
+            assert_eq!(watchlist::row_line(&watch, time), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn losing_every_waitlist_field_is_not_a_cleared_queue() {
+        let seats = |fields: &str| {
+            let body = format!(
+                r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2{fields}}}]}}"#
+            );
+            parse_live_seats(&body, "CS", "3000")
+        };
+        let check = |watch: &WatchItem, fields: &str, time: f64| {
+            let items = std::slice::from_ref(watch);
+            let result = watchlist::fetch(items, "", &[], |_, _| seats(fields));
+            (result.errors.clone(), result.compare(items, time))
+        };
+        let complete = r#","waitCapacity":10,"waitCount":3,"waitAvailable":7"#;
+        let mut opted_in = present_watch();
+        opted_in.notify_on_waitlist = true;
+        opted_in.last_waitlist_remaining = 7;
+        // Saved by a version that did not record the queue.
+        opted_in.last_waitlist_count = None;
+        let (errors, outcome) = check(&opted_in, "", 2.);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(outcome.items, std::slice::from_ref(&opted_in));
+
+        let (errors, outcome) = check(&opted_in, complete, 2.);
+        assert!(errors.is_empty() && outcome.alerts.is_empty());
+        let queued = outcome.items[0].clone();
+        assert_eq!(queued.last_waitlist_count, Some(3));
+        let (errors, outcome) = check(&queued, "", 3.);
+        assert_eq!(errors, ["202710 (Banner omitted the waitlist for CRN 1)"]);
+        assert!(outcome.alerts.is_empty() && outcome.missing_ids.is_empty());
+        assert_eq!(outcome.items, std::slice::from_ref(&queued));
+        let (_, outcome) = check(&queued, complete, 4.);
+        assert!(outcome.alerts.is_empty());
+
+        // An explicit zero does clear the queue.
+        for fields in [
+            r#","waitCapacity":0"#,
+            r#","waitCount":0"#,
+            r#","waitCapacity":10,"waitCount":0,"waitAvailable":10"#,
+        ] {
+            let (errors, outcome) = check(&queued, fields, 4.);
+            assert!(errors.is_empty());
+            assert_eq!(outcome.alerts.len(), 1);
+            assert_eq!(outcome.alerts[0].kind, watchlist::AlertKind::Seats);
+            // Without a queue, absent waitlist fields do not block a check.
+            let (errors, outcome) = check(&outcome.items[0], "", 5.);
+            assert!(errors.is_empty() && outcome.alerts.is_empty());
+            assert_eq!(outcome.items[0].last_checked_at, Some(5.));
+        }
+        let (errors, outcome) = check(&present_watch(), "", 2.);
+        assert!(errors.is_empty());
+        assert_eq!(outcome.alerts.len(), 1);
+    }
+
+    #[test]
+    fn incomplete_then_absent_counts_keep_a_queue_until_explicit_clearance() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        for incomplete in [
+            r#","waitCapacity":10"#,
+            r#","waitCapacity":10,"waitCount":0,"waitAvailable":7"#,
+        ] {
+            let mut catalog: TermCatalog = serde_json::from_value(serde_json::json!({
+                "version":1,"term":{"code":"202710","bannerDescription":"Fall"},
+                "courses":[{"subject":"CS","number":"3000","title":"Example"}],
+                "sections":[],"subjects":[],"attributes":[],"campuses":[]
+            }))
+            .unwrap();
+            let body = |fields: &str| {
+                format!(
+                    r#"{{"data":[{{"courseReferenceNumber":"1","subject":"CS","courseNumber":"3000","seatsAvailable":2{fields}}}]}}"#
+                )
+            };
+            let refresh = |catalog: &mut TermCatalog, fields: &str, time| {
+                let rows =
+                    course_sections(&serde_json::from_str(&body(fields)).unwrap(), &key).unwrap();
+                assert!(catalog::apply_course_refresh(catalog, &key, &rows, time));
+            };
+            refresh(
+                &mut catalog,
+                r#","waitCapacity":10,"waitCount":3,"waitAvailable":7"#,
+                1.,
+            );
+            refresh(&mut catalog, incomplete, 2.);
+            let items = [WatchItem {
+                term_code: catalog.term.code.clone(),
+                ..WatchItem::seed(&catalog.sections[0])
+            }];
+            refresh(&mut catalog, "", 3.);
+            let section = &catalog.sections[0];
+            assert_eq!(
+                (
+                    section.seats_remaining,
+                    section.waitlist_capacity,
+                    section.waitlist_count,
+                    section.waitlist_remaining
+                ),
+                (2, 10, 3, 7)
+            );
+            assert!(!section.is_open());
+            let check = |fields: &str| {
+                watchlist::fetch(&items, "202710", &catalog.sections, |_, _| {
+                    parse_live_seats(&body(fields), "CS", "3000")
+                })
+            };
+            let absent = check("");
+            assert_eq!(absent.errors.len(), 1);
+            let unchanged = absent.compare(&items, 4.);
+            assert!(unchanged.alerts.is_empty());
+            assert_eq!(unchanged.items, items);
+            let clear = r#","waitCount":0"#;
+            let cleared = check(clear).compare(&items, 5.);
+            assert_eq!(cleared.alerts.len(), 1);
+            assert_eq!(cleared.alerts[0].kind, watchlist::AlertKind::Seats);
+            assert!(check(clear).compare(&cleared.items, 6.).alerts.is_empty());
+            refresh(&mut catalog, clear, 7.);
+            assert_eq!(catalog.sections[0].open_seats(), 2);
+        }
+    }
+
+    #[test]
+    fn refresh_without_waitlist_fields_keeps_a_known_queue() {
+        let key = CourseKey::parse("CS 3000").unwrap();
+        let rows = course_sections(
+            &serde_json::json!({"data":[{"courseReferenceNumber":"1","subject":"CS",
+                "courseNumber":"3000","seatsAvailable":2}]}),
+            &key,
+        )
+        .unwrap();
+        let mut queued = section_shell("1", 2, 40);
+        queued.waitlist_capacity = 10;
+        queued.waitlist_count = 3;
+        queued.waitlist_remaining = 7;
+        let refresh = |prior: CourseSection| {
+            catalog::make_sections(&rows, &HashMap::from([("1".to_string(), prior)])).remove(0)
+        };
+        let mut kept = refresh(queued.clone());
+        for _ in 0..2 {
+            assert_eq!((kept.waitlist_count, kept.waitlist_remaining), (3, 7));
+            assert!(!kept.is_open());
+            kept = refresh(kept);
+        }
+        // The CRN used to belong to another course.
+        queued.number = "3500".into();
+        assert!(refresh(queued).is_open());
     }
 
     #[test]
@@ -2085,11 +2694,11 @@ mod tests {
         let seats = parse_live_seats(json, "INAM", "1925").unwrap();
         assert_eq!(
             (seats[0].waitlist_count, seats[0].waitlist_capacity),
-            (7, 10)
+            (Some(7), 10)
         );
         assert_eq!(
             (seats[1].waitlist_count, seats[1].waitlist_capacity),
-            (0, 0)
+            (None, 0)
         );
     }
 
@@ -2268,6 +2877,24 @@ mod tests {
             super::join_url("https://catalog.northeastern.edu", "https://example.edu/x"),
             "https://example.edu/x"
         );
+        for path in [
+            "undergraduate/foo/",
+            "/undergraduate/foo/",
+            "https://catalog.northeastern.edu/undergraduate/foo/",
+            "http://Catalog.Northeastern.edu/undergraduate/foo/",
+        ] {
+            assert_eq!(
+                super::requirements_url(path).unwrap(),
+                "https://catalog.northeastern.edu/undergraduate/foo/"
+            );
+        }
+        for path in [
+            "https://example.edu/x",
+            "https://catalog.northeastern.edu.example.edu/x",
+            "https://catalog.northeastern.edu@example.edu/x",
+        ] {
+            assert!(super::requirements_url(path).is_err(), "{path}");
+        }
         assert!(!super::DEFAULT_CATALOG_PATH.contains("computer-science-bs"));
         assert!(super::DEFAULT_CATALOG_PATH.ends_with("bscs/"));
     }
@@ -2292,23 +2919,23 @@ mod tests {
             ),
         ];
         let seats = vec![LiveSeat {
-            crn: "12726".into(),
             seats_remaining: 4,
-            waitlist_remaining: 1,
-            waitlist_count: 3,
+            waitlist_remaining: Some(7),
+            waitlist_count: Some(3),
             waitlist_capacity: 10,
             seat_capacity: 42,
+            ..LiveSeat::from(&snapshot[0])
         }];
-        let updated = super::sections_with_live_seats(&snapshot, &watched, &seats);
+        let updated = super::sections_with_live_seats(&snapshot, &watched, seats);
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].crn, "12726");
         assert_eq!(updated[0].seats_remaining, 4);
-        assert_eq!(updated[0].waitlist_remaining, 1);
+        assert_eq!(updated[0].waitlist_remaining, Some(7));
         assert_eq!(updated[0].seat_capacity, 42);
-        assert_eq!(updated[0].waitlist_count, 3);
+        assert_eq!(updated[0].waitlist_count, Some(3));
         assert_eq!(updated[0].waitlist_capacity, 10);
-        assert!(!updated[0].is_open());
-        assert_eq!(updated[0].subject, "CS");
+        assert_eq!(updated[0].open_seats(), 0);
+        assert_eq!(updated[0].course_key.subject, "CS");
     }
 
     #[test]

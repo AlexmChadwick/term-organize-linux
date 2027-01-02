@@ -637,7 +637,8 @@ fn degree_plan_text_and_pdf() {
     let plan = parsed.plan;
     assert_eq!(plan.name, "New Plan");
     assert_eq!(plan.program.as_deref(), Some("CS-B-CSCI-BSCS"));
-    assert_eq!(plan.student_name.as_deref(), Some("SAMPLE STUDENT"));
+    assert!(plan.student_name.is_none());
+    assert!(plan.student_id.is_none());
     assert_eq!(plan.imported_from.as_deref(), Some("view-plan.pdf"));
     assert!(plan.printed_at.is_some());
     assert_eq!(plan.completed.len(), 6);
@@ -698,11 +699,11 @@ fn degree_plan_text_and_pdf() {
         degree_format::term_header(&plan.terms[0]),
         "Spring  2027 (9.0 Hours) "
     );
-    let text = degree_format::text(&plan, 0, false);
+    let text = degree_format::text(&plan, 0);
     assert!(!text.contains("StudentID"));
     assert!(text.contains("Degree Audit Plan Name:\tNew Plan"));
 
-    let pdf = degree_format::pdf(&plan, 1_759_500_000, true);
+    let pdf = degree_format::pdf(&plan, 1_759_500_000);
     let again = degree_format::parse(&degree_format::pdf_text(&pdf), None)
         .unwrap()
         .plan;
@@ -1117,8 +1118,11 @@ fn watchlist_links_sync_and_disclaimer() {
         added_at: 0.0,
         last_seats_remaining: 0,
         last_waitlist_remaining: 0,
+        last_waitlist_count: None,
+        waitlist_room_unknown: false,
         seat_capacity: 40,
         last_checked_at: None,
+        is_missing: false,
         notify_on_waitlist: true,
         last_notified_at: None,
     };
@@ -1158,6 +1162,13 @@ fn watchlist_links_sync_and_disclaimer() {
     assert!(legal::UNOFFICIAL_NOTICE.contains("Not affiliated"));
     assert!(legal::UNOFFICIAL_NOTICE.contains("Northeastern"));
     assert!(legal::UNOFFICIAL_NOTICE.contains("Sandbox"));
+    for disclosure in [
+        "Course lookups, section refreshes and seat checks send the term code with the course or CRN to nubanner.neu.edu",
+        "without a click on Refresh",
+        "contacts only these two hosts",
+    ] {
+        assert!(legal::PRIVACY_NOTICE.contains(disclosure), "{disclosure}");
+    }
 
     let local = sync::Record {
         key: "schedule:a".into(),
@@ -1214,7 +1225,7 @@ fn watchlist_links_sync_and_disclaimer() {
     plan.student_id = Some("1".into());
     let mut data = UserData::default();
     data.degree_plans.push(plan);
-    let exported = store::export_json(&data, false);
+    let exported = store::export_json(&data);
     assert!(!exported.contains("Hidden"));
     assert!(is_coop_note("Satisfied through a co-op"));
     assert!(unchecked_reason("Minimum 2.000 GPA required").is_some());

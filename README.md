@@ -12,9 +12,11 @@ The notices in the app call this an independent Linux adaptation of [SearchNEU](
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
+The app has no accounts, analytics or tracking. It saves your data in a local `user.json`. If you enable **Sync with a folder**, desktop saves also write a copy to the folder you choose. That copy includes schedules, degree plans, the watchlist, saved courses, recent courses, search history and preferences. Anyone with access to that folder can read the copy. On launch the app reads the folder copy if it is newer than the local file. If the folder copy cannot be read, contains a record, plan revision entry, app preferences block or schedule preferences block that fails to decode or has a newer file version, the app leaves it unchanged, shows the reason in a banner and stops writing to the folder. Changes are still saved in the local file. To resume, repair the folder copy and choose **Read Folder Copy**, which replaces the local data, or choose **Replace Folder Copy** to overwrite it with the local data. The seat timer writes only to the local file.
 
-Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+Degree-audit PDFs are processed locally. The app skips student name and ID headers. Older local plans may still contain those fields. Exports, folder sync and the local MCP server omit them, the imported PDF filename and the sync folder path.
+
+Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Course lookups, section refreshes and seat checks send the term code with the course or CRN. Opening a course can do this without a click on Refresh. Loading degree requirements reads a page on `catalog.northeastern.edu`. The app contacts only these two hosts. Website links open in your browser.
 
 ## What it does
 
@@ -36,7 +38,9 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
 
-**Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
+**Watchlist.** **Watch** on a section adds it. **Check seats** and the seat timer send Banner the term code, subject and course number of each watched course. The app matches the returned sections by course and CRN on this device. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it. A section Banner stops listing reads "No longer listed" until a later check finds it. If a section had a queue and Banner's response leaves out its waitlist, that check is reported as failed and the last counts stay. If Banner gives a queue count without enough information to determine waitlist room, the row omits the number of available spots.
+
+**Damaged data file.** The window opens read-only if `user.json` cannot be read, is not a JSON object, has a non-integer or newer file version, or contains a watchlist entry, schedule, schedule preferences block, degree plan, saved course, recent course, search history entry, dismissed suggestion, plan revision entry or app preferences block that fails to decode. A banner explains the problem. You can view the records that loaded. Neither the window nor the seat timer writes to the damaged file. Repair it and choose **Reload** to edit again. If a change cannot be saved, it is undone and a message says so.
 
 **Other pages.** Subjects lists courses in one subject. Professors lists people teaching this term. Free rooms draws each room from 7:00 AM to 10:00 PM (green is free, gray is a class). A course that is not in the open term is looked up from Banner. If Banner does not list it, the page says so and offers a catalog link.
 
@@ -49,7 +53,7 @@ Shortcuts:
 | Ctrl+N | New schedule |
 | Shift+Ctrl+N | New degree plan |
 | Ctrl+O | Import a degree-plan PDF |
-| Ctrl+E | Export the local user file as JSON |
+| Ctrl+E | Export data as JSON |
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
 | Ctrl+, | Settings |

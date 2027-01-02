@@ -376,7 +376,14 @@ fn old_files_take_the_default_and_a_refresh_clamps_a_saved_choice() {
 
     let widened = readings(2.0, 6.0, Some(4.0));
     let algorithms = fixed("3000", 4.0);
-    planlogic::clamp_saved_credits(&mut data, &[widened, algorithms]);
+    let other = SchedulePlan {
+        id: uuid::Uuid::new_v4(),
+        term_code: "202730".into(),
+        ..data.plans[0].clone()
+    };
+    data.plans.push(other.clone());
+    planlogic::clamp_saved_credits(&mut data, "202710", &[widened, algorithms]);
+    assert_eq!(data.plans[1], other);
 
     assert_eq!(data.plans[0].courses[0].credits, Some(4.0));
     assert_eq!(data.plans[0].courses[1].credits, Some(6.0));

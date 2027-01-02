@@ -166,12 +166,12 @@ fn refresh_remote_terms(shell: &Rc<RefCell<Shell>>) {
 }
 
 pub fn index_for_code(code: &str) -> Option<CatalogIndex> {
-    if let Some(mut catalog) = catalog::load_cached(code) {
-        catalog.recompute_postreqs();
-        return Some(CatalogIndex::build(catalog));
-    }
-    let path = archive::bundled_catalog_path_for(code)?;
-    let mut catalog = archive::read(&path).ok()?;
+    let mut catalog = catalog::load_cached(code).or_else(|| {
+        let path = archive::bundled_catalog_path_for(code)?;
+        archive::read(&path)
+            .ok()
+            .filter(|catalog| catalog.term.code == code)
+    })?;
     catalog.recompute_postreqs();
     Some(CatalogIndex::build(catalog))
 }
@@ -277,33 +277,69 @@ fn switch_term(shell: &Rc<RefCell<Shell>>, code: &str) {
     });
 }
 
-fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
+pub(super) fn install_index(shell: &Rc<RefCell<Shell>>, index: CatalogIndex) {
     let code = index.catalog.term.code.clone();
     {
         let shell_ref = shell.borrow();
         let mut state = shell_ref.state.borrow_mut();
         state.data.preferences.selected_term_code = Some(code.clone());
-        planlogic::clamp_saved_credits(&mut state.data, &index.catalog.courses);
-        state.index = index;
+        planlogic::clamp_saved_credits(&mut state.data, &code, &index.catalog.courses);
+        state.index = Arc::new(index);
+        state.plan = current_plan_id(&state);
         state.generated.clear();
         state.course = None;
         state.offering = OfferingHistory::empty();
         state.course_notes.clear();
-        // Lookups in flight were for the old term. Their answers must not land here.
-        shell_ref.lookups.borrow_mut().reset();
-        persist(&mut state);
+        // An open course window keeps its term, so its lookup still has a page to fill.
+        let windows = shell_ref.windows.borrow();
+        shell_ref.lookups.borrow_mut().reset(|term, key| {
+            let name = course_window_name(term, key);
+            windows
+                .iter()
+                .any(|w| w.widget_name().as_str() == name && w.is_visible())
+        });
+        // A read-only window can still browse other terms.
+        if state.load_error.is_none() {
+            persist(&mut state);
+        }
     }
     let terms = known_terms(&shell.borrow().state.borrow().index);
     apply_term_model(shell, &terms, &code);
     refresh(shell);
 }
 
-pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live: bool) {
-    let (term, token, mut catalog) = {
+fn course_index(active: &Arc<CatalogIndex>, term: &str) -> Option<Arc<CatalogIndex>> {
+    if active.catalog.term.code == term {
+        Some(active.clone())
+    } else {
+        index_for_code(term).map(Arc::new)
+    }
+}
+
+fn window_index(shell: &Rc<RefCell<Shell>>, term: &str) -> Option<Arc<CatalogIndex>> {
+    let index = course_index(&shell.borrow().state.borrow().index, term);
+    if index.is_none() {
+        toast(shell, &format!("Download term {term} to open this course."));
+    }
+    index
+}
+
+pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, term: &str, key: &CourseKey) {
+    if let Some(index) = window_index(shell, term) {
+        request_course(shell, &index, key, true);
+    }
+}
+
+pub(super) fn request_course(
+    shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
+    key: &CourseKey,
+    live: bool,
+) {
+    let term = &index.catalog.term.code;
+    let token = format!("{term}|{key}");
+    let mut catalog = {
         let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        let term = state.index.catalog.term.code.clone();
-        let token = format!("{term}|{key}");
         if shell_ref.course_loading.borrow().contains(&token) {
             if live {
                 toast(
@@ -317,10 +353,10 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
             if shell_ref.details_attempted.borrow().contains(&token) {
                 return;
             }
-            let Some(course) = state.index.course(key) else {
+            let Some(course) = index.course(key) else {
                 return;
             };
-            let needs_details = state.index.sections_for(key).iter().any(|section| {
+            let needs_details = index.sections_for(key).iter().any(|section| {
                 !course.details_loaded
                     || section.instructors.is_none()
                     || section.restrictions.is_none()
@@ -335,8 +371,9 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                 .insert(token.clone());
         }
         shell_ref.course_loading.borrow_mut().insert(token.clone());
-        (term, token, state.index.catalog.clone())
+        index.catalog.clone()
     };
+    let term = term.to_owned();
     if live {
         toast(shell, "Asking Banner for current sections…");
     }
@@ -364,23 +401,9 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
             }
         };
         shell.borrow().course_loading.borrow_mut().remove(&token);
-        if shell.borrow().state.borrow().index.catalog.term.code != term {
-            return glib::ControlFlow::Break;
-        }
         match result {
             Ok(Some(update)) => {
-                let saved = {
-                    let shell_ref = shell.borrow();
-                    let mut state = shell_ref.state.borrow_mut();
-                    state.index.with_course_refresh(&key, update).map(|index| {
-                        let saved = catalog::save_cached(&index.catalog);
-                        state.index = index;
-                        state.generated.clear();
-                        state.picked = 0;
-                        saved
-                    })
-                };
-                if let Some(saved) = saved {
+                if let Some(saved) = install_course_refresh(&shell, &term, &key, update) {
                     if live {
                         shell
                             .borrow()
@@ -388,8 +411,6 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                             .borrow_mut()
                             .insert(token.clone());
                     }
-                    replace_course_window(&shell, &key);
-                    refresh(&shell);
                     match saved {
                         Err(error) => toast(
                             &shell,
@@ -398,6 +419,8 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
                         Ok(()) if live => toast(&shell, "Updated sections from Banner"),
                         Ok(()) => {}
                     }
+                } else {
+                    toast(&shell, &format!("Could not update sections for term {term}. Reopen the course to retry."));
                 }
             }
             Ok(None) => toast(&shell, "Banner returned no sections. Showing cached data."),
@@ -410,56 +433,80 @@ pub(super) fn load_live_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey, live
     });
 }
 
-pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    remember_recent(shell, key);
-    {
+/// A term can change while Banner is working. Merge into the latest index
+/// for this window, leaving the selected term and its schedules alone.
+fn install_course_refresh(
+    shell: &Rc<RefCell<Shell>>,
+    term: &str,
+    key: &CourseKey,
+    update: TermCatalog,
+) -> Option<Result<(), String>> {
+    let index = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let token = format!("{}|{key}", state.index.catalog.term.code);
+        course_index(&state.index, term)?.with_course_refresh(key, update)?
+    };
+    let course = index.course(key)?;
+    let saved = catalog::save_cached(&index.catalog);
+    replace_course_window(shell, term, key, || {
+        listed_course_page(shell, &index, course, false)
+    });
+    if shell.borrow().state.borrow().index.catalog.term.code == term {
+        {
+            let shell_ref = shell.borrow();
+            let mut state = shell_ref.state.borrow_mut();
+            state.index = Arc::new(index);
+            state.generated.clear();
+            state.picked = 0;
+        }
+        refresh(shell);
+    }
+    Some(saved)
+}
+
+pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
+    let index = shell.borrow().state.borrow().index.clone();
+    open_course_in(shell, &index, key);
+}
+
+fn open_course_in(shell: &Rc<RefCell<Shell>>, index: &CatalogIndex, key: &CourseKey) {
+    let term = index.catalog.term.code.clone();
+    remember_recent(shell, &term, key);
+    {
+        let shell_ref = shell.borrow();
+        let token = format!("{term}|{key}");
         if !shell_ref.course_loading.borrow().contains(&token) {
             shell_ref.details_attempted.borrow_mut().remove(&token);
         }
-    }
-    {
-        let shell_ref = shell.borrow();
-        let term = shell_ref.state.borrow().index.catalog.term.code.clone();
         // Opening the course again retries a lookup that failed.
         shell_ref.lookups.borrow_mut().forget_failed(&term, key);
     }
-    let page = course_page(shell, key, false);
-    page.set_vexpand(true);
-    let clamp = adw::Clamp::new();
-    clamp.set_maximum_size(760);
-    clamp.set_tightening_threshold(480);
-    clamp.set_vexpand(true);
-    clamp.set_child(Some(&page));
-    let title = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state
-            .index
-            .course(key)
-            .map(|course| format!("{} · {}", course.code(), course.title))
-            .or_else(|| {
-                state
-                    .course_notes
-                    .get(key)
-                    .map(|info| format!("{} · {}", info.key, info.title))
-            })
-            .unwrap_or_else(|| key.to_string())
-    };
+    let clamp = course_window_frame(&course_page(shell, index, key, false));
+    let title = index
+        .course(key)
+        .map(|course| format!("{} · {}", course.code(), course.title))
+        .or_else(|| {
+            let shell_ref = shell.borrow();
+            let state = shell_ref.state.borrow();
+            state
+                .course_notes
+                .get(key)
+                .filter(|_| state.index.catalog.term.code == term)
+                .map(|info| format!("{} · {}", info.key, info.title))
+        })
+        .unwrap_or_else(|| key.to_string());
     let window = adw::Window::builder()
-        .title(&title)
+        .title(format!("{title} · {term}"))
         .default_width(760)
         .default_height(680)
         .content(&clamp)
         .build();
-    window.set_widget_name(&super::course_window_name(key));
+    let name = course_window_name(&term, key);
+    window.set_widget_name(&name);
     window.connect_close_request({
         let shell = shell.clone();
         let key = key.clone();
         move |closing| {
-            let name = super::course_window_name(&key);
             let shell_ref = shell.borrow();
             let other_open = shell_ref
                 .windows
@@ -467,7 +514,6 @@ pub fn open_course_window(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 .iter()
                 .any(|w| w != closing && w.widget_name().as_str() == name && w.is_visible());
             if !other_open {
-                let term = shell_ref.state.borrow().index.catalog.term.code.clone();
                 shell_ref.lookups.borrow_mut().leave(&term, &key);
             }
             glib::Propagation::Proceed
@@ -554,17 +600,12 @@ fn catalog_link_button(key: &CourseKey, term_code: &str) -> gtk::Button {
 
 pub fn missing_course_page(
     shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
     key: &CourseKey,
     preview: bool,
 ) -> gtk::Widget {
-    let (term_code, term_name) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.catalog.term.name(),
-        )
-    };
+    let term_code = index.catalog.term.code.clone();
+    let term_name = index.catalog.term.name();
     let known = shell
         .borrow()
         .lookups
@@ -573,7 +614,7 @@ pub fn missing_course_page(
         .cloned();
     match known {
         Some(course_page::PageState::Found(page)) => {
-            return render_missing_course(shell, key, &page.info, Some(&page), preview);
+            return render_missing_course(shell, index, key, &page.info, Some(&page), preview);
         }
         Some(course_page::PageState::Failed(message)) => {
             let (heading, body) = course_page::failed_copy(key, &term_name, &message);
@@ -587,12 +628,17 @@ pub fn missing_course_page(
                 let key = key.clone();
                 let term_code = term_code.clone();
                 move |_| {
+                    let Some(index) = window_index(&shell, &term_code) else {
+                        return;
+                    };
                     shell
                         .borrow()
                         .lookups
                         .borrow_mut()
                         .forget_failed(&term_code, &key);
-                    replace_course_window(&shell, &key);
+                    replace_course_window(&shell, &term_code, &key, || {
+                        course_page(&shell, &index, &key, false)
+                    });
                 }
             });
             root.append(&retry);
@@ -611,19 +657,24 @@ pub fn missing_course_page(
         Some(course_page::PageState::Loading) => return loading_page(key, preview),
         None => {}
     }
-    if let Some(info) = shell.borrow().state.borrow().course_notes.get(key).cloned() {
-        return render_missing_course(shell, key, &info, None, preview);
+    let active = shell.borrow().state.borrow().index.catalog.term.code == term_code;
+    if active {
+        if let Some(info) = shell.borrow().state.borrow().course_notes.get(key).cloned() {
+            return render_missing_course(shell, index, key, &info, None, preview);
+        }
     }
-    if let Some(info) = find_local_course(shell, key) {
-        shell
-            .borrow()
-            .state
-            .borrow_mut()
-            .course_notes
-            .insert(key.clone(), info.clone());
-        return render_missing_course(shell, key, &info, None, preview);
+    if let Some(info) = find_local_course(&term_code, key) {
+        if active {
+            shell
+                .borrow()
+                .state
+                .borrow_mut()
+                .course_notes
+                .insert(key.clone(), info.clone());
+        }
+        return render_missing_course(shell, index, key, &info, None, preview);
     }
-    start_banner_lookup(shell, key);
+    start_banner_lookup(shell, index, key);
     loading_page(key, preview)
 }
 
@@ -639,12 +690,7 @@ fn loading_page(key: &CourseKey, preview: bool) -> gtk::Widget {
     page_frame(&root, preview)
 }
 
-fn find_local_course(shell: &Rc<RefCell<Shell>>, key: &CourseKey) -> Option<CourseInfo> {
-    let current_code = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state.index.catalog.term.code.clone()
-    };
+fn find_local_course(current_code: &str, key: &CourseKey) -> Option<CourseInfo> {
     for code in archive::bundled_term_codes() {
         if code == current_code {
             continue;
@@ -686,22 +732,15 @@ fn poll_lookup(rx: &std::sync::mpsc::Receiver<LookupResult>) -> Option<LookupRes
     }
 }
 
-fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
-    let (term, subjects) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.catalog.subjects.clone(),
-        )
-    };
-    let Some(ticket) = shell.borrow().lookups.borrow_mut().begin(&term, key) else {
+fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, index: &CatalogIndex, key: &CourseKey) {
+    let term = &index.catalog.term.code;
+    let Some(ticket) = shell.borrow().lookups.borrow_mut().begin(term, key) else {
         return;
     };
     let (tx, rx) = std::sync::mpsc::channel();
     shell.borrow().lookup_queue.push(LookupJob {
         ticket: ticket.clone(),
-        subjects,
+        subjects: index.catalog.subjects.clone(),
         reply: tx,
     });
 
@@ -713,8 +752,8 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
         let key = ticket.key().clone();
         let (applied, was_found) = {
             let shell_ref = shell.borrow();
-            let current_term = shell_ref.state.borrow().index.catalog.term.code.clone();
-            let name = course_window_name(&key);
+            let active = shell_ref.state.borrow().index.catalog.term.code == ticket.term();
+            let name = course_window_name(ticket.term(), &key);
             let window_open = shell_ref
                 .windows
                 .borrow()
@@ -724,13 +763,13 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
                 Ok(Some(page)) => Some(page.info.clone()),
                 _ => None,
             };
-            let was_found = found.is_some();
+            let was_found = active && found.is_some();
             let applied =
                 shell_ref
                     .lookups
                     .borrow_mut()
-                    .finish(&ticket, &current_term, window_open, result);
-            if applied == course_page::Applied::Stored {
+                    .finish(&ticket, ticket.term(), window_open, result);
+            if active && applied == course_page::Applied::Stored {
                 if let Some(info) = found {
                     shell_ref
                         .state
@@ -742,7 +781,11 @@ fn start_banner_lookup(shell: &Rc<RefCell<Shell>>, key: &CourseKey) {
             (applied, was_found)
         };
         if applied == course_page::Applied::Stored {
-            replace_course_window(&shell, &key);
+            if let Some(index) = window_index(&shell, ticket.term()) {
+                replace_course_window(&shell, ticket.term(), &key, || {
+                    course_page(&shell, &index, &key, false)
+                });
+            }
             if was_found {
                 refresh(&shell);
             }
@@ -777,6 +820,7 @@ fn extra_section<T>(
 
 fn render_missing_course(
     shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
     key: &CourseKey,
     info: &CourseInfo,
     extras: Option<&course_page::MissingCoursePage>,
@@ -785,29 +829,15 @@ fn render_missing_course(
     let root = page_root();
 
     let bar = wrapping_box();
-    let save = gtk::Button::with_label("Save");
-    save.connect_clicked({
-        let shell = shell.clone();
-        let key = key.clone();
-        move |_| save_course(&shell, &key)
-    });
-    bar.append(&save);
-
-    let (term_code, term_name) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        (
-            state.index.catalog.term.code.clone(),
-            state.index.catalog.term.name(),
-        )
-    };
-
-    bar.append(&catalog_link_button(key, &term_code));
+    let term_code = index.catalog.term.code.as_str();
+    let term_name = index.catalog.term.name();
+    bar.append(&save_course_button(shell, term_code, key));
+    bar.append(&catalog_link_button(key, term_code));
     root.append(&bar);
 
     root.append(&page_title(&format!("{}  {}", key, info.title)));
 
-    let availability = info.availability_label(&term_code, &term_name);
+    let availability = info.availability_label(term_code, &term_name);
     let subtitle = if let Some(credits) = info.credits_label() {
         format!("{credits} · {availability}")
     } else {
@@ -830,11 +860,11 @@ fn render_missing_course(
 
     if let Some(prereq) = &info.prerequisites {
         root.append(&heading_label("Prerequisites"));
-        root.append(&requisite_block(shell, prereq, "Prerequisites"));
+        root.append(&requisite_block(shell, index, prereq, "Prerequisites"));
     }
     if let Some(coreq) = &info.corequisites {
         root.append(&heading_label("Corequisites"));
-        root.append(&requisite_block(shell, coreq, "Corequisites"));
+        root.append(&requisite_block(shell, index, coreq, "Corequisites"));
     }
 
     if let Some(page) = extras {
@@ -856,21 +886,16 @@ fn render_missing_course(
         }
     }
 
-    let dependents: Vec<CourseKey> = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        state
-            .index
-            .courses
-            .iter()
-            .filter(|c| {
-                c.prereqs
-                    .as_ref()
-                    .is_some_and(|r| r.referenced_courses().contains(key))
-            })
-            .map(|c| c.key())
-            .collect()
-    };
+    let dependents: Vec<CourseKey> = index
+        .courses
+        .iter()
+        .filter(|c| {
+            c.prereqs
+                .as_ref()
+                .is_some_and(|r| r.referenced_courses().contains(key))
+        })
+        .map(|c| c.key())
+        .collect();
     if !dependents.is_empty() {
         root.append(&heading_label("Leads to"));
         root.append(&selectable(
@@ -930,33 +955,28 @@ pub fn attach_named_course_drag(widget: &impl IsA<gtk::Widget>) {
 
 pub fn requisite_block(
     shell: &Rc<RefCell<Shell>>,
+    index: &CatalogIndex,
     requisite: &Requisite,
     title: &str,
 ) -> gtk::Widget {
-    let (offered, completed, equivalences) = {
+    let (completed, equivalences) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        let offered: HashSet<CourseKey> = state
-            .index
-            .courses
-            .iter()
-            .map(|course| course.key())
-            .collect();
         let plan = state.data.primary_degree_plan();
         let completed: HashSet<CourseKey> = plan
             .map(|plan| plan.completed_keys().into_iter().collect())
             .unwrap_or_default();
-        let equivalences = CourseEquivalences::from_cross_listed(&state.index).merging(
+        let equivalences = CourseEquivalences::from_cross_listed(index).merging(
             &CourseEquivalences::from_declarations(
                 plan.map(|plan| plan.course_equivalences.as_slice())
                     .unwrap_or(&[]),
             ),
         );
-        (offered, completed, equivalences)
+        (completed, equivalences)
     };
     let Some(layout) = RequisiteLayout::build(
         requisite,
-        |key| offered.contains(key),
+        |key| index.course(key).is_some(),
         |key| {
             if completed.contains(key) {
                 return (true, None);
@@ -971,20 +991,31 @@ pub fn requisite_block(
         return dim_label("None listed").upcast();
     };
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    box_.append(&draw_layout(shell, &layout));
+    let open: OpenRequisite = Rc::new({
+        let shell = shell.clone();
+        let term = index.catalog.term.code.clone();
+        move |key| {
+            if let Some(index) = window_index(&shell, &term) {
+                open_course_in(&shell, &index, key);
+            }
+        }
+    });
+    box_.append(&draw_layout(&open, &layout));
     box_.append(&dim_label(&layout.spoken_description(title)));
     box_.upcast()
 }
 
-fn draw_layout(shell: &Rc<RefCell<Shell>>, layout: &RequisiteLayout) -> gtk::Widget {
+type OpenRequisite = Rc<dyn Fn(&CourseKey)>;
+
+fn draw_layout(open: &OpenRequisite, layout: &RequisiteLayout) -> gtk::Widget {
     match layout {
-        RequisiteLayout::Item(item) => chip(shell, item),
-        RequisiteLayout::Group(group) => chip_row(shell, &group.items, group.kind),
+        RequisiteLayout::Item(item) => chip(open, item),
+        RequisiteLayout::Group(group) => chip_row(open, &group.items, group.kind),
         RequisiteLayout::Checklist(list) => {
             let box_ = gtk::Box::new(gtk::Orientation::Vertical, 4);
             box_.append(&dim_label("All of these"));
             for part in &list.parts {
-                box_.append(&draw_part(shell, part));
+                box_.append(&draw_part(open, part));
             }
             box_.upcast()
         }
@@ -998,7 +1029,7 @@ fn draw_layout(shell: &Rc<RefCell<Shell>>, layout: &RequisiteLayout) -> gtk::Wid
                 let branch = gtk::Box::new(gtk::Orientation::Vertical, 4);
                 branch.add_css_class("card");
                 branch.add_css_class("req-branch");
-                branch.append(&draw_path(shell, &path.content));
+                branch.append(&draw_path(open, &path.content));
                 box_.append(&branch);
             }
             box_.upcast()
@@ -1006,25 +1037,25 @@ fn draw_layout(shell: &Rc<RefCell<Shell>>, layout: &RequisiteLayout) -> gtk::Wid
     }
 }
 
-fn draw_path(shell: &Rc<RefCell<Shell>>, content: &PathContent) -> gtk::Widget {
+fn draw_path(open: &OpenRequisite, content: &PathContent) -> gtk::Widget {
     match content {
-        PathContent::Item(item) => chip(shell, item),
-        PathContent::Group(group) => chip_row(shell, &group.items, group.kind),
+        PathContent::Item(item) => chip(open, item),
+        PathContent::Group(group) => chip_row(open, &group.items, group.kind),
         PathContent::Checklist(list) => {
-            draw_layout(shell, &RequisiteLayout::Checklist(list.clone()))
+            draw_layout(open, &RequisiteLayout::Checklist(list.clone()))
         }
     }
 }
 
-fn draw_part(shell: &Rc<RefCell<Shell>>, part: &RequisitePart) -> gtk::Widget {
+fn draw_part(open: &OpenRequisite, part: &RequisitePart) -> gtk::Widget {
     match part {
-        RequisitePart::Item(item) => chip(shell, item),
-        RequisitePart::Group(group) => chip_row(shell, &group.items, group.kind),
-        RequisitePart::Expression(node) => draw_layout(shell, &RequisiteLayout::from_node(node)),
+        RequisitePart::Item(item) => chip(open, item),
+        RequisitePart::Group(group) => chip_row(open, &group.items, group.kind),
+        RequisitePart::Expression(node) => draw_layout(open, &RequisiteLayout::from_node(node)),
     }
 }
 
-fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind) -> gtk::Widget {
+fn chip_row(open: &OpenRequisite, items: &[RequisiteItem], kind: GroupKind) -> gtk::Widget {
     let row = gtk::FlowBox::new();
     row.set_selection_mode(gtk::SelectionMode::None);
     row.set_column_spacing(6);
@@ -1038,12 +1069,12 @@ fn chip_row(shell: &Rc<RefCell<Shell>>, items: &[RequisiteItem], kind: GroupKind
         if index > 0 {
             row.insert(&dim_label(word), -1);
         }
-        row.insert(&chip(shell, item), -1);
+        row.insert(&chip(open, item), -1);
     }
     row.upcast()
 }
 
-fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
+fn chip(open: &OpenRequisite, item: &RequisiteItem) -> gtk::Widget {
     let text = match &item.kind {
         ItemKind::Course(key) => {
             if let Some(via) = &item.via {
@@ -1070,8 +1101,8 @@ fn chip(shell: &Rc<RefCell<Shell>>, item: &RequisiteItem) -> gtk::Widget {
     }
     if let Some(key) = item.course_key().cloned() {
         button.connect_clicked({
-            let shell = shell.clone();
-            move |_| open_course_window(&shell, &key)
+            let open = open.clone();
+            move |_| open(&key)
         });
     }
     button.upcast()
@@ -1616,8 +1647,7 @@ fn apply_drop(shell: &Rc<RefCell<Shell>>, payload: &str, term_id: Uuid, position
             return false;
         }
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
-        true
+        persist(&mut state)
     };
     if moved {
         refresh(shell);
@@ -1645,7 +1675,9 @@ fn apply_move(shell: &Rc<RefCell<Shell>>, suggestion: &reorder::Suggestion) {
         };
         reorder::apply(suggestion, plan);
         plan.updated_at = Some(now_secs().to_string());
-        persist(&mut state);
+        if !persist(&mut state) {
+            return;
+        }
     }
     toast(shell, &suggestion.title);
     refresh(shell);
@@ -2805,6 +2837,575 @@ fn dismiss_equivalence(shell: &Rc<RefCell<Shell>>, taken: &CourseKey, counts_as:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn descendants(root: &gtk::Widget) -> Vec<gtk::Widget> {
+        let mut widgets = Vec::new();
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            widgets.extend(descendants(&widget));
+            widgets.push(widget);
+        }
+        widgets
+    }
+
+    fn watch_controls_name_the_course_term_and_crn(shell: &Rc<RefCell<Shell>>) {
+        let page = watch_page(shell);
+        let controls: Vec<_> = descendants(&page)
+            .into_iter()
+            .filter(|widget| {
+                widget.is::<gtk::CheckButton>()
+                    || widget
+                        .downcast_ref::<gtk::Button>()
+                        .is_some_and(|button| button.label().as_deref() == Some("Remove"))
+            })
+            .collect();
+        assert_eq!(controls.len(), 4);
+        for (row, term) in controls.as_chunks::<2>().0.iter().zip(["202710", "202730"]) {
+            for (control, action) in row.iter().zip(["Waitlist", "Remove"]) {
+                let expected =
+                    std::ffi::CString::new(format!("{action}, CS 3000, term {term}, CRN 1"))
+                        .unwrap();
+                // GTK's variadic test helper has no safe Rust wrapper. Label takes
+                // one string, live for the call. GTK owns no part of the input.
+                let mismatch: Option<glib::GString> = unsafe {
+                    glib::translate::from_glib_full(gtk::ffi::gtk_test_accessible_check_property(
+                        control.upcast_ref::<gtk::Accessible>().as_ptr(),
+                        gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL,
+                        expected.as_ptr(),
+                    ))
+                };
+                assert_eq!(mismatch, None, "expected {expected:?}");
+            }
+        }
+    }
+
+    fn mismatched_watch_cache_leaves_the_schedule_alone(shell: &Rc<RefCell<Shell>>) {
+        let wrong = catalog::cache_path("209910");
+        std::fs::copy(catalog::cache_path("202710"), &wrong).unwrap();
+        let before = store::load();
+        let windows = shell.borrow().windows.borrow().len();
+        let plan = schedule_snapshot(shell).plan;
+        let watch = WatchItem {
+            term_code: "209910".into(),
+            ..WatchItem::seed(&crate::ui::watch_tests::index("209910", 1).catalog.sections[0])
+        };
+        open_watch(shell, &watch);
+        assert!(index_for_code("209910").is_none());
+        assert_eq!(shell.borrow().windows.borrow().len(), windows);
+        assert_eq!(
+            shell.borrow().state.borrow().index.catalog.term.code,
+            "202730"
+        );
+        assert_eq!(schedule_snapshot(shell).plan, plan);
+        assert_eq!(store::load(), before);
+        std::fs::remove_file(wrong).unwrap();
+    }
+
+    fn fall_requisites_use_the_window_catalog(shell: &Rc<RefCell<Shell>>, window: &adw::Window) {
+        let widgets = descendants(window.upcast_ref());
+        let chip = |text: &str| {
+            widgets
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+                .find(|button| {
+                    button.has_css_class("req-chip") && button.label().as_deref() == Some(text)
+                })
+                .unwrap()
+        };
+        assert!(!chip("CS 2000").has_css_class("req-grey"));
+        assert!(chip("CS 2999").has_css_class("req-grey"));
+        assert!(chip("CS 2100 via DS 2100").has_css_class("suggested-action"));
+        for spoken in [
+            "Prerequisites: one of CS 2000 or CS 2999.",
+            "Corequisites: CS 2100 (completed via DS 2100).",
+        ] {
+            assert!(
+                widgets
+                    .iter()
+                    .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+                    .any(|label| label.text().as_str() == spoken),
+                "{spoken}"
+            );
+        }
+        let plan = schedule_snapshot(shell).plan;
+        for (label, code) in [("CS 2000", "CS 2000"), ("CS 2100 via DS 2100", "CS 2100")] {
+            chip(label).emit_clicked();
+            let key = CourseKey::parse(code).unwrap();
+            let opened = shell.borrow().windows.borrow().last().unwrap().clone();
+            assert_eq!(
+                opened.widget_name().as_str(),
+                course_window_name("202710", &key)
+            );
+            assert!(find_named(opened.upcast_ref(), "watch-section").is_some());
+            let saved = store::load();
+            assert_eq!(saved.recents[0].term_code, "202710");
+            assert_eq!(saved.recents[0].key, key);
+            assert_eq!(
+                shell.borrow().state.borrow().index.catalog.term.code,
+                "202730"
+            );
+            assert_eq!(schedule_snapshot(shell).plan, plan);
+            opened.close();
+        }
+    }
+
+    #[test]
+    fn course_windows_keep_their_term_through_refresh_and_close() {
+        // GTK owns the process main context. Isolate it and the two test
+        // catalogs from the desktop and the rest of the test suite.
+        let Ok(id) = std::env::var("TERMORGANIZE_WINDOW_TEST") else {
+            let id = Uuid::new_v4().to_string();
+            let dir = std::env::temp_dir().join(&id);
+            let status = std::process::Command::new("xvfb-run")
+                .arg("-a")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui::gap::tests::course_windows_keep_their_term_through_refresh_and_close",
+                ])
+                .env("TERMORGANIZE_DATA", &dir)
+                .env("TERMORGANIZE_WINDOW_TEST", id)
+                .env("GDK_BACKEND", "x11")
+                .env("GSK_RENDERER", "cairo")
+                .env("GTK_A11Y", "test")
+                .status();
+            if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                eprintln!("Install xvfb to run the course window test");
+                return;
+            }
+            assert!(status.unwrap().success());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = std::env::temp_dir().join(Uuid::parse_str(&id).unwrap().to_string());
+        assert_eq!(store::data_dir(), dir);
+        std::fs::create_dir(&dir).unwrap();
+        use crate::ui::watch_tests::index;
+        let (a, b) = ("202710", "202730");
+        let key = CourseKey::parse("CS 3000").unwrap();
+        let mut fall = index(a, 1).catalog;
+        for (subject, number, crn) in [
+            ("CS", "2000", "2"),
+            ("CS", "2100", "3"),
+            ("DS", "2100", "4"),
+        ] {
+            let mut course = fall.courses[0].clone();
+            course.subject = subject.into();
+            course.number = number.into();
+            fall.courses.push(course);
+            let mut section = fall.sections[0].clone();
+            section.crn = crn.into();
+            section.subject = subject.into();
+            section.number = number.into();
+            if crn == "3" {
+                section.cross_list_crns.push("4".into());
+            }
+            fall.sections.push(section);
+        }
+        catalog::save_cached(&fall).unwrap();
+        catalog::save_cached(&index(b, 2).catalog).unwrap();
+        let mut data = UserData::default();
+        data.add_degree_plan(DegreePlan {
+            completed: vec![DegreePlanCourse::catalog(
+                CourseKey::parse("DS 2100").unwrap(),
+                "Example",
+                4.,
+            )],
+            ..DegreePlan::default()
+        });
+        let plan_b = data.create_plan("Spring", b);
+        let plan_a = data.create_plan("Fall", a);
+        data.preferences.selected_term_code = Some(a.into());
+        data.preferences.has_completed_onboarding = true;
+        store::save(&data).unwrap();
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let shell = present(&app, None, true).unwrap();
+        open_course_window(&shell, &key);
+        switch_term(&shell, b);
+        open_course_window(&shell, &key);
+        let windows = shell.borrow().windows.borrow().clone();
+        assert_eq!(windows.len(), 2);
+        let watch_both = |counts: [i32; 2]| {
+            for window in &windows {
+                find_named(window.upcast_ref(), "watch-section")
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+                    .emit_clicked();
+            }
+            let saved = store::load();
+            let watches: Vec<_> = saved
+                .watchlist
+                .iter()
+                .map(|w| (w.id(), w.last_seats_remaining))
+                .collect();
+            assert_eq!(
+                watches,
+                [
+                    ("202710|1".into(), counts[0]),
+                    ("202730|1".into(), counts[1])
+                ]
+            );
+            watch_controls_name_the_course_term_and_crn(&shell);
+            for watch in saved.watchlist {
+                remove_watch(&shell, &watch.id());
+            }
+        };
+        mismatched_watch_cache_leaves_the_schedule_alone(&shell);
+        watch_both([1, 2]);
+        install_course_refresh(&shell, b, &key, index(b, 3).catalog)
+            .unwrap()
+            .unwrap();
+        watch_both([1, 3]);
+        {
+            let shell_ref = shell.borrow();
+            let state = shell_ref.state.borrow();
+            let source = course_index(&state.index, a).unwrap();
+            assert_eq!(source.catalog.term.code, a);
+            assert!(course_index(&state.index, "209910").is_none());
+        }
+        let mut refreshed = index(a, 4).catalog;
+        refreshed.courses[0].prereqs = Some(Requisite::Or(vec![
+            Requisite::Course(CourseKey::parse("CS 2999").unwrap()),
+            Requisite::Course(CourseKey::parse("CS 2000").unwrap()),
+        ]));
+        refreshed.courses[0].coreqs = Some(Requisite::Course(CourseKey::parse("CS 2100").unwrap()));
+        refreshed.courses[0].min_credits = 1.;
+        refreshed.courses[0].max_credits = 3.;
+        refreshed.courses[0].credit_hours = Some(2.);
+        install_course_refresh(&shell, a, &key, refreshed)
+            .unwrap()
+            .unwrap();
+        watch_both([4, 3]);
+        fall_requisites_use_the_window_catalog(&shell, &windows[0]);
+        assert_eq!(shell.borrow().state.borrow().index.catalog.term.code, b);
+        assert_eq!(shell.borrow().state.borrow().plan, Some(plan_b.id));
+        for action in ["save-course", "add-to-schedule"] {
+            find_named(windows[0].upcast_ref(), action)
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap()
+                .emit_clicked();
+        }
+        let saved = store::load_user_checked(&dir).unwrap();
+        assert_eq!(saved.saved.len(), 1);
+        assert_eq!(saved.saved[0].term_code, a);
+        assert_eq!(saved.saved[0].key, key);
+        assert_eq!(saved.plans.len(), 2);
+        assert_eq!(saved.plans[0], plan_b);
+        assert_eq!(saved.plans[1].id, plan_a.id);
+        assert_eq!(saved.plans[1].courses.len(), 1);
+        assert_eq!(saved.plans[1].courses[0].key, key);
+        assert_eq!(saved.plans[1].courses[0].credits, Some(2.));
+        assert_eq!(schedule_snapshot(&shell).plan.unwrap(), plan_b);
+        let first = shell.borrow().lookups.borrow_mut().begin(a, &key).unwrap();
+        let second = shell.borrow().lookups.borrow_mut().begin(b, &key).unwrap();
+        windows[0].close();
+        assert!(!first.wanted());
+        assert!(second.wanted());
+        windows[1].close();
+        assert!(!second.wanted());
+
+        let watch = WatchItem {
+            term_code: a.into(),
+            ..WatchItem::seed(&index(a, 4).catalog.sections[0])
+        };
+        open_watch(&shell, &watch);
+        assert_eq!(shell.borrow().state.borrow().index.catalog.term.code, a);
+        assert_eq!(
+            current_plan_id(&shell.borrow().state.borrow()),
+            Some(plan_a.id)
+        );
+        assert_eq!(schedule_snapshot(&shell).plan.unwrap().id, plan_a.id);
+
+        // A second click names the course already there and adds nothing.
+        let course = index(a, 4).catalog.courses[0].clone();
+        let before = std::fs::read(dir.join("user.json")).unwrap();
+        let message = insert_course(&mut shell.borrow().state.borrow_mut(), a, &course, None);
+        assert_eq!(
+            message.unwrap(),
+            format!("CS 3000 is already in Fall for term {a}")
+        );
+        assert_eq!(std::fs::read(dir.join("user.json")).unwrap(), before);
+
+        watch_edits_are_undone_while_another_writer_holds_the_lock(&shell, &dir);
+        pending_lookup_fills_its_window_after_a_term_change(&shell);
+        shell.borrow().window.close();
+        damaged_file_opens_read_only_until_repaired(&app, &dir);
+        unreadable_folder_copy_is_kept_until_resolved(&app, &dir);
+        a_refused_catalog_address_is_not_called_unreachable(&app);
+    }
+
+    fn pending_lookup_fills_its_window_after_a_term_change(shell: &Rc<RefCell<Shell>>) {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        // Stands in for Banner and answers after the term has changed.
+        shell.borrow_mut().lookup_queue = course_page::LookupQueue::spawn(
+            1,
+            |job: &LookupJob| job.ticket.wanted(),
+            move |job| {
+                let _ = gate.lock().unwrap().recv();
+                let _ = job.reply.send(Err("offline".into()));
+            },
+        );
+        switch_term(shell, "202710");
+        let key = CourseKey::parse("ZZ 9999").unwrap();
+        open_course_window(shell, &key);
+        let window = shell.borrow().windows.borrow().last().unwrap().clone();
+        let retry = || {
+            descendants(window.upcast_ref())
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Button>())
+                .any(|button| button.label().as_deref() == Some("Try again"))
+        };
+        assert!(!retry());
+        switch_term(shell, "202730");
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !retry() && std::time::Instant::now() < deadline {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(retry(), "the window kept its spinner");
+        assert_eq!(
+            window.widget_name().as_str(),
+            course_window_name("202710", &key)
+        );
+        assert_eq!(
+            shell.borrow().state.borrow().index.catalog.term.code,
+            "202730"
+        );
+        window.close();
+    }
+
+    fn unreadable_folder_copy_is_kept_until_resolved(
+        app: &adw::Application,
+        dir: &std::path::Path,
+    ) {
+        let folder = dir.join("shared");
+        let remote = folder.join("user.json");
+        std::fs::create_dir(&folder).unwrap();
+        for (reason, course) in [
+            ("invalid degreePlans", "CS 4000"),
+            ("unknown newer version", "CS 4100"),
+            ("invalid saved", "CS 4200"),
+        ] {
+            let mut data = store::load_user_checked(dir).unwrap();
+            data.preferences.folder_sync_enabled = true;
+            data.preferences.folder_sync_path = Some(folder.display().to_string());
+            data.watchlist = vec![WatchItem {
+                term_code: "202710".into(),
+                ..WatchItem::seed(&crate::ui::watch_tests::index("202710", 4).catalog.sections[0])
+            }];
+            store::save_user(dir, &data).unwrap();
+            let mut other = data.clone();
+            let plan = other.create_plan("From the other computer", "202710");
+            let repaired = store::export_json(&other);
+            let mut file: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+            if reason.contains("version") {
+                file["version"] = serde_json::json!(99);
+            } else if reason.contains("saved") {
+                let saved = file["saved"].as_array_mut().unwrap();
+                saved.push(serde_json::json!({"key": {"subject": "CS", "number": "3000"}}));
+            } else {
+                let plans = file["degreePlans"].as_array_mut().unwrap();
+                plans.push(serde_json::json!({"id": "broken"}));
+            }
+            let kept = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&remote, &kept).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&remote)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+                .unwrap();
+
+            let shell = present(app, None, true).unwrap();
+            let banner = shell.borrow().folder_paused.clone();
+            assert!(banner.is_revealed());
+            assert!(banner.title().contains(reason));
+            assert!(!banner.title().contains("shared"));
+
+            let key = CourseKey::parse(course).unwrap();
+            save_course(&shell, "202710", &key);
+            open_course_window(&shell, &CourseKey::parse("CS 3000").unwrap());
+            let requested = data.watchlist.clone();
+            let result = watchlist::fetch(&requested, "", &[], |_, _| Ok(vec![]));
+            commit_seat_check(
+                dir,
+                &mut shell.borrow().state.borrow_mut(),
+                &requested,
+                &result,
+            )
+            .unwrap();
+            let saved = store::load_user_checked(dir).unwrap();
+            assert!(saved.saved.iter().any(|item| item.key == key));
+            assert!(saved.watchlist[0].is_missing);
+            assert!(!saved.plans.iter().any(|item| item.id == plan.id));
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+
+            load_paused_folder(&shell);
+            assert!(banner.is_revealed());
+            assert_eq!(std::fs::read(&remote).unwrap(), kept);
+            resolving_warns_before_either_copy_is_lost(&shell);
+
+            let replace = reason.contains("version");
+            if replace {
+                replace_paused_folder(&shell);
+            } else {
+                std::fs::write(&remote, &repaired).unwrap();
+                load_paused_folder(&shell);
+            }
+            assert!(!banner.is_revealed());
+            let local = store::load_user_checked(dir).unwrap();
+            let shared = store::load_user_checked(&folder).unwrap();
+            assert_eq!(shared.plans, local.plans);
+            assert_eq!(shared.saved, local.saved);
+            assert_eq!(local.plans.iter().any(|item| item.id == plan.id), !replace);
+
+            // Later saves reach the folder again.
+            let later = CourseKey::parse("CS 4999").unwrap();
+            save_course(&shell, "202710", &later);
+            let shared = store::load_user_checked(&folder).unwrap();
+            assert!(shared.saved.iter().any(|item| item.key == later));
+            shell.borrow().window.close();
+        }
+    }
+
+    fn resolving_warns_before_either_copy_is_lost(shell: &Rc<RefCell<Shell>>) {
+        resolve_folder_pause(shell);
+        let window = shell.borrow().window.clone();
+        let dialog = window
+            .visible_dialog()
+            .and_downcast::<adw::AlertDialog>()
+            .unwrap();
+        for response in ["read", "replace"] {
+            assert_eq!(
+                dialog.response_appearance(response),
+                adw::ResponseAppearance::Destructive,
+                "{response}"
+            );
+        }
+        assert!(dialog
+            .body()
+            .contains("changes made on this computer since the pause are lost"));
+        dialog.force_close();
+    }
+
+    fn a_refused_catalog_address_is_not_called_unreachable(app: &adw::Application) {
+        let shell = present(app, None, true).unwrap();
+        shell.borrow().state.borrow_mut().catalog_path = "https://example.com/bscs/".into();
+        load_requirements(&shell);
+        let overlay = shell.borrow().toast.clone();
+        let titles = || {
+            descendants(overlay.upcast_ref())
+                .iter()
+                .filter_map(|widget| widget.downcast_ref::<gtk::Label>())
+                .map(|label| label.text().to_string())
+                .collect::<Vec<_>>()
+        };
+        let refusal = "Only pages on catalog.northeastern.edu can be loaded. \
+                       Open a saved HTML file instead.";
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !titles().iter().any(|text| text == refusal) && std::time::Instant::now() < deadline {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shown = titles();
+        assert!(shown.iter().any(|text| text == refusal), "{shown:?}");
+        shell.borrow().window.close();
+    }
+
+    fn watch_edits_are_undone_while_another_writer_holds_the_lock(
+        shell: &Rc<RefCell<Shell>>,
+        dir: &std::path::Path,
+    ) {
+        let watches = || shell.borrow().state.borrow().data.watchlist.clone();
+        let on_disk = || store::load_user_checked(dir).unwrap().watchlist;
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        shell.borrow().state.borrow_mut().on_save_error = Some(Rc::new({
+            let errors = errors.clone();
+            move |error| errors.borrow_mut().push(error)
+        }));
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(dir.join("user.json.lock"))
+            .unwrap();
+        let catalog = crate::ui::watch_tests::index("202710", 4).catalog;
+        let add = || watch_section(shell, "202710", &catalog.sections[0], "Example");
+
+        lock.lock().unwrap();
+        add();
+        assert!(watches().is_empty());
+        lock.unlock().unwrap();
+        add();
+        let id = watches()[0].id();
+        set_waitlist(shell, &id, true);
+        assert_eq!(errors.borrow().len(), 1);
+        let watched = watches();
+        assert!(watched[0].notify_on_waitlist);
+        assert_eq!(on_disk(), watched);
+
+        lock.lock().unwrap();
+        set_waitlist(shell, &id, false);
+        assert_eq!(watches(), watched);
+        remove_watch(shell, &id);
+        assert_eq!(watches(), watched);
+        lock.unlock().unwrap();
+        assert_eq!(on_disk(), watched);
+        assert_eq!(errors.borrow().len(), 3);
+        assert!(errors.borrow().iter().all(|e| e.contains("Timed out")));
+
+        remove_watch(shell, &id);
+        assert!(watches().is_empty());
+        assert!(on_disk().is_empty());
+        assert_eq!(errors.borrow().len(), 3);
+    }
+
+    fn damaged_file_opens_read_only_until_repaired(app: &adw::Application, dir: &std::path::Path) {
+        let path = dir.join("user.json");
+        let mut data = store::load_user_checked(dir).unwrap();
+        data.watchlist.push(WatchItem {
+            term_code: "202710".into(),
+            ..WatchItem::seed(&crate::ui::watch_tests::index("202710", 4).catalog.sections[0])
+        });
+        let mut file = serde_json::to_value(&data).unwrap();
+        let repaired = serde_json::to_vec_pretty(&file).unwrap();
+        file["watchlist"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({}));
+        let damaged = serde_json::to_vec_pretty(&file).unwrap();
+        std::fs::write(&path, &damaged).unwrap();
+
+        let shell = present(app, None, true).unwrap();
+        let shown = || shell.borrow().state.borrow().data.clone();
+        let banner = shell.borrow().recovery.clone();
+        assert!(banner.is_revealed());
+        assert!(banner.title().contains("invalid watchlist"));
+        assert_eq!(shown().plans, data.plans);
+        assert_eq!(shown().watchlist, data.watchlist);
+        let key = CourseKey::parse("CS 3500").unwrap();
+        remove_watch(&shell, &data.watchlist[0].id());
+        save_course(&shell, "202710", &key);
+        // Opening a listed course records a recent, which is skipped here.
+        open_course_window(&shell, &CourseKey::parse("CS 3000").unwrap());
+        assert_eq!(shown().recents, data.recents);
+        assert_eq!(shown().watchlist, data.watchlist);
+        assert_eq!(shown().saved, data.saved);
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+        std::fs::write(&path, repaired).unwrap();
+        banner.emit_by_name::<()>("button-clicked", &[]);
+        assert!(!banner.is_revealed());
+        remove_watch(&shell, &data.watchlist[0].id());
+        assert!(store::load_user_checked(dir).unwrap().watchlist.is_empty());
+    }
 
     #[test]
     fn lost_worker_reply_ends_loading_and_allows_retry() {

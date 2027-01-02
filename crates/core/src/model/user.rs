@@ -266,10 +266,21 @@ pub struct WatchItem {
     pub last_seats_remaining: i32,
     #[serde(default)]
     pub last_waitlist_remaining: i32,
+    /// The last check could not verify room. Keep the previous number for
+    /// alert comparisons only, including across restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waitlist_room_unknown: bool,
+    /// People queued at the last check that reported a queue. Files saved
+    /// before this was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_waitlist_count: Option<i32>,
     #[serde(default)]
     pub seat_capacity: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<f64>,
+    /// The check at `last_checked_at` succeeded but did not list the section.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_missing: bool,
     #[serde(default)]
     pub notify_on_waitlist: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +290,21 @@ pub struct WatchItem {
 impl WatchItem {
     pub fn id(&self) -> String {
         format!("{}|{}", self.term_code, self.crn)
+    }
+
+    /// Removing and adding the same section starts a new watch.
+    pub(crate) fn same_watch(&self, other: &Self) -> bool {
+        self.term_code == other.term_code
+            && self.crn == other.crn
+            && self.course_key == other.course_key
+            && self.added_at == other.added_at
+    }
+
+    /// Whether the last reported queue still holds this section's seats. Older
+    /// files only recorded waitlist room, which still shows a waitlist exists.
+    pub(crate) fn had_queue(&self) -> bool {
+        self.last_waitlist_count
+            .map_or(self.last_waitlist_remaining > 0, |count| count > 0)
     }
 
     /// A new watch for `section`, seeded from its open seats so a section held
@@ -293,8 +319,11 @@ impl WatchItem {
             added_at: 0.0,
             last_seats_remaining: section.open_seats(),
             last_waitlist_remaining: section.waitlist_remaining,
+            waitlist_room_unknown: false,
+            last_waitlist_count: Some(section.waitlist_count),
             seat_capacity: section.seat_capacity,
             last_checked_at: None,
+            is_missing: false,
             notify_on_waitlist: false,
             last_notified_at: None,
         }
@@ -331,9 +360,6 @@ pub struct AppPreferences {
     /// `default`, `light`, or `dark`. Missing means follow the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<String>,
-    /// Student name and ID stay out of exports unless this is on.
-    #[serde(default)]
-    pub include_student_in_export: bool,
 }
 
 fn hour8() -> i32 {
@@ -361,7 +387,6 @@ impl Default for AppPreferences {
             folder_sync_enabled: false,
             folder_sync_path: None,
             color_scheme: None,
-            include_student_in_export: false,
         }
     }
 }
@@ -418,6 +443,16 @@ impl Default for UserData {
 }
 
 impl UserData {
+    pub fn set_watch_waitlist(&mut self, id: &str, on: bool) {
+        if let Some(item) = self.watchlist.iter_mut().find(|w| w.id() == id) {
+            item.notify_on_waitlist = on;
+        }
+    }
+
+    pub fn remove_watch(&mut self, id: &str) {
+        self.watchlist.retain(|w| w.id() != id);
+    }
+
     /// Decode lists item by item so one unreadable entry does not drop the rest.
     pub fn from_json_lossy(text: &str) -> Self {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -601,6 +636,24 @@ mod watch_seed_tests {
             "waitlistRemaining": 10 - wait_count,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn watch_actions_only_affect_the_selected_term() {
+        let mut data = UserData::default();
+        for term in ["202710", "202730"] {
+            data.watchlist.push(WatchItem {
+                term_code: term.into(),
+                ..WatchItem::seed(&section(0, 2))
+            });
+        }
+        let first = data.watchlist[0].clone();
+        let id = data.watchlist[1].id();
+        data.set_watch_waitlist(&id, true);
+        assert!(data.watchlist[1].notify_on_waitlist);
+        assert_eq!(data.watchlist[0], first);
+        data.remove_watch(&id);
+        assert_eq!(data.watchlist, [first]);
     }
 
     #[test]
