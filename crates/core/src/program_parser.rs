@@ -43,8 +43,9 @@ pub fn edition_relative_path(href: &str) -> String {
         href
     };
     let path = path.split('#').next().unwrap_or(path);
-    let re = Regex::new(r"^/?archive/\d{4}-\d{4}/?").unwrap();
-    let mut path = re.replace(path, "").to_string();
+    static ARCHIVE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^/?archive/\d{4}-\d{4}/?").unwrap());
+    let mut path = ARCHIVE.replace(path, "").to_string();
     if path.starts_with('/') {
         path.remove(0);
     }

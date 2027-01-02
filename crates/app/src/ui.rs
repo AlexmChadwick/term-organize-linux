@@ -32,6 +32,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 
 mod gap;
+mod requirements;
 pub(crate) use gap::index_for_code;
 
 const AREAS: &[(&str, &str)] = &[
@@ -63,8 +64,7 @@ struct State {
     room_day: i32,
     room_query: String,
     room_date: String,
-    requirements: HashMap<Uuid, ProgramRequirements>,
-    catalog_path: String,
+    requirements: HashMap<Uuid, requirements::Loaded>,
     offering: OfferingHistory,
     course_notes: HashMap<CourseKey, CourseInfo>,
     term_codes: Vec<String>,
@@ -266,7 +266,6 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         room_query: String::new(),
         room_date: "2026-09-16".into(),
         requirements: HashMap::new(),
-        catalog_path: termorganize_core::banner::DEFAULT_CATALOG_PATH.into(),
         offering: OfferingHistory::empty(),
         course_notes: HashMap::new(),
         term_codes: vec![],
@@ -275,7 +274,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         missing_watch: HashSet::new(),
         stamp,
     }));
-    load_saved_requirements(&state);
+    requirements::restore(&mut state.borrow_mut());
 
     let sidebar = gtk::ListBox::new();
     sidebar.add_css_class("navigation-sidebar");
@@ -2739,7 +2738,7 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             0 => add_semester(&shell),
             1 => export_pdf(&shell),
             2 => autofill_degree(&shell),
-            _ => load_requirements(&shell),
+            _ => requirements::open(&shell),
         });
         tools.append(&button);
     }
@@ -2756,25 +2755,13 @@ fn degrees_page(shell: &Rc<RefCell<Shell>>) -> gtk::Widget {
             main.append(&selectable(line));
         }
     }
-    let catalog = adw::PreferencesGroup::new();
-    catalog.set_title("Catalog");
-    catalog.set_description(Some(
-        "A path from the university catalog, used when you load requirements.",
-    ));
-    let path = adw::EntryRow::new();
-    path.set_title("Path");
-    path.set_text(&snap.catalog_path);
-    path.connect_changed({
-        let shell = shell.clone();
-        move |row| shell.borrow().state.borrow_mut().catalog_path = row.text().to_string()
-    });
-    catalog.add(&path);
-    main.append(&catalog);
+    main.append(&dim_label(&snap.catalog_summary));
     if !snap.audit.is_empty() {
         let group = adw::PreferencesGroup::new();
         group.set_title("Requirements");
         for line in &snap.audit {
             let row = adw::ActionRow::new();
+            row.set_use_markup(false);
             row.set_title(line);
             row.set_title_lines(3);
             group.add(&row);
@@ -2816,7 +2803,7 @@ struct DegreeSnap {
     totals: String,
     checks: Vec<String>,
     audit: Vec<String>,
-    catalog_path: String,
+    catalog_summary: String,
 }
 
 fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
@@ -2837,7 +2824,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
             totals: String::new(),
             checks: vec![],
             audit: vec![],
-            catalog_path: state.catalog_path.clone(),
+            catalog_summary: String::new(),
         };
     };
     let mut checks = Vec::new();
@@ -2875,7 +2862,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
         }
     }
     let mut audit_lines = Vec::new();
-    if let Some(requirements) = state.requirements.get(&plan.id) {
+    if let Some(requirements) = state.requirements.get(&plan.id).map(|r| &r.rules) {
         let audit = DegreeAudit::run(
             plan,
             requirements,
@@ -2925,7 +2912,7 @@ fn degree_snapshot(shell: &Rc<RefCell<Shell>>) -> DegreeSnap {
         ),
         checks,
         audit: audit_lines,
-        catalog_path: state.catalog_path.clone(),
+        catalog_summary: requirements::summary(plan, state.requirements.get(&plan.id)),
     }
 }
 
@@ -4027,7 +4014,7 @@ fn autofill_degree(shell: &Rc<RefCell<Shell>>) {
             return;
         };
         state.degree = Some(id);
-        let requirements = state.requirements.get(&id).cloned();
+        let requirements = state.requirements.get(&id).map(|r| r.rules.clone());
         let index_courses: HashSet<CourseKey> =
             state.index.courses.iter().map(|c| c.key()).collect();
         let credit_for: HashMap<CourseKey, f64> = state
@@ -4114,65 +4101,6 @@ fn autofill_schedule(shell: &Rc<RefCell<Shell>>) {
         add_pinned_course(shell, key, crn);
     }
     refresh(shell);
-}
-
-fn load_requirements(shell: &Rc<RefCell<Shell>>) {
-    let (path, id) = {
-        let shell_ref = shell.borrow();
-        let state = shell_ref.state.borrow();
-        let id = active_degree_id(&state);
-        (state.catalog_path.clone(), id)
-    };
-    let Some(id) = id else {
-        toast(shell, "Open a degree plan first");
-        return;
-    };
-    shell.borrow().state.borrow_mut().degree = Some(id);
-    toast(shell, "Loading the catalog page…");
-    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
-    std::thread::spawn(move || {
-        let client = BannerClient {
-            base: "https://catalog.northeastern.edu".into(),
-        };
-        let _ = tx.send(client.get(&path));
-    });
-    let shell = shell.clone();
-    glib::timeout_add_local(Duration::from_millis(200), move || match rx.try_recv() {
-        Ok(Ok(html)) => {
-            let year = CatalogYear::containing(2026, 10);
-            let program = CatalogProgram {
-                title: "Imported program".into(),
-                path: shell.borrow().state.borrow().catalog_path.clone(),
-            };
-            match program_parser::requirements_from_html(&html, year, program) {
-                Some(requirements) => {
-                    shell
-                        .borrow()
-                        .state
-                        .borrow_mut()
-                        .requirements
-                        .insert(id, requirements.clone());
-                    let _ = save_requirements(id, &requirements);
-                    toast(
-                        &shell,
-                        &format!("{} sections of requirements", requirements.sections.len()),
-                    );
-                    refresh(&shell);
-                }
-                None => toast(&shell, "That page didn’t contain a requirements table"),
-            }
-            glib::ControlFlow::Break
-        }
-        Ok(Err(error)) => {
-            toast(
-                &shell,
-                &format!("Catalog unreachable ({error}). Open a saved HTML file instead."),
-            );
-            glib::ControlFlow::Break
-        }
-        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-    });
 }
 
 fn import_degree(shell: &Rc<RefCell<Shell>>) {
@@ -4367,21 +4295,24 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
                     persist(&mut state);
                 }
             } else if let Ok(html) = std::fs::read_to_string(&path) {
-                if let Some(id) = shell.borrow().state.borrow().degree {
-                    if let Some(requirements) = program_parser::requirements_from_html(
+                let id = active_degree_id(&shell.borrow().state.borrow());
+                if let Some(id) = id {
+                    if let Some(rules) = program_parser::requirements_from_html(
                         &html,
-                        CatalogYear::containing(2026, 10),
+                        program_parser::current_edition(&html)
+                            .unwrap_or_else(|| requirements::estimate().current),
                         CatalogProgram {
                             title: "File".into(),
                             path,
                         },
                     ) {
-                        shell
-                            .borrow()
-                            .state
-                            .borrow_mut()
-                            .requirements
-                            .insert(id, requirements);
+                        shell.borrow().state.borrow_mut().requirements.insert(
+                            id,
+                            requirements::Loaded {
+                                rules,
+                                source: requirements::Source::File,
+                            },
+                        );
                     }
                 }
             }
@@ -4668,6 +4599,7 @@ fn import_user(shell: &Rc<RefCell<Shell>>) {
             let mut state = shell.state.borrow_mut();
             state.data = imported;
             persist(&mut state);
+            requirements::restore(&mut state);
         }
         refresh(&shell);
         toast(&shell, "Data imported");
@@ -4845,6 +4777,10 @@ fn persist(state: &mut State) {
         state.data = data;
         state.stamp = stamp;
     }
+    publish_folder(state);
+}
+
+fn publish_folder(state: &State) {
     if state.data.preferences.folder_sync_enabled {
         if let Some(dir) = &state.data.preferences.folder_sync_path {
             let dir = PathBuf::from(dir);
@@ -4931,6 +4867,7 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         let mut state = shell.state.borrow_mut();
         state.data = data;
         state.stamp = stamp;
+        requirements::restore(&mut state);
     }
     refresh(shell);
 }
@@ -4967,42 +4904,6 @@ fn apply_scheme(prefs: &AppPreferences) {
         Some("light") => adw::ColorScheme::ForceLight,
         _ => adw::ColorScheme::Default,
     });
-}
-
-fn requirements_dir() -> PathBuf {
-    store::data_dir().join("requirements")
-}
-
-fn save_requirements(id: Uuid, requirements: &ProgramRequirements) -> Result<(), String> {
-    let dir = requirements_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string(requirements).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(format!("{id}.json")), text).map_err(|e| e.to_string())
-}
-
-fn load_saved_requirements(state: &Rc<RefCell<State>>) {
-    let dir = requirements_dir();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut state = state.borrow_mut();
-    for entry in entries.flatten() {
-        let Ok(id) = Uuid::parse_str(
-            entry
-                .path()
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(""),
-        ) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        if let Ok(requirements) = serde_json::from_str::<ProgramRequirements>(&text) {
-            state.requirements.insert(id, requirements);
-        }
-    }
 }
 
 fn sidebar_row(icon: &str, title: &str) -> gtk::ListBoxRow {

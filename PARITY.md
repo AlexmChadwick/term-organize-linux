@@ -1,6 +1,6 @@
 # Parity with the Mac app
 
-Linux build of Term Organize. The spec is the Swift app in [Northeastern-Term-Organize](https://github.com/AlexmChadwick/Northeastern-Term-Organize), especially the README section “On the Mac”. Shortcuts use Ctrl where the Mac app uses Command.
+Term Organize for Linux is unofficial and is not affiliated with Northeastern University or Sandbox. The spec is the Swift app in [Northeastern-Term-Organize](https://github.com/AlexmChadwick/Northeastern-Term-Organize), especially the README section “On the Mac”. Shortcuts use Ctrl where the Mac app uses Command.
 
 Status words: **ported** (same behavior, covered by tests or the window), **substituted** (a Linux stand-in for an Apple-only API), **partial** (the core is there and the window does not expose all of it), **gap** (not in this build).
 
@@ -66,7 +66,8 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | Edit semesters and courses, checks, totals | Add semester, add a code, drag between semesters, duplicate and prerequisite checks, credit totals, offering line on each course | ported |
 | Export PDF in the same layout | `degree_format::pdf` (A4, Helvetica, 115-dash rule, hour labels) | ported |
 | Autofill missing catalog courses | Audit leftovers that exist in the snapshot | ported |
-| Requirements from catalog.northeastern.edu | “Load requirements” fetches the path and runs `program_parser`. Saved next to user data | ported |
+| `MacDegreeRequirementsSetupSheet.swift` | Degree Plans → Load requirements opens a draft for the displayed plan. Pick a year, search programs by name, degree or campus, and choose a concentration or Decide later. The initial year is the plan's own catalog year, else the year suggested by completed credits. An older Linux audit never sets the initial year. Setup prefers the plan's program. Otherwise it uses the program path from an older Linux audit, ignoring any archive year in that path. With neither, a unique program match from the audit code is suggested even across campuses or after opening an HTML file. Changing years matches a program by path then title and a concentration by ID then name. Save requires a readable rules page. Cancel leaves the plan unchanged. Turning checks off requires confirmation and keeps substitutions and petitions. A manually entered archive path must match the selected year. Covered by `program_setup.rs` and the Xvfb dialog tests in `ui/requirements.rs` | ported |
+| `ProgramCatalogRepository.swift` and `ProgramCatalogStore.swift` | `program_catalog.rs` reads editions, the selected year's A to Z index, program rules and available universitywide minimums from catalog.northeastern.edu. Opening setup refreshes current pages after a week. Archived pages are reused. Older Linux audits always show that the year is unconfirmed. If the selected catalog pages are missing, an older audit can still open when the program paths match across editions. Saving a program or turning off checks in Load requirements retires that plan's old copy. Linux uses the default undergraduate minimums page only for undergraduate programs. Offline fixtures cover edition changes, failed reads and cache reuse | ported |
 | `DegreeAudit.swift` greedy fill, substitutions, petitions, waivers, rebalance, NUpath, minimums | `degree_audit.rs` and `nupath.rs`. Petition questions (`petition.rs`) are a section on the degree plan: same-as-requirement, any number, or a different minimum, plus near misses | ported |
 | Equivalences, renumbered courses, title match | `equivalences.rs` groups, `titles_alike`, `cross_list_equivalent`. Degree Plans asks “Does CS 2510 count as CS 2100?” for a plan course the term does not list (`suggestions.rs`). Yes declares an equivalence. No is remembered in `dismissed-equivalences.txt` | ported |
 | Older-term offering history and catalog entries | `offering.rs` and `course_info.rs`. Degree Plans → Check older terms asks Banner, caches the answers, shows offering summaries, and suggests semester moves (`reorder.rs`) | ported |
@@ -92,7 +93,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | User data JSON, export and import | `store.rs`. Export omits the student unless the setting is on | ported |
 | iCloud / CloudKit merge | `sync.rs` last-write-wins folder sync. Device-only fields (color scheme, seat interval) stay local. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
-| Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. The live Banner call in `banner.rs` stays ignored | ported |
+| Tests | All 373 Swift `@Test`s are ported under `crates/core/tests/` (`prerequisite_data.rs` 99, `schedule_suites.rs` 120, `degree_suites.rs` 66, `support_suites.rs` 88), plus `parity.rs` and `ics_export.rs`. CloudKit container, entitlement, and code-signature checks assert the Linux stand-in: merge does not read a container id or a signature. Three live service tests in `banner.rs` and `program_catalog.rs` are opt-in | ported |
 
 ## Not carried over
 

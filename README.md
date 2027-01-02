@@ -14,7 +14,7 @@ An instructor address is kept only when its domain is exactly `northeastern.edu`
 
 The app does not create an account and does not collect analytics or tracking. Schedules, degree plans, and the watchlist stay on this computer. A degree-audit PDF you choose to import can contain a student name and ID. Those two fields are kept in the local plan file. They are left out of the sync folder, left out of exports unless you turn on "Include student name and ID in exports", and the local MCP server does not return them.
 
-Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Degree requirements use public catalog years, program indexes, program pages and universitywide requirements from `catalog.northeastern.edu`. Program suggestions use your audit code locally.
 
 ## What it does
 
@@ -34,7 +34,9 @@ Course lists and section lists are single-selection list views. Arrow keys move 
 
 **Schedules.** Add courses, mark which ones are required, and generate. The page draws the week. **Export Calendar** writes an `.ics` file for the chosen result, including weekly meetings and final exams. The calendar name is the plan name, a hyphen, and the term (`My Plan - Fall 2026`). **Export Week Image** writes a PNG of the week. **Copy CRNs** copies the selected result.
 
-**Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Load requirements** fetches the catalog path you enter and the page runs an audit, listing unmet and partial rules. **Autofill** and **Export PDF** are on the same page.
+**Degree plans.** Import a degree-audit "View Plan" PDF, or start an empty plan. You can add semesters, type a course into the last semester, drag a course onto another semester, and set variable credits. **Autofill** and **Export PDF** are on the same page.
+
+**Degree requirements.** Open a plan and choose **Load requirements**. Check the suggested catalog year against the year you started the program. Search for the program by name, degree or campus. If the index is missing a program, choose **Enter a catalog path** and load its undergraduate or graduate path for that year. Choose a concentration or **Decide later**, then **Save** to see unmet and partial rules. The rules stay on this device for offline use. You can change your choices or turn off checks without losing petitions and substitutions. This is an unofficial planning aid. Use the registrar's audit to confirm your requirements.
 
 **Watchlist.** **Watch** on a section adds it. **Check seats** asks Banner for current counts. A **Waitlist** checkbox on a watched row opts in to a waitlist alert. `termorganize --seat-watch` does one pass and calls `notify-send` for each alert. While the app is open it also asks the desktop portal for permission to autostart that command. `packaging/termorganize-seat-watch.timer` runs the same check every 15 minutes if you install it.
 
@@ -88,7 +90,7 @@ termorganize --smoke              open at 1440x900, require the page to fill the
 termorganize --version
 ```
 
-Passing an `.html` file loads it as catalog requirements for the degree plan that is already open. A PDF imports a new plan.
+Passing an `.html` file loads it as catalog requirements for the degree plan that is already open. Those rules stay loaded for the session while the plan has no catalog selection, and saving or turning off checks in Load requirements replaces them. A PDF imports a new plan.
 
 ## Desktop files in this repository
 
