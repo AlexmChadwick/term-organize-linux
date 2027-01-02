@@ -65,6 +65,7 @@ fn schedule_preferences_and_plan_revisions_that_fail_to_decode_are_refused() {
         json!([]),
         json!(7),
         json!({"blockedTimes": [valid_block.clone(), invalid_block]}),
+        json!({"blockedTimes": [[]]}),
         json!({"blockedTimes": "nope"}),
         json!({"blockedTimes": null}),
         json!({"timeOfDay": {"morning": "bogus"}}),
@@ -81,7 +82,9 @@ fn schedule_preferences_and_plan_revisions_that_fail_to_decode_are_refused() {
         json!({"minimumBreakMinutes": "ten"}),
         json!({"minimumBreakStrength": "maybe"}),
         json!({"lunch": {"start": "bad"}}),
+        json!({"lunch": []}),
         json!({"earliestStart": {"minutes": 540, "strength": "bogus"}}),
+        json!({"earliestStart": [540]}),
         json!({"latestEnd": "late"}),
         json!({"format": "hybridish"}),
         json!({"formatStrength": "maybe"}),
@@ -91,6 +94,7 @@ fn schedule_preferences_and_plan_revisions_that_fail_to_decode_are_refused() {
         json!({"preferredInstructors": [1]}),
         json!({"avoidedInstructors": "someone"}),
         json!({"creditTarget": {"lower": "bad", "upper": 16}}),
+        json!({"creditTarget": [12, 16]}),
     ] {
         let mut file: serde_json::Value =
             serde_json::from_str(&store::export_json(&local)).unwrap();
@@ -99,7 +103,8 @@ fn schedule_preferences_and_plan_revisions_that_fail_to_decode_are_refused() {
         std::fs::write(dir.join("user.json"), &bytes).unwrap();
 
         assert_eq!(
-            store::read_folder_copy(&dir, &local).unwrap_err(),
+            store::read_folder_copy(&dir, &local)
+                .unwrap_or_else(|_| panic!("expected read_folder_copy error for {bad_prefs}")),
             "user.json has invalid plans",
             "{bad_prefs}"
         );
