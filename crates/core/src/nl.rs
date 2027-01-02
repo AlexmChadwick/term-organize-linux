@@ -1986,10 +1986,11 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
         // Keep reading the ranges that follow a commitment or an exclusion
         // after an exception, each with the words that name it.
         let mut more = Vec::new();
-        while from_exception && kind != Activity::Exception {
-            let Some(next) = MORE_RANGES.captures(&lower[at..]) else {
-                break;
-            };
+        let reads_more = from_exception && kind != Activity::Exception;
+        while let Some(next) = reads_more
+            .then(|| MORE_RANGES.captures(&lower[at..]))
+            .flatten()
+        {
             let named = next.get(1).unwrap();
             let mut name = None;
             if !named.as_str().trim().is_empty() {
