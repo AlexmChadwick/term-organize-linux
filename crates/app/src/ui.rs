@@ -4512,7 +4512,7 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
     data_group.set_description(Some(
-        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync combines your plans with any copy already there. At launch, a more recently saved folder copy replaces the plans on this computer. While the app is open, changes from another computer are merged when you next make a change.",
+        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync combines your plans with any copy already there, so a plan you deleted while sync was off can return. At launch, a more recently saved folder copy is merged with the plans on this computer. While the app is open, changes from another computer are merged when you next make a change.",
     ));
     let prefs = shell.borrow().state.borrow().data.preferences.clone();
     let path_row = adw::ActionRow::new();

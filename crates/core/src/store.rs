@@ -541,13 +541,23 @@ pub struct SyncedSave {
 
 /// Save an edit, then update the folder copy. A folder copy this app has not read
 /// or written is merged into the local plans first, so another computer's changes
-/// are not replaced. The error means the local save failed and the folder was not
-/// touched.
+/// are not replaced. Turning sync on or changing the folder keeps the plans from
+/// both sides. The error means the local save failed and the folder was not touched.
 pub fn save_and_sync(
     dir: &Path,
     local: &UserData,
     stamp: &FileStamp,
 ) -> Result<SyncedSave, String> {
+    let prefs = &local.preferences;
+    let before = &stamp.baseline.preferences;
+    if !prefs.folder_sync_enabled {
+        // A failure is ignored here. Turning sync on tries again.
+        let _ = SeenCopy::forget(dir);
+    } else if !before.folder_sync_enabled || before.folder_sync_path != prefs.folder_sync_path {
+        // Plans may have changed here while sync was off. A plan missing here
+        // was not necessarily deleted from the synced set.
+        SeenCopy::forget(dir).map_err(|error| error.to_string())?;
+    }
     let (data, stamp) = save_merging(dir, local, stamp)?;
     let mut save = SyncedSave {
         data,
@@ -614,6 +624,8 @@ impl FolderCopy {
 
 /// The last folder copy this app read or wrote. It is kept beside the local
 /// `user.json`, never in the sync folder, and is the common version for a merge.
+/// [`save_and_sync`] deletes it when sync is off, was just turned on or uses
+/// another folder.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SeenCopy {
     folder: String,
@@ -629,6 +641,13 @@ impl SeenCopy {
         let bytes = std::fs::read(dir.join(SEEN_COPY)).ok()?;
         let seen: Self = serde_json::from_slice(&bytes).ok()?;
         (Path::new(&seen.folder) == folder).then_some(seen)
+    }
+
+    fn forget(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(dir.join(SEEN_COPY)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// A failure is ignored. The next write then merges with an older common
@@ -693,29 +712,17 @@ fn sync_folder_copy(local_dir: &Path, save: &mut SyncedSave) -> std::io::Result<
     Err(Error::other("The folder copy kept changing"))
 }
 
-/// Merge `copy` into the local plans unless it is the one this app last saw.
+/// Merge `copy` into the local plans and save them, unless it is the copy this
+/// app last saw.
 fn merge_unseen_copy(
     local_dir: &Path,
     folder: &Path,
     copy: &FolderCopy,
     save: &mut SyncedSave,
 ) -> std::io::Result<()> {
-    let seen = SeenCopy::load(local_dir, folder);
-    if seen
-        .as_ref()
-        .is_some_and(|seen| seen.text.as_bytes() == copy.bytes)
-    {
+    let Some(merged) = merged_with_unseen(local_dir, folder, copy, &save.data) else {
         return Ok(());
-    }
-    // A copy that is older than the last one seen was not based on it, so a plan
-    // it lacks was not necessarily deleted. Without a common version, the merge
-    // keeps the plans from both sides.
-    let common = seen.filter(|seen| time_nanos(copy.time) >= seen.nanos);
-    let merged = merge_folder_copy(
-        common.as_ref().map(|seen| seen.text.as_str()),
-        &save.data,
-        &String::from_utf8_lossy(&copy.bytes),
-    );
+    };
     if merged != save.data {
         let (data, stamp) =
             save_merging(local_dir, &merged, &save.stamp).map_err(std::io::Error::other)?;
@@ -725,6 +732,32 @@ fn merge_unseen_copy(
     }
     SeenCopy::store(local_dir, folder, copy);
     Ok(())
+}
+
+/// The local plans combined with `copy`, or `None` when it is the copy this app
+/// last saw.
+fn merged_with_unseen(
+    local_dir: &Path,
+    folder: &Path,
+    copy: &FolderCopy,
+    local: &UserData,
+) -> Option<UserData> {
+    let seen = SeenCopy::load(local_dir, folder);
+    if seen
+        .as_ref()
+        .is_some_and(|seen| seen.text.as_bytes() == copy.bytes)
+    {
+        return None;
+    }
+    // A copy that is older than the last one seen was not based on it, so a plan
+    // it lacks was not necessarily deleted. Without a common version, the merge
+    // keeps the plans from both sides.
+    let common = seen.filter(|seen| time_nanos(copy.time) >= seen.nanos);
+    Some(merge_folder_copy(
+        common.as_ref().map(|seen| seen.text.as_str()),
+        local,
+        &String::from_utf8_lossy(&copy.bytes),
+    ))
 }
 
 /// Combine the local plans with a folder copy. `common` is the last copy both
@@ -875,9 +908,9 @@ pub fn check_user_file(bytes: &[u8]) -> Result<(), UserFileError> {
 }
 
 /// Load the data for a launch or a background seat check. A more recent folder
-/// copy replaces the local plans. Saving those plans or adjusted credits keeps the
-/// modified time of the copy they came from, so the save does not hide a folder
-/// copy that arrives or becomes readable later.
+/// copy is merged into the local plans. Saving those plans or adjusted credits
+/// gives the file the modified time of that copy, so the save does not hide a
+/// folder copy that arrives or becomes readable later.
 pub fn load_for_launch(
     dir: &Path,
     index: &CatalogIndex,
@@ -922,8 +955,9 @@ pub fn run_seat_check(
     save_merging_at(dir, &data, &stamp, stamp.mtime).map(|_| ())
 }
 
-/// Choose the data to use at launch. A valid folder copy replaces `local` when
-/// it was modified after the local `user.json`, and the copy is returned.
+/// Choose the data to use at launch. A valid folder copy is merged into `local`
+/// when it was modified after the local `user.json` and is not the copy this app
+/// last saw, and the copy is returned.
 /// The error says why a copy was refused, and `local` is then returned
 /// unchanged. A copy from a newer app version is reported whatever its age,
 /// because [`save_and_sync`] will not replace it.
@@ -949,9 +983,10 @@ fn pull_folder_copy(
         Err(error) => return (local, None, Some(error)),
         Ok(()) => {}
     }
-    let mut data = folder_data(&String::from_utf8_lossy(&copy.bytes), &local);
-    keep_latest_seat_results(&mut data.watchlist, &local.watchlist);
-    (data, Some(copy), None)
+    match merged_with_unseen(local_dir, Path::new(dir), &copy, &local) {
+        Some(data) => (data, Some(copy), None),
+        None => (local, None, None),
+    }
 }
 
 /// Read a folder copy with the values that stay on this computer taken from `local`.
@@ -966,7 +1001,7 @@ fn folder_data(text: &str, local: &UserData) -> UserData {
 }
 
 /// Keep this computer's seat results where they are more recent than the folder
-/// copy's, so a pull does not repeat an alert that was already shown.
+/// copy's, so a merge does not repeat an alert that was already shown.
 fn keep_latest_seat_results(pulled: &mut [WatchItem], local: &[WatchItem]) {
     for item in pulled {
         let Some(mine) = local.iter().find(|mine| mine.id() == item.id()) else {
@@ -1281,8 +1316,7 @@ mod tests {
         write_aged(&copy, &export_json(&other), later);
         let (pulled, refused) = pull(&local, data.clone());
         assert_eq!(refused, None);
-        assert_eq!(pulled.degree_plans.len(), 1);
-        assert_eq!(pulled.degree_plans[0].name, "Folder plan");
+        assert_eq!(names(&pulled), ["Folder plan", "Local plan"]);
         assert_eq!(pulled.preferences.color_scheme.as_deref(), Some("dark"));
         assert!(pulled.preferences.folder_sync_enabled);
         assert_eq!(
@@ -1324,10 +1358,11 @@ mod tests {
 
         let (data, stamp, refused) = load_for_launch(&local, &index);
         assert_eq!(refused, None);
-        assert_eq!(data.degree_plans.len(), 1);
-        assert_eq!(data.degree_plans[0].name, "Folder plan");
-        assert_eq!(data.degree_plans[0].terms[0].courses[0].credits, 4.0);
-        // The adjusted folder plans were saved, and the stamp matches that file.
+        assert_eq!(names(&data), ["Folder plan", "Local plan"]);
+        for plan in &data.degree_plans {
+            assert_eq!(plan.terms[0].courses[0].credits, 4.0);
+        }
+        // The adjusted plans were saved, and the stamp matches that file.
         assert_eq!(load_stamped(&local).0, data);
         assert!(fold_external(&local, &data, &stamp).unwrap().is_none());
         fs::remove_dir_all(folder).unwrap();
@@ -1374,15 +1409,15 @@ mod tests {
         })
         .unwrap();
         let (data, _, _) = load_for_launch(&local, &index);
-        assert_eq!(names(&data), ["Folder plan"]);
+        assert_eq!(names(&data), ["Folder plan", "Local plan"]);
         assert_eq!(data.watchlist, [watched(3, 2.0)]);
 
-        // A copy saved before the check but delivered after it is still pulled.
-        // It does not undo the seat result.
+        // A copy saved before the check but delivered after it is still merged.
+        // It deletes the plan it lacks and does not undo the seat result.
         let text = folder_plan_copy().replace("Folder plan", "Later plan");
         write_aged(&copy, &text, now - hour / 2);
         let (data, _, _) = load_for_launch(&local, &index);
-        assert_eq!(names(&data), ["Later plan"]);
+        assert_eq!(names(&data), ["Later plan", "Local plan"]);
         assert_eq!(data.watchlist, [watched(3, 2.0)]);
         fs::remove_dir_all(folder).unwrap();
         fs::remove_dir_all(local).unwrap();
@@ -1402,7 +1437,7 @@ mod tests {
         let hour = Duration::from_secs(3600);
         write_aged(&folder.join("user.json"), &folder_plan_copy(), now - hour);
         let (data, _, _) = load_for_launch(&local, &index);
-        assert_eq!(names(&data), ["Folder plan"]);
+        assert_eq!(names(&data), ["Folder plan", "Local plan"]);
         assert_eq!(data.watchlist, [watched(3, 2.0)]);
         fs::remove_dir_all(folder).unwrap();
         fs::remove_dir_all(local).unwrap();
@@ -1601,6 +1636,97 @@ mod tests {
             other.to_str()
         );
         fs::remove_dir_all(other).unwrap();
+        remove_all([&local, &folder]);
+    }
+
+    /// Turn sync on for the folder that `data` already names.
+    fn turn_on_sync(local: &Path, mut data: UserData, stamp: &FileStamp) -> SyncedSave {
+        data.preferences.folder_sync_enabled = true;
+        let save = save_and_sync(local, &data, stamp).unwrap();
+        assert!(save.folder.is_ok());
+        save
+    }
+
+    fn folder_names(folder: &Path) -> Vec<String> {
+        names(&import_json(
+            &fs::read_to_string(folder.join("user.json")).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn turning_sync_off_and_on_keeps_the_plans_in_the_same_folder() {
+        let (local, folder, mut data, stamp) = open_app();
+        assert!(local.join(SEEN_COPY).exists());
+        data.preferences.folder_sync_enabled = false;
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        assert!(!local.join(SEEN_COPY).exists());
+        // An older file without the synced plans is imported while sync is off.
+        let mut data = save.data;
+        data.degree_plans = vec![degree("Imported plan")];
+        let save = save_and_sync(&local, &data, &save.stamp).unwrap();
+        assert_eq!(folder_names(&folder), ["Local plan", "Shared plan"]);
+
+        let save = turn_on_sync(&local, save.data, &save.stamp);
+        let expected = ["Local plan", "Shared plan", "Imported plan"];
+        assert!(save.merged);
+        assert_eq!(names(&save.data), expected);
+        assert_eq!(load_user(&local), save.data);
+        assert_eq!(folder_names(&folder), expected);
+
+        // With sync on again, a deletion here reaches the folder.
+        let mut data = save.data;
+        data.degree_plans.remove(0);
+        let save = save_and_sync(&local, &data, &save.stamp).unwrap();
+        assert!(!save.merged);
+        assert_eq!(folder_names(&folder), ["Shared plan", "Imported plan"]);
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn turning_on_sync_without_a_local_file_keeps_the_folder_plans() {
+        let (local, folder, _, _) = open_app();
+        fs::remove_file(local.join("user.json")).unwrap();
+        let (mut data, stamp) = load_stamped(&local);
+        assert!(!data.preferences.folder_sync_enabled);
+        assert!(local.join(SEEN_COPY).exists());
+        data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        let save = turn_on_sync(&local, data, &stamp);
+        let expected = ["Local plan", "Shared plan"];
+        assert_eq!(names(&save.data), expected);
+        assert_eq!(folder_names(&folder), expected);
+        remove_all([&local, &folder]);
+    }
+
+    #[test]
+    fn launch_merges_a_later_folder_copy_with_edits_it_lacks() {
+        let (local, folder, mut data, stamp) = open_app();
+        // The folder is unavailable while this computer saves its edits.
+        let away = folder.with_extension("away");
+        fs::rename(&folder, &away).unwrap();
+        data.degree_plans[0].name = "Renamed here".into();
+        data.degree_plans.push(degree("Offline plan"));
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        assert!(save.folder.is_err());
+        fs::rename(&away, &folder).unwrap();
+        edit_folder(&folder, 60, |other| {
+            other.degree_plans[0].name = "Renamed there".into();
+            other.degree_plans[1] = degree("Folder plan");
+        });
+
+        let (data, stamp, _) = load_for_launch(&local, &one_course_index());
+        let expected = [
+            "Renamed there",
+            "Renamed here (edited in app)",
+            "Folder plan",
+            "Offline plan",
+        ];
+        assert_eq!(names(&data), expected);
+        assert_eq!(load_user(&local), data);
+        // The next save sends the merged plans without merging the copy again.
+        let save = save_and_sync(&local, &data, &stamp).unwrap();
+        save.folder.unwrap();
+        assert!(!save.merged);
+        assert_eq!(folder_names(&folder), expected);
         remove_all([&local, &folder]);
     }
 

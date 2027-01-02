@@ -93,7 +93,7 @@ Status words: **ported** (same behavior, covered by tests or the window), **subs
 | `termorganize://` and `neuclasssearch://` | `links.rs`, opened from the command line and the `.desktop` MimeType | ported |
 | PDF Open With | `MimeType=application/pdf` and a path argument | ported |
 | User data JSON, export and import | `store.rs`. Exports omit student fields, the imported filename and sync path | ported |
-| iCloud / CloudKit merge | The app checks for a more recently saved folder copy on launch, merges an unseen copy before each folder write and keeps its local folder path, color scheme and seat interval. It does not load or replace a copy from a newer app version. No CloudKit | substituted |
+| iCloud / CloudKit merge | The app merges a more recently saved folder copy on launch, merges an unseen copy before each folder write and keeps its local folder path, color scheme and seat interval. It does not load or replace a copy from a newer app version. No CloudKit | substituted |
 | Legal text and disclaimer | `legal.rs`, first-run dialog, About | ported |
 | Tests | The Swift suites are covered in `crates/core/tests/`. The Linux merge tests run without a CloudKit container or code signature. CI runs the live lookups separately on release PRs | ported |
 

@@ -15,6 +15,8 @@ Term Organize is unofficial and is not affiliated with, endorsed by, or sponsore
 - Check for a more recent folder copy at launch before saving adjusted credits, so that save no longer makes the folder copy look older.
 - Check for a more recent folder copy before each background seat check. Saving seat results no longer makes the folder copy look older.
 - Merge a folder copy changed by another computer before writing to the sync folder. Seat checks in the open app no longer write there.
+- Merge a more recent folder copy at launch and before background seat checks instead of replacing local plans. Edits saved while the folder was unavailable are kept.
+- Keep the plans in the folder when sync is turned off and on again for the same folder.
 - Query the catalog and degree plans through the optional local MCP server built from source. See [MCP.md](docs/MCP.md).
 
 ### Banner catalogs and credits (from [#39](https://github.com/AlexmChadwick/term-organize-linux/pull/39))
