@@ -2067,7 +2067,7 @@ fn take_blocks(text: &str) -> (String, Vec<DraftBlock>) {
                 let own = if rule.trim().is_empty() {
                     own_time(&ON.replace(before, ""))
                 } else if FREE.is_match(rule) {
-                    own_time(&format!("{}{rule}", &lower[previous_end..header.end()]))
+                    own_time(&format!("{} {rule}", &lower[previous_end..header.end()]))
                 } else {
                     !separate && own_time(rule)
                 };

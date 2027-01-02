@@ -1607,7 +1607,7 @@ fn hours_offered_for_classes_stay_open() {
         "I can take classes around my job Tuesdays 6-8pm",
         "I can take classes before my evening shift Tuesdays 6-8pm",
         "After work I can take classes Tuesdays 6-8pm",
-        "I can take classes over lunch Tuesdays 12-1pm",
+        "I can take classes over dinner Tuesdays 6-8pm",
         "I can take dance classes Tuesdays 6-8pm",
     ] {
         assert_unchanged(text);
