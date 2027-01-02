@@ -1243,14 +1243,18 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
         assert_eq!(saved_for(&dir, &repo, plan), None);
 
-        // A link saved with a fragment still names the same program.
-        let linked = file_rules(
-            2026,
-            "Imported program",
+        // A link saved with a fragment, archive prefix or http scheme still
+        // names the same program.
+        for saved in [
             "undergraduate/example/#programrequirementstext",
-        );
-        fs::write(&path, serde_json::to_vec(&linked).unwrap()).unwrap();
-        assert_eq!(saved_for(&dir, &repo, plan), Some(legacy(linked)));
+            "archive/2023-2024/undergraduate/example/#programrequirementstext",
+            "http://catalog.northeastern.edu/undergraduate/example/",
+            "http://catalog.northeastern.edu/archive/2023-2024/undergraduate/example/#programrequirementstext",
+        ] {
+            let linked = file_rules(2026, "Imported program", saved);
+            fs::write(&path, serde_json::to_vec(&linked).unwrap()).unwrap();
+            assert_eq!(saved_for(&dir, &repo, plan), Some(legacy(linked)), "{saved}");
+        }
 
         // Once the cached copy for the selected year exists it wins and its
         // year matches the plan, so no label is needed.

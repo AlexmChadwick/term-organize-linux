@@ -192,18 +192,25 @@ mod tests {
         for path in [
             "/undergraduate/example",
             "https://catalog.northeastern.edu/archive/2024-2025/undergraduate/example/",
+            "http://catalog.northeastern.edu/undergraduate/example/",
+            "http://catalog.northeastern.edu/archive/2024-2025/undergraduate/example/",
         ] {
             assert_eq!(program_path(path, year).as_deref(), Some(expected));
             assert_eq!(legacy_program_path(path).as_deref(), Some(expected));
         }
-        let archived = "archive/2023-2024/undergraduate/example/";
-        assert_eq!(program_path(archived, year), None);
-        assert_eq!(legacy_program_path(archived).as_deref(), Some(expected));
+        for archived in [
+            "archive/2023-2024/undergraduate/example/",
+            "http://catalog.northeastern.edu/archive/2023-2024/undergraduate/example/",
+        ] {
+            assert_eq!(program_path(archived, year), None);
+            assert_eq!(legacy_program_path(archived).as_deref(), Some(expected));
+        }
         // A copied link can carry the page's open tab as a fragment.
         for path in [
             "undergraduate/example/#programrequirementstext",
             "undergraduate/example#programrequirementstext",
             "https://catalog.northeastern.edu/undergraduate/example/#text",
+            "http://catalog.northeastern.edu/undergraduate/example/#text",
         ] {
             assert_eq!(program_path(path, year).as_deref(), Some(expected));
             assert_eq!(legacy_program_path(path).as_deref(), Some(expected));
@@ -218,6 +225,10 @@ mod tests {
         for path in [
             "#programrequirementstext",
             "https://example.org/undergraduate/example/#text",
+            "http://example.org/undergraduate/example/",
+            "http://catalog.northeastern.edu.example.org/undergraduate/example/",
+            "http://catalog.northeastern.edu/undergraduate/../invalid/",
+            "http://catalog.northeastern.edu/graduate/example/?data=1",
             "undergraduate/../invalid/#text",
             "graduate/example/?data=1#text",
             "https://example.org/undergraduate/example/",
