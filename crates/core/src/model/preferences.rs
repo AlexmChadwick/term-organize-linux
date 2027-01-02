@@ -974,6 +974,14 @@ impl<'de> Deserialize<'de> for SchedulePreferences {
 }
 
 impl SchedulePreferences {
+    /// Validate a schedule's raw JSON preferences object without dropping fields.
+    ///
+    /// Keep [`Deserialize`] lenient so damaged files can still be shown read-only,
+    /// and call this from strict file checks so writes never drop unreadable rules.
+    pub fn validate_json(value: &Value) -> Result<(), serde_json::Error> {
+        StrictSchedulePreferences::deserialize(value).map(|_| ())
+    }
+
     pub fn from_value(value: &Value) -> Self {
         let mut p = Self::default();
         let Some(obj) = value.as_object() else {
@@ -1047,4 +1055,62 @@ impl SchedulePreferences {
 
 fn lenient<T: for<'de> Deserialize<'de>>(value: Option<&Value>) -> Option<T> {
     serde_json::from_value(value?.clone()).ok()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+struct StrictSchedulePreferences {
+    #[serde(default, deserialize_with = "reject_null")]
+    time_of_day: Option<BTreeMap<TimeBand, TimePreference>>,
+    #[serde(default)]
+    earliest_start: Option<TimeLimit>,
+    #[serde(default)]
+    latest_end: Option<TimeLimit>,
+    #[serde(default, deserialize_with = "reject_null")]
+    days_off: Option<DaySet>,
+    #[serde(default, deserialize_with = "reject_null")]
+    days_off_strength: Option<PreferenceStrength>,
+    #[serde(default, deserialize_with = "reject_null")]
+    day_layout: Option<DayLayout>,
+    #[serde(default)]
+    max_classes_per_day: Option<i32>,
+    #[serde(default)]
+    max_minutes_per_day: Option<i32>,
+    #[serde(default, deserialize_with = "reject_null")]
+    gaps: Option<GapPreference>,
+    #[serde(default, deserialize_with = "reject_null")]
+    breaks: Option<BreakPreference>,
+    #[serde(default, deserialize_with = "reject_null")]
+    minimum_break_minutes: Option<i32>,
+    #[serde(default, deserialize_with = "reject_null")]
+    minimum_break_strength: Option<PreferenceStrength>,
+    #[serde(default)]
+    lunch: Option<LunchBreak>,
+    #[serde(default, deserialize_with = "reject_null")]
+    blocked_times: Option<Vec<BlockedTime>>,
+    #[serde(default, deserialize_with = "reject_null")]
+    format: Option<FormatPreference>,
+    #[serde(default, deserialize_with = "reject_null")]
+    format_strength: Option<PreferenceStrength>,
+    #[serde(default)]
+    campus: Option<String>,
+    #[serde(default, deserialize_with = "reject_null")]
+    campus_strength: Option<PreferenceStrength>,
+    #[serde(default, deserialize_with = "reject_null")]
+    seats: Option<SeatPolicy>,
+    #[serde(default, deserialize_with = "reject_null")]
+    preferred_instructors: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "reject_null")]
+    avoided_instructors: Option<Vec<String>>,
+    #[serde(default)]
+    credit_target: Option<CreditTarget>,
+}
+
+fn reject_null<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }

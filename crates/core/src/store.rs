@@ -7,7 +7,7 @@
 //! `user.json` (the newer file if both do).
 
 use crate::merge;
-use crate::model::{AppPreferences, DegreePlan, UserData};
+use crate::model::{AppPreferences, DegreePlan, SchedulePreferences, UserData};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -157,8 +157,9 @@ pub fn load_user(dir: &Path) -> UserData {
 /// Read `user.json` for a plan tool.
 ///
 /// A missing file is an empty user. A file that exists but cannot be read,
-/// is not JSON, has unsupported version information or drops a record or the
-/// preferences during decoding is an error. Callers must not replace that file.
+/// is not JSON, has unsupported version information or drops a record, schedule
+/// preferences, plan revision or the app preferences during decoding is an error.
+/// Callers must not replace that file.
 pub fn load_user_checked(dir: &Path) -> Result<UserData, String> {
     Ok(inspect(dir)?.checked()?.data.unwrap_or_default())
 }
@@ -194,10 +195,24 @@ fn parse_user_text(text: &str) -> Result<UserData, String> {
             }
         }
     }
+    if let Some(plans) = object.get("plans").and_then(serde_json::Value::as_array) {
+        for plan in plans {
+            if let Some(preferences) = plan.get("preferences").filter(|v| !v.is_null()) {
+                if SchedulePreferences::validate_json(preferences).is_err() {
+                    return Err("user.json has invalid plans".into());
+                }
+            }
+        }
+    }
     if let Some(preferences) = object.get("preferences") {
         // A list also decodes as a struct of defaults, so require an object.
         if !preferences.is_object() || AppPreferences::deserialize(preferences).is_err() {
             return Err("user.json has invalid preferences".into());
+        }
+    }
+    if let Some(revisions) = object.get("planRevisions") {
+        if revisions.as_object().map(serde_json::Map::len) != Some(data.plan_revisions.len()) {
+            return Err("user.json has invalid planRevisions".into());
         }
     }
     keep_one_primary(&mut data);
