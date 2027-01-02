@@ -642,6 +642,36 @@ fn jitter_seconds() -> f64 {
     f64::from(nanos % 501) / 1000.0
 }
 
+const OTHER_HOST_REFUSED: &str = "a redirect to another site was refused";
+
+/// An agent that can only look up the host in `url`. Redirects within that site
+/// are followed, and a redirect to any other host fails before it is contacted.
+fn same_host_agent(url: &str) -> ureq::Agent {
+    let host = ureq::get(url)
+        .request_url()
+        .map(|parsed| parsed.host().to_owned())
+        .unwrap_or_default();
+    ureq::AgentBuilder::new()
+        .resolver(move |netloc: &str| {
+            // ureq passes `host:port`.
+            if netloc.rsplit_once(':').map(|(name, _)| name) != Some(host.as_str()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    OTHER_HOST_REFUSED,
+                ));
+            }
+            std::net::ToSocketAddrs::to_socket_addrs(netloc).map(Iterator::collect)
+        })
+        .build()
+}
+
+fn left_requested_host(error: &ureq::Error) -> bool {
+    error.kind() == ureq::ErrorKind::Dns
+        && std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .is_some_and(|source| source.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 enum Attempt {
     Ready(Box<ureq::Response>),
     Retry(String),
@@ -654,6 +684,7 @@ fn classify(result: Result<ureq::Response, ureq::Error>) -> Attempt {
         Err(ureq::Error::Status(code, _)) if !should_retry_status(code) => {
             Attempt::Stop(format!("HTTP {code}"))
         }
+        Err(error) if left_requested_host(&error) => Attempt::Stop(OTHER_HOST_REFUSED.into()),
         Err(error) => Attempt::Retry(error.to_string()),
     }
 }
@@ -839,7 +870,8 @@ impl BannerClient {
         let url = join_url(&self.base, path);
         perform(|| {
             classify(
-                ureq::get(&url)
+                same_host_agent(&url)
+                    .get(&url)
                     .timeout(std::time::Duration::from_secs(20))
                     .call(),
             )
@@ -1086,7 +1118,8 @@ impl BannerClient {
         let body = session_form_body(term);
         let opened = perform(|| {
             classify(
-                ureq::post(&url)
+                same_host_agent(&url)
+                    .post(&url)
                     .set(
                         "Content-Type",
                         "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1123,7 +1156,8 @@ impl BannerClient {
         let cookie = cookie.to_string();
         let body = perform(|| {
             classify(
-                ureq::get(&url)
+                same_host_agent(&url)
+                    .get(&url)
                     .set("Cookie", &cookie)
                     .timeout(std::time::Duration::from_secs(40))
                     .call(),
@@ -1254,7 +1288,8 @@ impl BannerClient {
                 let url = format!("{}classSearch/resetDataForm", self.ssb());
                 let _ = perform(|| {
                     classify(
-                        ureq::post(&url)
+                        same_host_agent(&url)
+                            .post(&url)
                             .set("Cookie", &cookie)
                             .timeout(std::time::Duration::from_secs(20))
                             .call(),
@@ -1376,7 +1411,8 @@ impl BannerClient {
         );
         perform(|| {
             classify(
-                ureq::post(&url)
+                same_host_agent(&url)
+                    .post(&url)
                     .set(
                         "Content-Type",
                         "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1397,7 +1433,8 @@ impl BannerClient {
         let body = section_form_body(term, crn);
         perform(|| {
             classify(
-                ureq::post(&url)
+                same_host_agent(&url)
+                    .post(&url)
                     .set(
                         "Content-Type",
                         "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1858,6 +1895,59 @@ mod tests {
             recorded
         });
         (client, server)
+    }
+
+    #[test]
+    fn redirects_stay_on_the_requested_host() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // A missing trailing slash on the catalog site is answered this way.
+        let (client, server) = tcp_fixture([
+            ("301 Moved Permanently", "Location: /page/\r\n", ""),
+            ("200 OK", "", "page"),
+        ]);
+        assert_eq!(client.get("/page").unwrap(), "page");
+        let lines: Vec<_> = server.join().unwrap().into_iter().map(|r| r.line).collect();
+        assert_eq!(lines, ["GET /page HTTP/1.1", "GET /page/ HTTP/1.1"]);
+
+        // The same machine under another name stands in for another site.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let location: &'static str = format!(
+            "Location: http://localhost:{}/page\r\n",
+            other.local_addr().unwrap().port()
+        )
+        .leak();
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicUsize::new(0));
+        let watcher = {
+            let (contacts, stop) = (contacts.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while stop.load(Ordering::SeqCst) == 0 {
+                    if other.accept().is_ok() {
+                        contacts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                // Count a connection still waiting when the requests ended.
+                while other.accept().is_ok() {
+                    contacts.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        // One response per request: a refused redirect is not retried.
+        let (client, server) =
+            tcp_fixture([("302 Found", location, ""), ("302 Found", location, "")]);
+        let get = client.get("/page");
+        let post = client.open_session("202710");
+        stop.store(1, Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
+        assert_eq!(get.unwrap_err(), "a redirect to another site was refused");
+        assert_eq!(post.unwrap_err(), "a redirect to another site was refused");
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[test]
