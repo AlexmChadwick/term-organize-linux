@@ -8,7 +8,7 @@
 
 use crate::index::CatalogIndex;
 use crate::merge;
-use crate::model::{DegreePlan, UserData};
+use crate::model::{DegreePlan, UserData, WatchItem};
 use crate::planlogic;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -194,7 +194,7 @@ pub(crate) fn save_user_locked(dir: &Path, data: &UserData) -> Result<(), String
     let mut data = data.clone();
     keep_one_primary(&mut data);
     bump_plan_revisions(&mut data, &previous);
-    commit_user(dir, &data).map(|_| ())
+    commit_user(dir, &data, None).map(|_| ())
 }
 
 /// Save `local` into `dir`. When the file changed since `stamp`, plans edited on
@@ -206,7 +206,20 @@ pub fn save_merging(
     stamp: &FileStamp,
 ) -> Result<(UserData, FileStamp), String> {
     let _lock = UserLock::acquire(dir)?;
-    save_merging_locked(dir, local, stamp)
+    save_merging_locked(dir, local, stamp, None)
+}
+
+/// Like [`save_merging`], for a save that holds no new edits by the user. The
+/// file's modified time becomes `time`, or stays as it is when that is later, so
+/// the save does not make a folder copy from another computer look older.
+fn save_merging_at(
+    dir: &Path,
+    local: &UserData,
+    stamp: &FileStamp,
+    time: Option<SystemTime>,
+) -> Result<(UserData, FileStamp), String> {
+    let _lock = UserLock::acquire(dir)?;
+    save_merging_locked(dir, local, stamp, time)
 }
 
 /// Reload an outside write, or merge it when the open window also has edits.
@@ -244,13 +257,15 @@ pub fn fold_external(
             },
         )));
     }
-    save_merging_locked(dir, memory, stamp).map(Some)
+    save_merging_locked(dir, memory, stamp, None).map(Some)
 }
 
+/// `time` is the earliest modified time to give the file. `None` uses the current time.
 fn save_merging_locked(
     dir: &Path,
     local: &UserData,
     stamp: &FileStamp,
+    time: Option<SystemTime>,
 ) -> Result<(UserData, FileStamp), String> {
     let mut last_error = String::from("could not read user.json");
     for _ in 0..3 {
@@ -279,7 +294,8 @@ fn save_merging_locked(
         keep_one_primary(&mut data);
         let previous = disk.data.clone().unwrap_or_default();
         bump_plan_revisions(&mut data, &previous);
-        let bytes = match commit_user(dir, &data) {
+        let time = time.max(time.and(disk.mtime));
+        let bytes = match commit_user(dir, &data, time) {
             Ok(bytes) => bytes,
             Err(error) => {
                 last_error = error;
@@ -353,7 +369,7 @@ fn parsed_user(bytes: &[u8]) -> Result<UserData, ()> {
     Ok(data)
 }
 
-fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
+fn commit_user(dir: &Path, data: &UserData, time: Option<SystemTime>) -> Result<Vec<u8>, String> {
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let text = serde_json::to_string_pretty(data).map_err(|error| error.to_string())?;
     let bytes = text.into_bytes();
@@ -364,6 +380,14 @@ fn commit_user(dir: &Path, data: &UserData) -> Result<Vec<u8>, String> {
     }
     let tmp = dir.join("user.json.tmp");
     std::fs::write(&tmp, &bytes).map_err(|error| error.to_string())?;
+    if let Some(time) = time {
+        // Set before the rename, so the file never appears with the current time.
+        OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .and_then(|file| file.set_modified(time))
+            .map_err(|error| error.to_string())?;
+    }
     std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
     let written = std::fs::read(&path).map_err(|error| error.to_string())?;
     if written != bytes {
@@ -594,9 +618,9 @@ impl std::error::Error for UserFileError {}
 
 /// Accept an imported file or folder copy only when this build understands its
 /// `version` (a missing one is accepted) and it holds user data. Every
-/// recognized list must be an array, and at least one must be empty or have a
-/// readable entry. Schedules and degree plans that are all unreadable are
-/// refused, because loading them would replace the current plans with nothing.
+/// recognized list must be an array, and the schedule or degree plan list must
+/// be present. Schedules and degree plans that are all unreadable are refused.
+/// Loading any other file would replace the current plans with nothing.
 pub fn check_user_file(bytes: &[u8]) -> Result<(), UserFileError> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| UserFileError::Malformed)?;
@@ -608,53 +632,57 @@ pub fn check_user_file(bytes: &[u8]) -> Result<(), UserFileError> {
         }
     }
     let data = UserData::from_json_lossy(&String::from_utf8_lossy(bytes));
-    let mut recognized = false;
-    for (key, decoded, holds_plans) in [
-        ("plans", data.plans.len(), true),
-        ("degreePlans", data.degree_plans.len(), true),
-        ("saved", data.saved.len(), false),
-        ("recents", data.recents.len(), false),
-        ("watchlist", data.watchlist.len(), false),
-        ("searchHistory", data.search_history.len(), false),
-        (
-            "dismissedEquivalences",
-            data.dismissed_equivalences.len(),
-            false,
-        ),
+    for key in [
+        "saved",
+        "recents",
+        "watchlist",
+        "searchHistory",
+        "dismissedEquivalences",
+    ] {
+        if object.get(key).is_some_and(|list| !list.is_array()) {
+            return Err(UserFileError::Malformed);
+        }
+    }
+    let mut has_plan_list = false;
+    for (key, decoded) in [
+        ("plans", data.plans.len()),
+        ("degreePlans", data.degree_plans.len()),
     ] {
         let Some(list) = object.get(key) else {
             continue;
         };
         let list = list.as_array().ok_or(UserFileError::Malformed)?;
-        let readable = list.is_empty() || decoded > 0;
-        if holds_plans && !readable {
+        if !list.is_empty() && decoded == 0 {
             return Err(UserFileError::Malformed);
         }
-        recognized |= readable;
+        has_plan_list = true;
     }
-    if recognized {
+    if has_plan_list {
         Ok(())
     } else {
         Err(UserFileError::Malformed)
     }
 }
 
-/// Load the data to show at launch. The folder copy is compared with the local
-/// file before adjusted credits are saved, because that save gives `user.json`
-/// a new modified time and would make a more recent folder copy look older.
+/// Load the data for a launch or a background seat check. A more recent folder
+/// copy replaces the local plans. Saving those plans or adjusted credits keeps the
+/// modified time of the copy they came from, so the save does not hide a folder
+/// copy that arrives or becomes readable later.
 pub fn load_for_launch(
     dir: &Path,
     index: &CatalogIndex,
 ) -> (UserData, FileStamp, Option<UserFileError>) {
-    let (local, mut stamp) = load_stamped(dir);
-    let (mut data, refused) = pull_folder_copy(dir, local);
-    if data.preferences.selected_term_code.is_none() {
-        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
+    let (mut local, mut stamp) = load_stamped(dir);
+    let (mut data, folder_time, refused) = pull_folder_copy(dir, local.clone());
+    for data in [&mut local, &mut data] {
+        data.preferences
+            .selected_term_code
+            .get_or_insert_with(|| index.catalog.term.code.clone());
     }
-    let loaded = data.clone();
     planlogic::clamp_saved_credits(&mut data, index);
-    if data != loaded {
-        if let Ok((saved, next)) = save_merging(dir, &data, &stamp) {
+    if data != local {
+        let time = folder_time.or(stamp.mtime);
+        if let Ok((saved, next)) = save_merging_at(dir, &data, &stamp, time) {
             data = saved;
             stamp = next;
         }
@@ -662,40 +690,77 @@ pub fn load_for_launch(
     (data, stamp, refused)
 }
 
+/// Run one background seat check. `check` gets the watchlist and returns it with
+/// new results, or `None` when there are none to save. Results are saved without
+/// changing the modified time of `user.json`, because they are not plan edits.
+pub fn run_seat_check(
+    dir: &Path,
+    index: &CatalogIndex,
+    check: impl FnOnce(&[WatchItem]) -> Option<Vec<WatchItem>>,
+) -> Result<(), String> {
+    let (mut data, stamp, _) = load_for_launch(dir, index);
+    match check(&data.watchlist) {
+        Some(watchlist) if watchlist != data.watchlist => data.watchlist = watchlist,
+        _ => return Ok(()),
+    }
+    save_merging_at(dir, &data, &stamp, stamp.mtime).map(|_| ())
+}
+
 /// Choose the data to use at launch. A valid folder copy replaces `local` when
-/// it was modified after the local `user.json`. The error says why a copy was
-/// refused, and `local` is then returned unchanged. A copy from a newer app
-/// version is reported whatever its age, because [`write_folder_copy`] will
-/// not replace it.
-pub fn pull_folder_copy(local_dir: &Path, local: UserData) -> (UserData, Option<UserFileError>) {
+/// it was modified after the local `user.json`, and its modified time is
+/// returned. The error says why a copy was refused, and `local` is then returned
+/// unchanged. A copy from a newer app version is reported whatever its age,
+/// because [`write_folder_copy`] will not replace it.
+pub fn pull_folder_copy(
+    local_dir: &Path,
+    local: UserData,
+) -> (UserData, Option<SystemTime>, Option<UserFileError>) {
     let prefs = &local.preferences;
     let Some(dir) = prefs
         .folder_sync_path
         .as_deref()
         .filter(|_| prefs.folder_sync_enabled)
     else {
-        return (local, None);
+        return (local, None, None);
     };
     let remote = Path::new(dir).join("user.json");
+    // Read the time first. If the copy is replaced in between, the next launch
+    // still sees the replacement as more recent.
+    let remote_time = file_mtime(&remote);
     let Ok(bytes) = std::fs::read(&remote) else {
-        return (local, None);
+        return (local, None, None);
     };
-    let pull = should_pull_folder(
-        file_mtime(&remote),
-        file_mtime(&local_dir.join("user.json")),
-    );
+    let pull = should_pull_folder(remote_time, file_mtime(&local_dir.join("user.json")));
     match check_user_file(&bytes) {
-        Err(error @ UserFileError::Newer(_)) => return (local, Some(error)),
-        _ if !pull => return (local, None),
-        Err(error) => return (local, Some(error)),
+        Err(error @ UserFileError::Newer(_)) => return (local, None, Some(error)),
+        _ if !pull => return (local, None, None),
+        Err(error) => return (local, None, Some(error)),
         Ok(()) => {}
     }
     let mut data = import_folder_json(&String::from_utf8_lossy(&bytes), &local);
+    keep_latest_seat_results(&mut data.watchlist, &local.watchlist);
     data.preferences.color_scheme = local.preferences.color_scheme;
     data.preferences.seat_check_minutes = local.preferences.seat_check_minutes;
     data.preferences.folder_sync_enabled = true;
     data.preferences.folder_sync_path = local.preferences.folder_sync_path;
-    (data, None)
+    (data, remote_time, None)
+}
+
+/// Keep this computer's seat results where they are more recent than the folder
+/// copy's, so a pull does not repeat an alert that was already shown.
+fn keep_latest_seat_results(pulled: &mut [WatchItem], local: &[WatchItem]) {
+    for item in pulled {
+        let Some(mine) = local.iter().find(|mine| mine.id() == item.id()) else {
+            continue;
+        };
+        if mine.last_checked_at > item.last_checked_at {
+            item.last_seats_remaining = mine.last_seats_remaining;
+            item.last_waitlist_remaining = mine.last_waitlist_remaining;
+            item.seat_capacity = mine.seat_capacity;
+            item.last_checked_at = mine.last_checked_at;
+            item.last_notified_at = mine.last_notified_at;
+        }
+    }
 }
 
 /// Restore device-only fields from the matching local plan on a folder pull.
@@ -869,8 +934,8 @@ mod tests {
         assert!(!cleared.preferences.folder_sync_enabled);
     }
 
-    /// JSON objects that would load as empty data.
-    const NOT_USER_DATA: [&str; 9] = [
+    /// JSON objects that would load without schedules or degree plans.
+    const NOT_USER_DATA: [&str; 11] = [
         "{}",
         r#"{"version":1}"#,
         r#"{"theme":"dark","window":{"width":900}}"#,
@@ -880,6 +945,8 @@ mod tests {
         r#"{"degreePlans":[],"searchHistory":null}"#,
         r#"{"saved":[],"degreePlans":[1,"x"]}"#,
         r#"{"saved":[1,2]}"#,
+        r#"{"saved":[]}"#,
+        r#"{"searchHistory":["x"]}"#,
     ];
 
     fn newer_file() -> String {
@@ -929,59 +996,13 @@ mod tests {
         (local, folder, data)
     }
 
-    fn write_aged(path: &Path, text: &str, time: SystemTime) {
-        fs::write(path, text).unwrap();
-        let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(time).unwrap();
+    fn pull(dir: &Path, local: UserData) -> (UserData, Option<UserFileError>) {
+        let (data, _, refused) = pull_folder_copy(dir, local);
+        (data, refused)
     }
 
-    #[test]
-    fn launch_loads_only_a_valid_folder_copy_with_a_later_time() {
-        let (local, folder, mut data) = synced_profile();
-        data.preferences.color_scheme = Some("dark".into());
-        let copy = folder.join("user.json");
-        let later = SystemTime::now() + Duration::from_secs(60);
-        let earlier = SystemTime::now() - Duration::from_secs(3600);
-        assert_eq!(pull_folder_copy(&local, data.clone()), (data.clone(), None));
-
-        for text in ["not json", "[]", r#"{"version":"new"}"#]
-            .into_iter()
-            .chain(NOT_USER_DATA)
-        {
-            write_aged(&copy, text, later);
-            assert_eq!(
-                pull_folder_copy(&local, data.clone()),
-                (data.clone(), Some(UserFileError::Malformed)),
-                "{text}"
-            );
-        }
-
-        let mut other = UserData::default();
-        other.degree_plans.push(degree("Folder plan"));
-        write_aged(&copy, &export_json(&other), earlier);
-        assert_eq!(pull_folder_copy(&local, data.clone()), (data.clone(), None));
-        write_aged(&copy, &export_json(&other), later);
-        let (pulled, refused) = pull_folder_copy(&local, data.clone());
-        assert_eq!(refused, None);
-        assert_eq!(pulled.degree_plans.len(), 1);
-        assert_eq!(pulled.degree_plans[0].name, "Folder plan");
-        assert_eq!(pulled.preferences.color_scheme.as_deref(), Some("dark"));
-        assert!(pulled.preferences.folder_sync_enabled);
-        assert_eq!(
-            pulled.preferences.folder_sync_path.as_deref(),
-            folder.to_str()
-        );
-
-        data.preferences.folder_sync_enabled = false;
-        assert_eq!(pull_folder_copy(&local, data.clone()), (data, None));
-        fs::remove_dir_all(folder).unwrap();
-        fs::remove_dir_all(local).unwrap();
-    }
-
-    #[test]
-    fn launch_pulls_the_folder_copy_before_saving_adjusted_credits() {
-        let (local, folder, _) = synced_profile();
-        let index = CatalogIndex::build(
+    fn one_course_index() -> CatalogIndex {
+        CatalogIndex::build(
             serde_json::from_value(serde_json::json!({
                 "version": 1,
                 "term": {"code": "202710", "bannerDescription": "Fall 2026 Semester"},
@@ -995,7 +1016,62 @@ mod tests {
                 "sections": [], "subjects": [], "attributes": [], "campuses": []
             }))
             .unwrap(),
+        )
+    }
+
+    fn write_aged(path: &Path, text: &str, time: SystemTime) {
+        fs::write(path, text).unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn launch_loads_only_a_valid_folder_copy_with_a_later_time() {
+        let (local, folder, mut data) = synced_profile();
+        data.preferences.color_scheme = Some("dark".into());
+        let copy = folder.join("user.json");
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        assert_eq!(pull(&local, data.clone()), (data.clone(), None));
+
+        for text in ["not json", "[]", r#"{"version":"new"}"#]
+            .into_iter()
+            .chain(NOT_USER_DATA)
+        {
+            write_aged(&copy, text, later);
+            assert_eq!(
+                pull(&local, data.clone()),
+                (data.clone(), Some(UserFileError::Malformed)),
+                "{text}"
+            );
+        }
+
+        let mut other = UserData::default();
+        other.degree_plans.push(degree("Folder plan"));
+        write_aged(&copy, &export_json(&other), earlier);
+        assert_eq!(pull(&local, data.clone()), (data.clone(), None));
+        write_aged(&copy, &export_json(&other), later);
+        let (pulled, refused) = pull(&local, data.clone());
+        assert_eq!(refused, None);
+        assert_eq!(pulled.degree_plans.len(), 1);
+        assert_eq!(pulled.degree_plans[0].name, "Folder plan");
+        assert_eq!(pulled.preferences.color_scheme.as_deref(), Some("dark"));
+        assert!(pulled.preferences.folder_sync_enabled);
+        assert_eq!(
+            pulled.preferences.folder_sync_path.as_deref(),
+            folder.to_str()
         );
+
+        data.preferences.folder_sync_enabled = false;
+        assert_eq!(pull(&local, data.clone()), (data, None));
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn launch_pulls_the_folder_copy_before_saving_adjusted_credits() {
+        let (local, folder, _) = synced_profile();
+        let index = one_course_index();
         // Both copies store 8 credits for a course that now allows 1 to 4.
         let with_credits = |name: &str| -> DegreePlan {
             let mut plan = serde_json::to_value(degree(name)).unwrap();
@@ -1030,6 +1106,93 @@ mod tests {
         fs::remove_dir_all(local).unwrap();
     }
 
+    fn watched(seats: i32, checked: f64) -> WatchItem {
+        serde_json::from_value(serde_json::json!({
+            "termCode": "202710", "crn": "12726",
+            "courseKey": {"subject": "CS", "number": "3000"},
+            "lastSeatsRemaining": seats, "lastCheckedAt": checked
+        }))
+        .unwrap()
+    }
+
+    /// A watched section in both copies. The local file is two hours old.
+    fn watching_profile() -> (PathBuf, PathBuf, SystemTime) {
+        let (local, folder, mut data) = synced_profile();
+        data.watchlist.push(watched(0, 1.0));
+        let now = SystemTime::now();
+        let text = serde_json::to_string(&data).unwrap();
+        let old = now - Duration::from_secs(7200);
+        write_aged(&local.join("user.json"), &text, old);
+        (local, folder, now)
+    }
+
+    fn folder_plan_copy() -> String {
+        let mut other = UserData::default();
+        other.degree_plans.push(degree("Folder plan"));
+        other.watchlist.push(watched(0, 1.0));
+        export_json(&other)
+    }
+
+    #[test]
+    fn a_seat_check_keeps_a_more_recent_folder_copy() {
+        let (local, folder, now) = watching_profile();
+        let index = one_course_index();
+        let copy = folder.join("user.json");
+        let hour = Duration::from_secs(3600);
+        write_aged(&copy, &folder_plan_copy(), now - hour);
+        run_seat_check(&local, &index, |items| {
+            assert_eq!(items.len(), 1);
+            Some(vec![watched(3, 2.0)])
+        })
+        .unwrap();
+        let (data, _, _) = load_for_launch(&local, &index);
+        assert_eq!(names(&data), ["Folder plan"]);
+        assert_eq!(data.watchlist, [watched(3, 2.0)]);
+
+        // A copy saved before the check but delivered after it is still pulled.
+        // It does not undo the seat result.
+        let text = folder_plan_copy().replace("Folder plan", "Later plan");
+        write_aged(&copy, &text, now - hour / 2);
+        let (data, _, _) = load_for_launch(&local, &index);
+        assert_eq!(names(&data), ["Later plan"]);
+        assert_eq!(data.watchlist, [watched(3, 2.0)]);
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn a_seat_check_without_the_folder_does_not_hide_its_copy() {
+        let (local, folder, now) = watching_profile();
+        let index = one_course_index();
+        fs::remove_dir_all(&folder).unwrap();
+        run_seat_check(&local, &index, |_| Some(vec![watched(3, 2.0)])).unwrap();
+        let (saved, _) = load_stamped(&local);
+        assert_eq!(names(&saved), ["Local plan"]);
+        assert_eq!(saved.watchlist, [watched(3, 2.0)]);
+
+        fs::create_dir(&folder).unwrap();
+        let hour = Duration::from_secs(3600);
+        write_aged(&folder.join("user.json"), &folder_plan_copy(), now - hour);
+        let (data, _, _) = load_for_launch(&local, &index);
+        assert_eq!(names(&data), ["Folder plan"]);
+        assert_eq!(data.watchlist, [watched(3, 2.0)]);
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
+    #[test]
+    fn a_seat_check_without_new_results_leaves_the_file_alone() {
+        let (local, folder, _) = watching_profile();
+        let index = one_course_index();
+        let path = local.join("user.json");
+        let before = (fs::read(&path).unwrap(), file_mtime(&path));
+        run_seat_check(&local, &index, |items| Some(items.to_vec())).unwrap();
+        run_seat_check(&local, &index, |_| None).unwrap();
+        assert_eq!((fs::read(&path).unwrap(), file_mtime(&path)), before);
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(local).unwrap();
+    }
+
     #[test]
     fn a_folder_copy_from_a_newer_version_is_never_replaced() {
         let (local, folder, data) = synced_profile();
@@ -1040,7 +1203,7 @@ mod tests {
             SystemTime::now() - Duration::from_secs(3600),
         ] {
             write_aged(&copy, &text, time);
-            let (kept, refused) = pull_folder_copy(&local, data.clone());
+            let (kept, refused) = pull(&local, data.clone());
             assert_eq!(kept, data);
             assert!(matches!(refused, Some(UserFileError::Newer(_))));
             let error = write_folder_copy(&local, &data).unwrap_err();

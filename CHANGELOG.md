@@ -10,9 +10,10 @@ Term Organize is unofficial and is not affiliated with, endorsed by, or sponsore
 - See how many people are waiting and check College of Professional Studies restrictions. A section with a queue counts as closed.
 - Include final exams in calendar exports and skip empty calendars. Changing a duplicate course row leaves its other copies alone.
 - Choose a sync folder with the desktop picker and see an error if the copy fails. Exports and sync copies omit student name and ID fields, the imported filename and the sync path.
-- Keep the current plans and folder copy when an imported file is malformed, holds no Term Organize data or is from a newer app version. Settings shows an error.
+- Keep the current plans and folder copy when an imported file is malformed, has no schedule or degree plan list or is from a newer app version. Settings shows an error.
 - Never replace a folder copy from a newer app version. Folder sync pauses and a banner gives the reason.
 - Check for a more recent folder copy at launch before saving adjusted credits, so that save no longer makes the folder copy look older.
+- Check for a more recent folder copy before each background seat check. Saving seat results no longer makes the folder copy look older, and a check with no new results saves nothing.
 - Query the catalog and degree plans through the optional local MCP server built from source. See [MCP.md](docs/MCP.md).
 
 ### Banner catalogs and credits (from [#39](https://github.com/AlexmChadwick/term-organize-linux/pull/39))
