@@ -52,5 +52,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/AlexmChadwick/term-organize-linux.git
-        commit: 43779c58903df0fc965c3cb777b48a8b486686c8
+        commit: 178e7ffc897961d2fed95969d37279b818d607a5
       - cargo-sources.json
