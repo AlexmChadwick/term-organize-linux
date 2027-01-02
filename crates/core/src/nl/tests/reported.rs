@@ -279,6 +279,51 @@ const REPORTED: &[(&str, &str)] = &[
     ("I can't take classes on Mondays except 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
     ("Keep Mondays free except 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
     ("I'm open to classes Tuesdays 6-8pm and also Thursdays 6-8pm", ""),
+    // Requests for a free day that are denied.
+    ("I don't want Mondays free except 2-4pm", ""),
+    ("I don't want Mondays off except 2-4pm", ""),
+    ("I don't need Mondays off except 2-4pm", ""),
+    ("Please don't leave Mondays free except 2-4pm", ""),
+    ("I don't have to keep Mondays free except 2-4pm", ""),
+    ("I don't have to take classes on Mondays except 2-4pm", ""),
+    // Jobs named after another commitment.
+    ("I can do after work tutoring Tuesdays 6-8pm", "[Tue 18:00-20:00 'do after work tutoring']"),
+    ("I can do after my shift tutoring Tuesdays 6-8pm", "[Tue 18:00-20:00 'do after shift tutoring']"),
+    ("I can do after dinner work Tuesdays 6-8pm", "[Tue 18:00-20:00 'do after dinner work']"),
+    ("I can do over the shift Tuesdays 6-8pm", "[Tue 18:00-20:00 'can do over shift']"),
+    // Words after the last of several offered weekdays.
+    ("I'm free Mondays 2-4pm and Wednesdays 6-8pm (work)", "[Wed 18:00-20:00 'Blocked time']"),
+    ("I'm free Mondays 2-4pm and Wednesdays 6-8pm (choir)", "[Wed 18:00-20:00 'Blocked time']"),
+    ("I'm free Mondays 2-4pm and Wednesdays 6-8pm I have to take a class", "[Wed 18:00-20:00 'Blocked time']"),
+    ("I'm free Mondays 2-4pm and Wednesdays 6-8pm I'm at home", ""),
+    ("I'm free Mondays 2-4pm and Wednesdays 6-8pm work is canceled", ""),
+    // A clear day, and more course names.
+    ("Mondays are clear, except 2-4pm", "[Mon 14:00-16:00 'Blocked time']"),
+    ("No classes on Mondays except church law 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except game animation 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except soccer theory 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except coaching theory 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except sports analytics 101 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except sports marketing ii 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except family law i 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except family business analytics 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except family business management 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    ("No classes on Mondays except sports analytics and family law 2-4pm", "[Mon 00:00-14:00 'Blocked time'] [Mon 16:00-24:00 'Blocked time']"),
+    // Either a course or an event.
+    ("No classes on Mondays except church music 2-4pm", ""),
+    ("No classes on Mondays except dance performance 2-4pm", ""),
+    // Other phrases checked in the same review.
+    ("No classes before 10, I have robotics club Tuesdays and Thursdays 6\u{2013}8pm, I'd like Fridays off and a lunch break", "start>=10:00 flexible=false off=[Friday] required=false lunch=true [Tue/Thu 18:00-20:00 'robotics club']"),
+    ("On Mondays, done by 5, lunch, no classes before 9", "start>=09:00 flexible=false lunch=true"),
+    ("No classes on Monday, done by 5", "end<=17:00 flexible=false off=[Monday] required=true"),
+    ("I work 9am-5pm on Tuesdays", "[Tue 09:00-17:00 'work']"),
+    ("On Tuesdays I work 9am-5pm", "[Tue 09:00-17:00 'work']"),
+    ("Tuesdays I work 6pm-8pm", "[Tue 18:00-20:00 'work']"),
+    ("Keep Mondays free except pottery 2-4pm", ""),
+    ("I don't want classes on Mondays except pottery 2-4pm", ""),
+    ("Mondays off except 2-4pm", "off=[Monday] required=false"),
+    ("I can take classes after I finish my shift Tuesdays 6-8pm", ""),
+    ("I can do evenings after I finish work Tuesdays 6-8pm", ""),
 ];
 
 fn describe(draft: &PreferencesDraft) -> String {
