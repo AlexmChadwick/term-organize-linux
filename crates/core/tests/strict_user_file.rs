@@ -102,12 +102,11 @@ fn schedule_preferences_and_plan_revisions_that_fail_to_decode_are_refused() {
         let bytes = serde_json::to_vec(&file).unwrap();
         std::fs::write(dir.join("user.json"), &bytes).unwrap();
 
-        assert_eq!(
-            store::read_folder_copy(&dir, &local)
-                .unwrap_or_else(|_| panic!("expected read_folder_copy error for {bad_prefs}")),
-            "user.json has invalid plans",
-            "{bad_prefs}"
-        );
+        let err = match store::read_folder_copy(&dir, &local) {
+            Err(err) => err,
+            Ok(other) => panic!("expected read_folder_copy error for {bad_prefs}, got {other:?}"),
+        };
+        assert_eq!(err, "user.json has invalid plans", "{bad_prefs}");
         assert_eq!(
             store::load_user_checked(&dir).unwrap_err(),
             "user.json has invalid plans",
