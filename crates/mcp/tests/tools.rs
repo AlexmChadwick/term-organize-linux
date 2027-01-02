@@ -529,7 +529,8 @@ fn a_plan_file_that_cannot_be_read_is_a_storage_error() {
     fs::write(&path, b"{not json").unwrap();
     let error = tools::list_plans(&dir).unwrap_err();
     assert_eq!(error.error, "storage_error");
-    assert!(error.message.contains(path.to_str().unwrap()));
+    assert!(error.message.contains("user.json"));
+    assert!(!error.message.contains(dir.to_str().unwrap()));
     assert!(error.message.contains("malformed JSON"));
     assert!(!error.message.is_empty());
     assert_eq!(fs::read(&path).unwrap(), b"{not json");
@@ -544,11 +545,18 @@ fn a_plan_file_that_cannot_be_read_is_a_storage_error() {
     )
     .unwrap_err();
     assert_eq!(newer.error, "storage_error");
+    assert!(!newer.message.contains(dir.to_str().unwrap()));
     assert!(newer.message.contains("unknown newer version"));
     assert_eq!(
         fs::read(&path).unwrap(),
         br#"{"version": 9, "degreePlans": []}"#
     );
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let unreadable = tools::list_plans(&dir).unwrap_err();
+    assert_eq!(unreadable.error, "storage_error");
+    assert!(unreadable.message.contains("could not be read"));
+    assert!(!unreadable.message.contains(dir.to_str().unwrap()));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1134,7 +1142,8 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
     let course = &found["courses"][0];
     assert_eq!(course["credit_low"].as_f64().unwrap(), 1.0);
     assert_eq!(course["credit_high"].as_f64().unwrap(), 8.0);
-    assert_eq!(course["chosen_credits"].as_f64().unwrap(), 4.0);
+    // The bundled snapshot has no Banner default, so the low end applies.
+    assert_eq!(course["chosen_credits"].as_f64().unwrap(), 1.0);
     assert!(course["credits"].as_str().unwrap().contains('1'));
     assert!(course["credits"].as_str().unwrap().contains('8'));
 
@@ -1178,7 +1187,7 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
     .unwrap();
     assert_eq!(
         added["terms"][0]["courses"][0]["credits"].as_f64().unwrap(),
-        4.0
+        1.0
     );
     assert_eq!(
         added["terms"][0]["courses"][0]["credit_low"]
@@ -1276,7 +1285,7 @@ fn variable_credit_add_and_set_credits_follow_the_row_rules() {
     assert_eq!(second["revision"].as_u64().unwrap(), 3);
     let rows = second["terms"][0]["courses"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["credits"].as_f64().unwrap(), 4.0);
+    assert_eq!(rows[0]["credits"].as_f64().unwrap(), 1.0);
     assert_eq!(rows[1]["credits"].as_f64().unwrap(), 2.0);
 
     let ambiguous = tools::set_credits(

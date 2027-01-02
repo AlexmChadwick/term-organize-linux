@@ -24,9 +24,13 @@ pub fn file_name(term_code: &str) -> String {
     format!("term-{term_code}.catalog")
 }
 
+pub(crate) fn valid_term_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn term_code_from_file_name(name: &str) -> Option<String> {
     let rest = name.strip_prefix("term-")?.strip_suffix(".catalog")?;
-    if rest.len() == 6 && rest.chars().all(|c| c.is_ascii_digit()) {
+    if valid_term_code(rest) {
         Some(rest.to_string())
     } else {
         None
@@ -60,7 +64,7 @@ fn scrub_instructor_emails(catalog: &mut TermCatalog) {
 /// JSON payload of a `.catalog` file. Plain JSON is accepted; otherwise the
 /// bytes are LZFSE, which is how the bundled snapshot is stored.
 pub fn json_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.first() == Some(&b'{') {
+    if data.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
         Ok(data.to_vec())
     } else {
         decompress_lzfse(data)
@@ -95,7 +99,17 @@ pub fn compress_lzfse(src: &[u8]) -> Result<Vec<u8>, String> {
 
 pub fn read(path: &Path) -> Result<TermCatalog, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    decode(&data)
+    let catalog = decode(&data)?;
+    if let Some(code) = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(term_code_from_file_name)
+    {
+        if code != catalog.term.code {
+            return Err("Catalog term does not match its file name".into());
+        }
+    }
+    Ok(catalog)
 }
 
 fn decompress_lzfse(src: &[u8]) -> Result<Vec<u8>, String> {

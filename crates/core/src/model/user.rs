@@ -323,7 +323,7 @@ pub struct AppPreferences {
     /// Minutes between seat checks while the app is open. Default 15.
     #[serde(default = "fifteen")]
     pub seat_check_minutes: i32,
-    /// Linux stand-in for iCloud: a folder the merge engine syncs with. Off by default.
+    /// Write a redacted copy to the selected folder. Off by default.
     #[serde(default)]
     pub folder_sync_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,9 +331,6 @@ pub struct AppPreferences {
     /// `default`, `light`, or `dark`. Missing means follow the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_scheme: Option<String>,
-    /// Student name and ID stay out of exports unless this is on.
-    #[serde(default)]
-    pub include_student_in_export: bool,
 }
 
 fn hour8() -> i32 {
@@ -361,7 +358,6 @@ impl Default for AppPreferences {
             folder_sync_enabled: false,
             folder_sync_path: None,
             color_scheme: None,
-            include_student_in_export: false,
         }
     }
 }

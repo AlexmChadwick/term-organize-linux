@@ -13,7 +13,7 @@ SHARED CONTRACT
 - reorganize_plan accepts either {plan_id} or {plan:{terms:[{term, courses:[{subject, number}]}]}}. It returns {moves:[{subject, number, from_term, to_term, reason}], unresolved:[{subject, number, reason}], plan:{...}}.
 - Reorganize rule, the same everywhere: a course moves only into a term the plan already has. The target term's bundled catalog must offer the course, prerequisite order within the plan must be kept, and it never adds a semester. A course is offered in a term when the bundled catalog for that term has at least one section of it.
 - Shared fixture: tests/fixtures/mcp-reorganize-fixture.json. It is a plan with CS 4805, CS 2535, CS 2700, CS 4130 and CS 2701 in Fall 2026, plus an empty Spring 2027. Each server must have a test that checks its output against the expected moves. Work out the expected result from the bundled 202730 catalog and the prereqs, and write it into the fixture. Include in your report the per-course reasoning: offered in 202730 yes/no, and prereq status.
-- Storage failures: if the plan file exists but can't be read (permission denied, sandbox, malformed JSON, unknown newer version), every plan tool returns storage_error with the path and reason. NEVER treat a read failure as an empty plan list, and NEVER write over a file you couldn't read. A missing file is the only case that counts as empty.
+- When a plan file is unreadable, malformed or from a newer version, plan tools return `storage_error` with the reason and omit the local directory. The file stays unchanged. A missing file counts as empty.
 
 `term-organize-mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io) server. It speaks JSON-RPC 2.0 over stdin and stdout, protocol version `2025-06-18`, one JSON object per line. It does not use Content-Length framing. It reads the bundled Fall 2026 (`202710`) and Spring 2027 (`202730`) catalogs only. It can also read and update degree plans in the same `user.json` the Term Organize app loads.
 
@@ -39,9 +39,9 @@ term-organize-mcp --data-dir /path/to/termorganize
 
 ## Where plans are stored
 
-The app and the server share one file, `user.json`, through `crates/core`. A native build and an AppImage use `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize` when `XDG_DATA_HOME` is unset. The Flatpak build writes under `~/.var/app/org.termorganize.TermOrganize/data/termorganize`, which is `$XDG_DATA_HOME/termorganize` inside the sandbox.
+The app and the server share one file, `user.json`, through `crates/core`. A native build and an AppImage use `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize` when `XDG_DATA_HOME` is unset. The Flatpak build writes under `~/.var/app/io.github.alexmchadwick.term_organize_linux.TermOrganize/data/termorganize`, which is `$XDG_DATA_HOME/termorganize` inside the sandbox.
 
-When `TERMORGANIZE_DATA` is unset, the server picks whichever of those directories already contains `user.json`. If both do, the newer file wins. If neither does, it uses the native path.
+When `TERMORGANIZE_DATA` is unset, the server picks the newest visible `user.json` among these locations and the previous `org.termorganize.TermOrganize` Flatpak directory. If none exists, it uses the native path.
 
 Override that choice in this order:
 
@@ -54,7 +54,7 @@ Writes take `expected_revision`. The revision lives in `planRevisions` on the us
 
 The desktop app also watches this file. Before it saves, it compares `planRevisions` with the copy it loaded, and the file's modification time plus a SHA-256 of the bytes. Plans only one side edited are merged. A plan both sides edited keeps the file already on disk, and the app's copy is saved beside it as `<name> (edited in app)`, so an MCP write is not replaced. A change while the window is open is reloaded through a debounced file monitor.
 
-MCP plans are the app's degree plans (`degree_plans` in `user.json`). A chosen section is stored as `crn` on the course. The app loader reads that field back.
+MCP plans are the app's degree plans (`degreePlans` in `user.json`). A chosen section is stored as `crn` on the course. The app loader reads that field back.
 
 ## Client config
 

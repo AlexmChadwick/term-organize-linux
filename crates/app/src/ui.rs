@@ -75,6 +75,12 @@ struct State {
     missing_watch: HashSet<String>,
     /// `user.json` as it was when this window loaded it, or last saved it.
     stamp: store::FileStamp,
+    /// Persistent folder-sync warning. Hidden after the next successful write.
+    sync_banner: Option<adw::Banner>,
+    /// True after a save merged the folder copy, until the next refresh shows it.
+    folder_merged: bool,
+    /// True after the first folder-sync failure alert in this window.
+    sync_alert_shown: bool,
 }
 
 /// Which text field should keep the caret after a rebuild.
@@ -110,6 +116,8 @@ struct Shell {
     guard: Cell<bool>,
     windows: RefCell<Vec<adw::Window>>,
     term_menu: gtk::DropDown,
+    /// Poll only the download requested by the latest term selection.
+    term_download: Option<glib::SourceId>,
     keep_focus: Cell<Option<KeepFocus>>,
     /// Divider share captured before an external reload, consumed by the rebuilt page.
     reload_pane_share: Cell<Option<f64>>,
@@ -132,7 +140,7 @@ pub(crate) fn course_window_name(key: &CourseKey) -> String {
 
 pub fn run(open: Option<String>, smoke: bool) {
     let app = adw::Application::builder()
-        .application_id("org.termorganize.TermOrganize")
+        .application_id(crate::application_id())
         .build();
     let open = Rc::new(open);
     app.connect_startup(install_actions);
@@ -224,27 +232,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         window.present();
         return;
     };
-    let (mut data, mut stamp) = store::load_stamped(&store::data_dir());
-    if data.preferences.selected_term_code.is_none() {
-        data.preferences.selected_term_code = Some(index.catalog.term.code.clone());
-    }
-    let loaded = data.clone();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if data != loaded {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
-    pull_folder(&mut data);
-    let before = serde_json::to_string(&data).unwrap_or_default();
-    planlogic::clamp_saved_credits(&mut data, &index.catalog.courses);
-    if serde_json::to_string(&data).unwrap_or_default() != before {
-        if let Ok((saved, next)) = store::save_merging(&store::data_dir(), &data, &stamp) {
-            data = saved;
-            stamp = next;
-        }
-    }
+    let (data, stamp, folder_refused) = store::load_for_launch(&store::data_dir(), &index);
     apply_scheme(&data.preferences);
     let term_name = index.catalog.term.name();
     let state = Rc::new(RefCell::new(State {
@@ -274,6 +262,9 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         dismissed_pairs: gap::load_dismissed(),
         missing_watch: HashSet::new(),
         stamp,
+        sync_banner: None,
+        folder_merged: false,
+        sync_alert_shown: false,
     }));
     load_saved_requirements(&state);
 
@@ -312,7 +303,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
 
     let title = adw::WindowTitle::new(
         "Search",
-        "Unofficial · not affiliated with Northeastern or Sandbox",
+        "Unofficial · not affiliated with Northeastern University or Sandbox",
     );
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&title));
@@ -331,7 +322,15 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
     fill(&toast);
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     fill(&column);
+    let sync_banner = adw::Banner::new(SYNC_FAILED);
+    sync_banner.set_button_label(Some("Settings"));
+    sync_banner.set_revealed(false);
+    if let Some(store::UserFileError::Newer(_)) = folder_refused {
+        sync_banner.set_title(SYNC_PAUSED);
+        sync_banner.set_revealed(true);
+    }
     column.append(&header);
+    column.append(&sync_banner);
     column.append(&split);
     toast.set_child(Some(&column));
 
@@ -358,6 +357,7 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         guard: Cell::new(false),
         windows: RefCell::new(Vec::new()),
         term_menu: term.clone(),
+        term_download: None,
         keep_focus: Cell::new(None),
         reload_pane_share: Cell::new(None),
         user_monitor: None,
@@ -366,6 +366,11 @@ fn present(app: &adw::Application, open: Option<String>, smoke: bool) {
         lookups: RefCell::new(course_page::LookupBook::new()),
         lookup_queue: gap::spawn_lookup_queue(),
     }));
+    shell.borrow_mut().state.borrow_mut().sync_banner = Some(sync_banner.clone());
+    sync_banner.connect_button_clicked({
+        let shell = shell.clone();
+        move |_| open_settings(&shell)
+    });
     gap::install_css();
     gap::install_term_menu(&shell, smoke);
 
@@ -601,7 +606,10 @@ fn refresh(shell: &Rc<RefCell<Shell>>) {
             .unwrap_or("Term Organize");
         let next = up_next_summary(&state);
         let sub = if next.is_empty() {
-            format!("{} · unofficial", state.index.catalog.term.name())
+            format!(
+                "{} · Unofficial · Not affiliated with Northeastern University or Sandbox",
+                state.index.catalog.term.name()
+            )
         } else {
             format!("{} · {next}", state.index.catalog.term.name())
         };
@@ -3927,9 +3935,8 @@ fn export_pdf(shell: &Rc<RefCell<Shell>>) {
         let Some(plan) = state.data.degree_plans.iter().find(|p| p.id == id) else {
             return;
         };
-        let include = state.data.preferences.include_student_in_export;
         (
-            degree_format::pdf(plan, degree_format::now_unix(), include),
+            degree_format::pdf(plan, degree_format::now_unix()),
             format!("{}.pdf", plan.name),
         )
     };
@@ -3940,10 +3947,7 @@ fn export_user(shell: &Rc<RefCell<Shell>>) {
     let text = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
-        store::export_json(
-            &state.data,
-            state.data.preferences.include_student_in_export,
-        )
+        store::export_json(&state.data)
     };
     save_text(shell, "term-organize.json", &text, "Data exported");
 }
@@ -4393,6 +4397,7 @@ fn apply_link(shell: &Rc<RefCell<Shell>>, link: AppLink) {
 
 fn open_settings(shell: &Rc<RefCell<Shell>>) {
     let window = adw::PreferencesWindow::new();
+    window.set_application(shell.borrow().window.application().as_ref());
     window.set_transient_for(Some(&shell.borrow().window));
     window.set_modal(true);
     let page = adw::PreferencesPage::new();
@@ -4506,40 +4511,25 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
 
     let data_group = adw::PreferencesGroup::new();
     data_group.set_title("Data");
-    data_group.set_description(Some("Exports leave out the student name and ID unless you include them. Folder sync is the stand-in for iCloud: a folder you choose, last file wins."));
-    let include = adw::SwitchRow::new();
-    include.set_title("Include student name and ID in exports");
-    include.set_subtitle("They still stay off the sync folder");
-    include.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .include_student_in_export,
+    data_group.set_description(Some(
+        "Exports and sync copies omit student names, IDs and local file paths. Choose a dedicated folder for user.json. Turning on sync combines your plans with any copy already there, so a plan you deleted while sync was off can return. At launch, a more recently saved folder copy is merged with the plans on this computer. While the app is open, changes from another computer are merged when you next make a change.",
+    ));
+    let prefs = shell.borrow().state.borrow().data.preferences.clone();
+    let path_row = adw::ActionRow::new();
+    path_row.set_title("Choose sync folder");
+    path_row.set_use_markup(false);
+    path_row.set_subtitle(
+        prefs
+            .folder_sync_path
+            .as_deref()
+            .unwrap_or("No folder selected"),
     );
-    include.connect_active_notify({
-        let shell = shell.clone();
-        move |row| {
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.include_student_in_export = row.is_active();
-            persist(&mut state);
-        }
-    });
-    data_group.add(&include);
+    path_row.set_activatable(true);
+    path_row.add_suffix(&gtk::Image::from_icon_name("folder-open-symbolic"));
     let sync_on = adw::SwitchRow::new();
     sync_on.set_title("Sync with a folder");
-    sync_on.set_active(
-        shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_enabled,
-    );
+    sync_on.set_sensitive(prefs.folder_sync_path.is_some());
+    sync_on.set_active(prefs.folder_sync_enabled && prefs.folder_sync_path.is_some());
     sync_on.connect_active_notify({
         let shell = shell.clone();
         move |row| {
@@ -4549,32 +4539,44 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
             persist(&mut state);
         }
     });
-    data_group.add(&sync_on);
-    let path_row = adw::EntryRow::new();
-    path_row.set_title("Folder");
-    path_row.set_text(
-        &shell
-            .borrow()
-            .state
-            .borrow()
-            .data
-            .preferences
-            .folder_sync_path
-            .clone()
-            .unwrap_or_default(),
-    );
-    path_row.connect_changed({
+    path_row.connect_activated({
+        let window = window.downgrade();
         let shell = shell.clone();
+        let sync_on = sync_on.clone();
         move |row| {
-            let text = row.text().trim().to_string();
-            let shell = shell.borrow();
-            let mut state = shell.state.borrow_mut();
-            state.data.preferences.folder_sync_path =
-                if text.is_empty() { None } else { Some(text) };
-            persist(&mut state);
+            let Some(window) = window.upgrade() else {
+                return;
+            };
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose sync folder")
+                .accept_label("Select")
+                .build();
+            let row = row.clone();
+            let shell = shell.clone();
+            let sync_on = sync_on.clone();
+            dialog.select_folder(Some(&window), None::<&gio::Cancellable>, move |result| {
+                match selected_folder(result) {
+                    Ok(Some(path)) => {
+                        row.set_subtitle(&path);
+                        sync_on.set_sensitive(true);
+                        let shell = shell.borrow();
+                        let mut state = shell.state.borrow_mut();
+                        state.data.preferences.folder_sync_path = Some(path);
+                        state.data.preferences.folder_sync_enabled = sync_on.is_active();
+                        persist(&mut state);
+                    }
+                    Ok(None) => {}
+                    Err(message) => save_error(
+                        row.root().and_downcast::<gtk::Window>().as_ref(),
+                        "Could not select folder",
+                        message,
+                    ),
+                }
+            });
         }
     });
     data_group.add(&path_row);
+    data_group.add(&sync_on);
     let export = adw::ActionRow::new();
     export.set_title("Export data");
     export.set_activatable(true);
@@ -4587,8 +4589,13 @@ fn open_settings(shell: &Rc<RefCell<Shell>>) {
     import.set_title("Import data");
     import.set_activatable(true);
     import.connect_activated({
+        let window = window.downgrade();
         let shell = shell.clone();
-        move |_| import_user(&shell)
+        move |_| {
+            if let Some(window) = window.upgrade() {
+                import_user(&shell, &window);
+            }
+        }
     });
     data_group.add(&import);
     page.add(&data_group);
@@ -4650,28 +4657,53 @@ fn greet(shell: &Rc<RefCell<Shell>>) {
     dialog.present(Some(&window));
 }
 
-fn import_user(shell: &Rc<RefCell<Shell>>) {
+/// `settings` is the modal window the import starts from. It blocks the main
+/// window, so the file dialog and any error belong to it.
+fn import_user(shell: &Rc<RefCell<Shell>>, settings: &adw::PreferencesWindow) {
     let dialog = gtk::FileDialog::builder()
         .title("Import Term Organize data")
         .build();
     let shell = shell.clone();
-    let window = shell.borrow().window.clone();
-    dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
+    let parent = settings.clone();
+    dialog.open(Some(settings), None::<&gio::Cancellable>, move |result| {
         let Ok(file) = result else { return };
         let Some(path) = file.path() else { return };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
+        let imported = {
+            let shell = shell.borrow();
+            let state = shell.state.borrow();
+            read_import(&path, &state.data, &parent)
         };
-        let imported = store::import_json(&text);
+        let Some(data) = imported else { return };
         {
             let shell = shell.borrow();
             let mut state = shell.state.borrow_mut();
-            state.data = imported;
+            state.data = data;
             persist(&mut state);
         }
         refresh(&shell);
         toast(&shell, "Data imported");
     });
+}
+
+/// Read an import file, or show why it was refused in the Settings window.
+fn read_import(
+    path: &std::path::Path,
+    local: &UserData,
+    settings: &adw::PreferencesWindow,
+) -> Option<UserData> {
+    let result = match std::fs::read_to_string(path) {
+        Ok(text) => store::import_json_keeping_device_sync(&text, local).map_err(import_error),
+        Err(_) => Err("The file could not be read. Your current data was not changed."),
+    };
+    result
+        .map_err(|message| {
+            save_error(
+                Some(settings.upcast_ref()),
+                "Could not import data",
+                message,
+            )
+        })
+        .ok()
 }
 
 fn arm_seat_timer(shell: &Rc<RefCell<Shell>>) {
@@ -4715,7 +4747,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
     if BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    let (watched, snapshot, terms) = {
+    let (watched, snapshot_term, snapshot, terms) = {
         let shell_ref = shell.borrow();
         let state = shell_ref.state.borrow();
         let watched = state.data.watchlist.clone();
@@ -4730,7 +4762,12 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
         let mut terms: Vec<String> = watched.iter().map(|item| item.term_code.clone()).collect();
         terms.sort();
         terms.dedup();
-        (watched, snapshot, terms)
+        (
+            watched,
+            state.index.catalog.term.code.clone(),
+            snapshot,
+            terms,
+        )
     };
     toast(shell, "Checking watched sections with Banner…");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -4761,9 +4798,14 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 .collect();
             match client.live_seats_for_keys(term, &keys) {
                 Ok(seats) => {
+                    let sections = if term == &snapshot_term {
+                        snapshot.as_slice()
+                    } else {
+                        &[]
+                    };
                     live.insert(
                         term.clone(),
-                        banner::sections_with_live_seats(&snapshot, &pairs, &seats),
+                        banner::sections_with_live_seats(sections, &pairs, &seats),
                     );
                 }
                 Err(message) => error = Some(message),
@@ -4790,8 +4832,7 @@ fn check_seats(shell: &Rc<RefCell<Shell>>) {
                 let mut state = shell_ref.state.borrow_mut();
                 let report = watchlist::compare(&state.data.watchlist, &live, now_secs());
                 state.missing_watch = report.missing_ids.iter().cloned().collect();
-                state.data.watchlist = report.items;
-                persist(&mut state);
+                keep_seat_results(&mut state, report.items);
                 report.alerts
             };
             if let Some(message) = error {
@@ -4840,17 +4881,127 @@ fn save_bytes(shell: &Rc<RefCell<Shell>>, name: &str, bytes: &[u8], message: &st
     });
 }
 
-fn persist(state: &mut State) {
-    if let Ok((data, stamp)) = store::save_merging(&store::data_dir(), &state.data, &state.stamp) {
-        state.data = data;
-        state.stamp = stamp;
+fn selected_folder(result: Result<gio::File, glib::Error>) -> Result<Option<String>, &'static str> {
+    match result {
+        Ok(file) => file
+            .path()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .map(Some)
+            .ok_or("Select a folder with a local path."),
+        Err(e)
+            if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("Check folder permissions and try again."),
     }
-    if state.data.preferences.folder_sync_enabled {
-        if let Some(dir) = &state.data.preferences.folder_sync_path {
-            let dir = PathBuf::from(dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let text = store::export_json(&state.data, false);
-            let _ = std::fs::write(dir.join("user.json"), text);
+}
+
+fn save_error(parent: Option<&gtk::Window>, heading: &str, message: &str) {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(message));
+    dialog.add_response("ok", "OK");
+    dialog.set_close_response("ok");
+    dialog.present(parent);
+}
+
+fn import_error(error: store::UserFileError) -> &'static str {
+    match error {
+        store::UserFileError::Malformed => {
+            "The file is not valid Term Organize data. Your current data was not changed."
+        }
+        store::UserFileError::Newer(_) => {
+            "The file is from a newer version of Term Organize. Update the app to import it. Your current data was not changed."
+        }
+    }
+}
+
+const SYNC_FAILED: &str =
+    "Folder sync failed. Plans are saved on this computer only until a write succeeds.";
+const SYNC_PAUSED: &str = "Folder sync is paused. The folder copy is from a newer version of Term Organize, so it was not loaded or replaced.";
+
+fn show_sync_result(
+    result: std::io::Result<()>,
+    parent: Option<&gtk::Window>,
+    banner: Option<&adw::Banner>,
+    alert_shown: &mut bool,
+) {
+    if let Err(error) = result {
+        let newer = error
+            .get_ref()
+            .is_some_and(|reason| reason.is::<store::UserFileError>());
+        let (title, heading, message) = if newer {
+            (
+                SYNC_PAUSED,
+                "Folder sync paused",
+                "Changes were saved locally. Update Term Organize on this computer or choose a different sync folder in Settings.",
+            )
+        } else {
+            (
+                SYNC_FAILED,
+                "Folder sync failed",
+                "Changes were saved locally. Choose a writable sync folder in Settings and check the available space.",
+            )
+        };
+        if !*alert_shown {
+            save_error(parent, heading, message);
+            *alert_shown = true;
+        }
+        if let Some(banner) = banner {
+            banner.set_title(title);
+            banner.set_revealed(true);
+        }
+        return;
+    }
+    *alert_shown = false;
+    if let Some(banner) = banner {
+        banner.set_revealed(false);
+    }
+}
+
+fn active_window() -> Option<gtk::Window> {
+    gio::Application::default()
+        .and_downcast::<gtk::Application>()
+        .and_then(|app| app.active_window())
+}
+
+fn local_save_failed(parent: Option<&gtk::Window>) {
+    save_error(
+        parent,
+        "Could not save changes",
+        "Check your storage and permissions. Folder sync was skipped.",
+    );
+}
+
+fn persist(state: &mut State) {
+    let parent = active_window();
+    let Ok(save) = store::save_and_sync(&store::data_dir(), &state.data, &state.stamp) else {
+        local_save_failed(parent.as_ref());
+        return;
+    };
+    state.data = save.data;
+    state.stamp = save.stamp;
+    // Saving `user.json` triggers its monitor, which then shows the merged plans.
+    state.folder_merged |= save.merged;
+    let banner = state.sync_banner.clone();
+    show_sync_result(
+        save.folder,
+        parent.as_ref(),
+        banner.as_ref(),
+        &mut state.sync_alert_shown,
+    );
+}
+
+/// Save seat results without writing the folder copy. They are not plan edits.
+fn keep_seat_results(state: &mut State, watchlist: Vec<WatchItem>) {
+    let dir = store::data_dir();
+    match store::save_seat_results(&dir, &state.data, watchlist.clone(), &state.stamp) {
+        Ok((data, stamp)) => {
+            state.data = data;
+            state.stamp = stamp;
+        }
+        Err(_) => {
+            state.data.watchlist = watchlist;
+            local_save_failed(active_window().as_ref());
         }
     }
 }
@@ -4923,41 +5074,19 @@ fn apply_external_file(shell: &Rc<RefCell<Shell>>) {
         let state = shell.state.borrow();
         (state.data.clone(), state.stamp.clone())
     };
-    let Ok(Some((data, stamp))) = store::fold_external(&store::data_dir(), &data, &stamp) else {
-        return;
-    };
+    let outside = store::fold_external(&store::data_dir(), &data, &stamp);
     {
         let shell = shell.borrow();
         let mut state = shell.state.borrow_mut();
-        state.data = data;
-        state.stamp = stamp;
-    }
-    refresh(shell);
-}
-
-fn pull_folder(data: &mut UserData) {
-    if !data.preferences.folder_sync_enabled {
-        return;
-    }
-    let Some(dir) = data.preferences.folder_sync_path.clone() else {
-        return;
-    };
-    let remote = PathBuf::from(&dir).join("user.json");
-    let local = store::user_path();
-    let remote_time = std::fs::metadata(&remote).and_then(|m| m.modified()).ok();
-    let local_time = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
-    if store::should_pull_folder(remote_time, local_time) {
-        if let Ok(text) = std::fs::read_to_string(remote) {
-            let imported = store::import_folder_json(&text, data);
-            let scheme = data.preferences.color_scheme.clone();
-            let minutes = data.preferences.seat_check_minutes;
-            *data = imported;
-            data.preferences.color_scheme = scheme;
-            data.preferences.seat_check_minutes = minutes;
-            data.preferences.folder_sync_enabled = true;
-            data.preferences.folder_sync_path = Some(dir);
+        let merged = std::mem::take(&mut state.folder_merged);
+        if let Ok(Some((data, stamp))) = outside {
+            state.data = data;
+            state.stamp = stamp;
+        } else if !merged {
+            return;
         }
     }
+    refresh(shell);
 }
 
 fn apply_scheme(prefs: &AppPreferences) {
@@ -5561,11 +5690,7 @@ fn view_text(shell: &Rc<RefCell<Shell>>) -> String {
                 .degree
                 .and_then(|id| state.data.degree_plans.iter().find(|p| p.id == id))
             {
-                lines.push(degree_format::text(
-                    plan,
-                    degree_format::now_unix(),
-                    state.data.preferences.include_student_in_export,
-                ));
+                lines.push(degree_format::text(plan, degree_format::now_unix()));
             }
         }
         _ => {
@@ -5644,6 +5769,117 @@ fn background_commandline(command: &[String]) -> glib::Variant {
 #[cfg(test)]
 mod portal_tests {
     use super::*;
+
+    #[test]
+    fn folder_picker_accepts_portal_paths_and_preserves_selection_on_cancel() {
+        let path = "/run/user/1000/doc/fixture/Sync & plans";
+        assert_eq!(
+            selected_folder(Ok(gio::File::for_path(path)))
+                .unwrap()
+                .as_deref(),
+            Some(path)
+        );
+        let cancel = glib::Error::new(gtk::DialogError::Dismissed, "cancelled");
+        assert_eq!(selected_folder(Err(cancel)).unwrap(), None);
+        assert!(selected_folder(Ok(gio::File::for_uri("https://example.org/folder"))).is_err());
+        let failure = glib::Error::new(gtk::DialogError::Failed, "failed");
+        assert!(selected_folder(Err(failure)).is_err());
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a display"]
+    fn failed_folder_writes_alert_once_and_keep_a_banner_until_a_write_succeeds() {
+        adw::init().unwrap();
+        let window = adw::Window::new();
+        window.present();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = dir.join("sync");
+        let copy = folder.join("user.json");
+        std::fs::create_dir_all(&copy).unwrap();
+        let mut data = UserData::default();
+        data.preferences.folder_sync_enabled = true;
+        data.preferences.folder_sync_path = Some(folder.to_str().unwrap().into());
+        let banner = adw::Banner::new("");
+        let mut alert_shown = false;
+        let mut save = || {
+            let save = store::save_and_sync(&dir, &data, &store::read_stamp(&dir)).unwrap();
+            show_sync_result(
+                save.folder,
+                Some(window.upcast_ref()),
+                Some(&banner),
+                &mut alert_shown,
+            )
+        };
+        let heading = || {
+            let alert = window.visible_dialog().and_downcast::<adw::AlertDialog>();
+            alert.unwrap().heading().unwrap()
+        };
+
+        save();
+        assert_eq!(heading(), "Folder sync failed");
+        assert_eq!(window.dialogs().n_items(), 1);
+        assert!(banner.is_revealed());
+        assert_eq!(banner.title(), SYNC_FAILED);
+        save();
+        assert_eq!(
+            window.dialogs().n_items(),
+            1,
+            "Only the first failure alerts"
+        );
+        assert!(banner.is_revealed());
+
+        std::fs::remove_dir(&copy).unwrap();
+        save();
+        assert!(!banner.is_revealed());
+        assert!(copy.is_file());
+
+        // A success rearms the alert, and a newer copy names its own reason.
+        let newer = r#"{"version":9999}"#;
+        std::fs::write(&copy, newer).unwrap();
+        save();
+        assert_eq!(heading(), "Folder sync paused");
+        assert_eq!(window.dialogs().n_items(), 2);
+        assert!(banner.is_revealed());
+        assert_eq!(banner.title(), SYNC_PAUSED);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
+        std::fs::remove_dir_all(dir).unwrap();
+        window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "requires a display"]
+    fn import_errors_open_in_the_settings_window() {
+        adw::init().unwrap();
+        let main = adw::Window::new();
+        main.present();
+        let settings = adw::PreferencesWindow::new();
+        settings.set_transient_for(Some(&main));
+        settings.set_modal(true);
+        settings.present();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("import.json");
+        let local = UserData::default();
+
+        // A missing file cannot be read, and an empty object is not user data.
+        assert_eq!(read_import(&file, &local, &settings), None);
+        assert_eq!(settings.dialogs().n_items(), 1);
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(read_import(&file, &local, &settings), None);
+        assert_eq!(settings.dialogs().n_items(), 2);
+        let alert = settings.visible_dialog().and_downcast::<adw::AlertDialog>();
+        let alert = alert.unwrap();
+        assert_eq!(alert.heading().unwrap(), "Could not import data");
+        assert_eq!(alert.body(), import_error(store::UserFileError::Malformed));
+        assert_eq!(main.dialogs().n_items(), 0);
+
+        std::fs::write(&file, store::export_json(&local)).unwrap();
+        assert_eq!(read_import(&file, &local, &settings), Some(local));
+        assert_eq!(settings.dialogs().n_items(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+        settings.close();
+        main.close();
+    }
 
     #[test]
     fn background_commandline_is_an_array_of_strings() {

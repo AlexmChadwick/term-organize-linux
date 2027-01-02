@@ -14,6 +14,14 @@ use termorganize_core::search::{self, SearchQuery};
 use termorganize_core::store;
 use termorganize_core::watchlist;
 
+fn application_id() -> &'static str {
+    if std::env::var("FLATPAK_ID").as_deref() == Ok(store::FLATPAK_APP_ID) {
+        store::FLATPAK_APP_ID
+    } else {
+        store::NATIVE_APP_ID
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -50,9 +58,9 @@ pub fn load_index() -> Option<CatalogIndex> {
             return Some(index);
         }
     }
-    let available = archive::bundled_term_codes();
-    let code = archive::launch_term_code(None, &available)?;
-    crate::ui::index_for_code(code)
+    archive::bundled_term_codes()
+        .iter()
+        .find_map(|code| crate::ui::index_for_code(code))
 }
 
 fn print_search(text: &str) {
@@ -85,15 +93,58 @@ fn seat_watch() -> i32 {
         eprintln!("termorganize: no catalog for seat watch");
         return 1;
     };
-    let dir = store::data_dir();
-    let (mut data, stamp) = store::load_stamped(&dir);
-    let watched = data.watchlist.clone();
+    let mut failed = false;
+    let mut watched = 0;
+    let mut alerts = None;
+    let saved = store::run_seat_check(&store::data_dir(), &index, |items| {
+        watched = items.len();
+        let live = live_sections(items, &index, &mut failed);
+        if live.is_empty() && !items.is_empty() {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let report = watchlist::compare(items, &live, now);
+        alerts = Some(report.alerts);
+        Some(report.items)
+    });
+    if let Err(error) = saved {
+        eprintln!("termorganize: could not save seat results ({error})");
+        failed = true;
+    }
+    let Some(alerts) = alerts else {
+        return 1;
+    };
+    for alert in &alerts {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
+            .status();
+        println!("alert\t{}\t{}", alert.crn, alert.body());
+    }
+    if alerts.is_empty() {
+        println!("ok\t{watched} watched");
+    }
+    if failed {
+        1
+    } else {
+        0
+    }
+}
+
+/// Current Banner seats for the watched sections, by term. A term that could not
+/// be refreshed is left out and sets `failed`.
+fn live_sections(
+    watched: &[WatchItem],
+    index: &CatalogIndex,
+    failed: &mut bool,
+) -> HashMap<String, Vec<CourseSection>> {
     let client = BannerClient::default();
     let mut live: HashMap<String, Vec<CourseSection>> = HashMap::new();
     let mut terms: Vec<String> = watched.iter().map(|item| item.term_code.clone()).collect();
     terms.sort();
     terms.dedup();
-    let mut failed = false;
     for term_code in &terms {
         let items: Vec<_> = watched
             .iter()
@@ -117,45 +168,23 @@ fn seat_watch() -> i32 {
             .collect();
         match client.live_seats_for_keys(term_code, &keys) {
             Ok(seats) => {
+                let snapshot = if term_code == &index.catalog.term.code {
+                    index.catalog.sections.as_slice()
+                } else {
+                    &[]
+                };
                 live.insert(
                     term_code.clone(),
-                    banner::sections_with_live_seats(&index.catalog.sections, &pairs, &seats),
+                    banner::sections_with_live_seats(snapshot, &pairs, &seats),
                 );
             }
             Err(error) => {
                 eprintln!("termorganize: could not refresh seats for {term_code} ({error})");
-                failed = true;
+                *failed = true;
             }
         }
     }
-    if live.is_empty() && !watched.is_empty() {
-        return 1;
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let report = watchlist::compare(&watched, &live, now);
-    for updated in &report.items {
-        if let Some(slot) = data.watchlist.iter_mut().find(|w| w.id() == updated.id()) {
-            *slot = updated.clone();
-        }
-    }
-    let _ = store::save_merging(&dir, &data, &stamp);
-    for alert in &report.alerts {
-        let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=Term Organize", &alert.title(), &alert.body()])
-            .status();
-        println!("alert\t{}\t{}", alert.crn, alert.body());
-    }
-    if report.alerts.is_empty() {
-        println!("ok\t{} watched", watched.len());
-    }
-    if failed {
-        1
-    } else {
-        0
-    }
+    live
 }
 
 pub fn open_target(raw: &str) -> Option<AppLink> {

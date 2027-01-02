@@ -1,8 +1,5 @@
-# Flatpak manifest. Application version 1.1.0 (TERMORGANIZE_VERSION below).
-# Keep it equal to [workspace.package].version and the newest metainfo <release>.
-#
-# packaging/build-release.sh prepares a clean source tree with vendored crates.
-id: org.termorganize.TermOrganize
+# Re-pin the application source and regenerate cargo-sources.json for each release.
+id: io.github.alexmchadwick.term_organize_linux.TermOrganize
 runtime: org.gnome.Platform
 runtime-version: "51"
 sdk: org.gnome.Sdk
@@ -16,8 +13,6 @@ finish-args:
   - --socket=wayland
   - --device=dri
   - --talk-name=org.freedesktop.Notifications
-  - --talk-name=org.freedesktop.portal.Desktop
-  - --talk-name=org.freedesktop.portal.Background
 modules:
   # The runtime cannot use the host's pdftotext for degree plan imports.
   - name: poppler
@@ -26,6 +21,7 @@ modules:
       - >-
         cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/app
         -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DRUN_GPERF_IF_PRESENT=OFF
+        -DENABLE_LIBOPENJPEG=OFF -DENABLE_LIBTIFF=OFF -DBUILD_MANUAL_TESTS=OFF
         -DENABLE_QT5=OFF -DENABLE_QT6=OFF -DENABLE_GLIB=OFF -DENABLE_CPP=OFF
         -DENABLE_BOOST=OFF -DENABLE_LIBCURL=OFF -DENABLE_GPGME=OFF -DENABLE_NSS3=OFF
       - cmake --build build --target pdftotext --parallel "$FLATPAK_BUILDER_N_JOBS"
@@ -40,18 +36,21 @@ modules:
     build-options:
       append-path: /usr/lib/sdk/rust-stable/bin
       env:
+        TERMORGANIZE_APP_ID: io.github.alexmchadwick.term_organize_linux.TermOrganize
         CARGO_HOME: /run/build/termorganize/cargo
+        CARGO_NET_OFFLINE: "true"
+        CARGO_TARGET_DIR: /tmp/termorganize-target
         TERMORGANIZE_VERSION: "1.1.0"
     build-commands:
-      # flatpak-builder's dir source can skip dotfiles, so write the vendor config here.
-      - mkdir -p .cargo && cp packaging/cargo-vendor.config.toml .cargo/config.toml
-      - cargo build --release --locked --offline -p termorganize
-      - packaging/install-app.sh target/release/termorganize /app
-      - install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini /app/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-      - install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service /app/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
+      - |
+        set -e
+        trap 'cargo clean' EXIT
+        packaging/install-app.sh /app "$TERMORGANIZE_APP_ID"
       - install -Dm644 packaging/termorganize-seat-watch.service /app/lib/systemd/user/termorganize-seat-watch.service
       - install -Dm644 packaging/termorganize-seat-watch.timer /app/lib/systemd/user/termorganize-seat-watch.timer
-      - sed -i "s|/usr/bin/termorganize|/app/bin/termorganize|g" /app/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service /app/lib/systemd/user/termorganize-seat-watch.service
+      - sed -i "s|/usr/bin/termorganize|/app/bin/termorganize|g" /app/lib/systemd/user/termorganize-seat-watch.service
     sources:
-      - type: dir
-        path: ..
+      - type: git
+        url: https://github.com/AlexmChadwick/term-organize-linux.git
+        commit: 178e7ffc897961d2fed95969d37279b818d607a5
+      - cargo-sources.json

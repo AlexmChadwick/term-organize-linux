@@ -185,6 +185,14 @@ mod tests {
             native,
             "neither file exists, so the native path is the default"
         );
+        let legacy = home.join(".var/app/org.termorganize.TermOrganize/data/termorganize");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("user.json"), "{}").unwrap();
+        set_mtime(
+            &legacy.join("user.json"),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(5),
+        );
+        assert_eq!(resolve_data_dir(Some(&home), Some(&xdg)), legacy);
         fs::create_dir_all(&flatpak).unwrap();
         fs::write(flatpak.join("user.json"), "{}").unwrap();
         set_mtime(

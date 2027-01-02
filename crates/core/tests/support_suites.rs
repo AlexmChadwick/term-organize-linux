@@ -244,6 +244,7 @@ fn shell_section(crn: &str, seats: i32, waitlist: i32, capacity: i32) -> CourseS
         credit_hours: None,
         credit_hour_low: None,
         credit_hour_high: None,
+        credit_hour_indicator: None,
         restrictions: None,
     }
 }
@@ -567,8 +568,25 @@ fn remote_preferences_merge_keeps_device_only_fields() {
 }
 
 #[test]
+fn snapshot_omits_the_local_sync_destination() {
+    let mut data = UserData::default();
+    data.preferences.folder_sync_path = Some("/home/fixture/Sync".into());
+    data.preferences.folder_sync_enabled = true;
+    let records = sync::export_snapshot(&data);
+    let prefs = &records
+        .iter()
+        .find(|rec| rec.key == "preferences")
+        .unwrap()
+        .payload;
+    assert!(prefs.get("folderSyncPath").is_none());
+    assert!(prefs.get("folderSyncEnabled").is_none());
+    assert!(prefs.get("showWeekends").is_some());
+}
+
+#[test]
 fn degree_plan_student_details_stay_on_device() {
-    let plan = degree_plan(Uuid::new_v4(), DATE);
+    let mut plan = degree_plan(Uuid::new_v4(), DATE);
+    plan.imported_from = Some("private-audit.pdf".into());
     let text = String::from_utf8(
         sync::payload_for(&Entity::DegreePlan(plan.clone()), &empty_times()).unwrap(),
     )
@@ -576,9 +594,11 @@ fn degree_plan_student_details_stay_on_device() {
     assert!(!text.contains("SAMPLE STUDENT"));
     assert!(!text.contains("000000000"));
     assert!(!text.contains("studentName"));
+    assert!(!text.contains("private-audit.pdf"));
     let mut without_student = plan.clone();
     without_student.student_name = None;
     without_student.student_id = None;
+    without_student.imported_from = None;
     assert_eq!(
         sync::fingerprint_of(&Entity::DegreePlan(without_student)),
         sync::fingerprint_of(&Entity::DegreePlan(plan.clone()))
@@ -594,6 +614,7 @@ fn degree_plan_student_details_stay_on_device() {
     assert_eq!(result.name, "BSCS (updated)");
     assert_eq!(result.student_name.as_deref(), Some("SAMPLE STUDENT"));
     assert_eq!(result.student_id.as_deref(), Some("000000000"));
+    assert_eq!(result.imported_from.as_deref(), Some("private-audit.pdf"));
 }
 
 #[test]
@@ -2214,6 +2235,7 @@ fn professor_page_texts() {
         credit_hours: None,
         credit_hour_low: None,
         credit_hour_high: None,
+        credit_hour_indicator: None,
         restrictions: None,
     };
     let sections = vec![section(&a, "01"), section(&a, "04"), section(&b, "02")];

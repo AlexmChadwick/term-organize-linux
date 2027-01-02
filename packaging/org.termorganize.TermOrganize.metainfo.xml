@@ -11,16 +11,32 @@
   <description>
     <p>Term Organize searches Northeastern courses, builds conflict-free schedules, and checks a degree plan against the academic catalog.</p>
     <p>Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.</p>
-    <p>Course information is © Northeastern University and is retrieved from its public class search. Fall 2026 and Spring 2027 catalog snapshots are bundled so the app works offline. Live seat counts are requested from Banner when you refresh a course.</p>
+    <p>Course information is © Northeastern University and is retrieved from its public class search. The bundled Fall 2026 and Spring 2027 catalogs support offline search and schedule generation. Refreshing seats and loading degree requirements from the academic catalog require a network connection.</p>
   </description>
   <launchable type="desktop-id">org.termorganize.TermOrganize.desktop</launchable>
   <url type="homepage">https://github.com/AlexmChadwick/term-organize-linux</url>
   <url type="vcs-browser">https://github.com/AlexmChadwick/term-organize-linux</url>
+  <url type="bugtracker">https://github.com/AlexmChadwick/term-organize-linux/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Filter courses and check section times and available seats</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/AlexmChadwick/term-organize-linux/056d6dbe8de1d24660a840d0eb7ce49096b18ace/docs/screenshots/search.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Browse the courses offered in each subject</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/AlexmChadwick/term-organize-linux/90a48773b9abceeaffa58eb7070ebfe435a8caa6/docs/screenshots/subjects.png</image>
+    </screenshot>
+  </screenshots>
   <content_rating type="oars-1.1"/>
   <releases>
     <release version="1.1.0" date="2026-10-20">
       <description>
-        <p>Spring 2027 catalog snapshot, bundled with Fall 2026.</p>
+        <p>Plan courses offline for Spring 2027 and Fall 2026.</p>
+        <ul>
+          <li>See waitlist counts and College of Professional Studies restrictions. Sections with anyone waiting count as closed.</li>
+          <li>Include final exams in calendar exports.</li>
+          <li>Import degree plan PDFs with the bundled text converter in Flatpak.</li>
+        </ul>
       </description>
     </release>
     <release version="1.0.0" date="2026-10-13"/>

@@ -8,15 +8,37 @@ Course information is copyright Northeastern University. This program is free so
 
 The notices in the app call this an independent Linux adaptation of [SearchNEU](https://github.com/sandboxnu/searchneu). The source offer in the app points at <https://github.com/AlexmChadwick/term-organize-linux>.
 
+## Install on Linux
+
+For now, use the [source build](#build-test-and-run). Version 1.1.0 is in preparation. The [release notes draft](docs/RELEASE_NOTES_1.1.0.md) explains how to verify and run an x86_64 bundle once it is available. Check [GitHub Releases](https://github.com/AlexmChadwick/term-organize-linux/releases) for published files.
+
+| Package | What to install |
+| --- | --- |
+| Flatpak file | Flatpak and GNOME Platform 51. The file includes the PDF importer. Flathub supplies the runtime. |
+| AppImage | Host glibc 2.39 or newer. GTK and libadwaita are included. Install FUSE 2 or use `--appimage-extract-and-run`. |
+| Native tarball | GTK 4.14 and libadwaita 1.5 or newer. Keep `bin` and `share` together after extraction. |
+
+The AppImage and native tarball use the host's `pdftotext` for PDF import. All three packages include the desktop app, both snapshots and license texts. Build the optional [MCP server](#local-mcp-server) separately.
+
 ## Privacy
 
 An instructor address is kept only when its domain is exactly `northeastern.edu` or `neu.edu`. The comparison is ASCII case-insensitive and does not trim the domain. Any other parsed address is dropped. That includes another domain, a subdomain such as `husky.neu.edu`, `ccs.neu.edu`, or `mail.neu.edu`, and a lookalike: an extra label (`northeastern.edu.evil.com`), a trailing character, or a Unicode confusable in the domain. Obfuscated spellings (bracketed "at" or "dot", or an HTML or percent-encoded `@` that is not an allowed address) fail the check the bundled catalogs have to pass, so those spellings are not kept in the snapshots. Catalog files are scrubbed on read and on write.
 
-The app does not create an account or collect analytics or tracking data. It saves schedules, degree plans and the watchlist locally. If you enable folder sync, it also writes a copy to the folder you choose.
+The app does not create an account or collect analytics or tracking data. It saves schedules, degree plans and the watchlist locally. If you enable folder sync, it also writes a copy to the folder you choose and keeps the last folder copy it read or wrote beside the local file, for merging. That extra copy is deleted when you turn sync off.
 
-The app processes degree-audit PDFs locally. It keeps any imported student name and ID fields in the local plan file and omits them from the synced copy. PDF and JSON exports omit those fields unless you turn on "Include student name and ID in exports". The local MCP server does not return them.
+The app processes degree-audit PDFs locally. Imported student name and ID fields stay in the local plan file. PDF and JSON exports, folder sync and MCP responses omit those fields. JSON exports and sync copies also omit the imported filename and sync folder path. Keep personal details out of plan names and other free text.
 
 Course, section, seat, and instructor data comes from Northeastern's public Banner class search at `nubanner.neu.edu` (`StudentRegistrationSsb`). Loading degree requirements reads a page on `catalog.northeastern.edu`.
+
+### Folder sync
+
+In Settings, select **Choose sync folder** and choose a dedicated, writable folder. Turning on **Sync with a folder** writes `user.json` there. Plans already in that file are merged with yours first. This also applies when you turn sync off and on again or change folders, so a plan deleted while sync was off returns if the folder still has it. If both have different versions of a plan, both are kept. At launch and before each background seat check, a folder copy saved more recently than the local file is merged with the plans on this computer. While the app is open, it checks the folder each time it saves a change. If the copy is not the one this app last read or wrote, its changes are merged before the folder is written. A plan edited on both computers keeps the folder version, and this computer's version is saved beside it with `(edited in app)` in its name. Seat results from the open app or a background check are saved only on this computer until the next saved change, and do not make the local file count as more recent. A copy that is malformed or has no schedule or degree plan list is not loaded, and the next saved change replaces it. A copy from a newer app version is neither loaded nor replaced. Folder sync then pauses with a notice until you update this app, choose another folder or move that copy away. A sync error means the folder copy was not updated.
+
+Flatpak uses the desktop folder picker. If the sandbox cannot write to the selected folder, grant access only to that folder, restart the app and select it again. For example, for an existing `TermOrganizeSync` folder in your home directory, run
+
+```bash
+flatpak override --user --filesystem="$HOME/TermOrganizeSync" io.github.alexmchadwick.term_organize_linux.TermOrganize
+```
 
 ## What it does
 
@@ -51,7 +73,7 @@ Shortcuts:
 | Ctrl+N | New schedule |
 | Shift+Ctrl+N | New degree plan |
 | Ctrl+O | Import a degree-plan PDF |
-| Ctrl+E | Export the local user file as JSON |
+| Ctrl+E | Export a redacted JSON copy of the local user file |
 | Ctrl+P | Print the current view |
 | Ctrl+R | Reload |
 | Ctrl+, | Settings |
@@ -66,16 +88,18 @@ You need a C compiler (the catalog decoder compiles the vendored LZFSE sources),
 On Ubuntu 24.04 these packages provide GTK 4.14 and libadwaita 1.5:
 
 ```bash
-sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev poppler-utils
-cargo test --workspace
-cargo run --release -p termorganize
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev poppler-utils desktop-file-utils python3
+export CARGO_TARGET_DIR=$(mktemp -d)
+cargo test --locked --workspace
+cargo run --locked --release -p termorganize
+cargo clean
 ```
 
 `pdftotext`, from `poppler-utils`, is what imports a degree-audit PDF. It is not required to compile. Seat alerts call `notify-send` when that program is on `PATH`.
 
-CI runs `cargo test --workspace`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo build --release`. It checks the packaging scripts with ShellCheck, parses the Flatpak manifest with `flatpak-builder --show-manifest`, and runs `packaging/test-install.sh` on the release binary. It also runs `termorganize --smoke` and the D-Bus session regression test under Xvfb.
+CI runs formatting, locked workspace checks, tests, Clippy with warnings denied and a release build. It checks the packaging scripts with ShellCheck, parses the Flatpak manifest, verifies the installation and runs GTK layout and D-Bus tests under Xvfb. See the [release checklist](docs/RELEASE_CHECKLIST.md) for the commands.
 
-Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. If a Flatpak copy has also written `~/.var/app/org.termorganize.TermOrganize/data/termorganize/user.json`, the newer of the two files is the one that is opened. The app and `term-organize-mcp` share this file.
+Set `TERMORGANIZE_DATA` to choose a data directory. If `<that directory>/catalog` already contains `term-*.catalog` files, those snapshots replace the ones shipped in this repository. With the variable set, `user.json` is stored in that directory. With it unset, the app uses `$XDG_DATA_HOME/termorganize`, or `~/.local/share/termorganize`. Native builds also check `~/.var/app/<ID>/data/termorganize/user.json` for the current Flatpak ID and the earlier `org.termorganize.TermOrganize` ID. The newest accessible file wins. See the [upgrade instructions](docs/RELEASE_NOTES_1.1.0.md#flatpak) before opening a new Flatpak for the first time. The app and `term-organize-mcp` share this file.
 
 ## Commands
 
@@ -94,20 +118,33 @@ Passing an `.html` file loads it as catalog requirements for the degree plan tha
 
 ## Desktop files in this repository
 
-`packaging/` contains the desktop entry, AppStream metadata, icon, GNOME Shell search provider, seat-watch systemd user timer and Flatpak manifest. To install the desktop files for your user, run
+The native installation and all three packages use `packaging/install-app.py` (Python 3.11 or newer). It runs a locked release build and installs the binary, bundled catalogs and notices. The Rust dependency licenses and attributions go in `share/termorganize/THIRD-PARTY-LICENSES.txt` under the install prefix. The Rust standard library notices are copied from the toolchain to `COPYRIGHT-library.html` in the same directory. The installer stops if the toolchain lacks that file.
+
+For a per-user install, run these commands from the repository root. The installer requires both bundled catalog files before it starts the build. With the default XDG paths, the app also caches refreshed catalogs in `~/.local/share/termorganize/catalog`. Reinstalling adds missing snapshots and leaves existing terms alone. Make sure your desktop session includes `~/.local/bin` on `PATH`. The service installer quotes the executable path for D-Bus and systemd, including home directories with spaces or ampersands.
 
 ```bash
-install -Dm755 target/release/termorganize ~/.local/bin/termorganize
+export CARGO_TARGET_DIR=$(mktemp -d)
+python3 packaging/install-app.py "$HOME/.local"
+cargo clean
 install -Dm644 packaging/org.termorganize.TermOrganize.desktop ~/.local/share/applications/org.termorganize.TermOrganize.desktop
 install -Dm644 packaging/org.termorganize.TermOrganize.metainfo.xml ~/.local/share/metainfo/org.termorganize.TermOrganize.metainfo.xml
 install -Dm644 packaging/org.termorganize.TermOrganize.svg ~/.local/share/icons/hicolor/scalable/apps/org.termorganize.TermOrganize.svg
-install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini ~/.local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
-install -Dm644 packaging/org.termorganize.TermOrganize.SearchProvider.service ~/.local/share/dbus-1/services/org.termorganize.TermOrganize.SearchProvider.service
-mkdir -p ~/.config/systemd/user
-sed 's|/usr/bin/termorganize|'"$HOME"'/.local/bin/termorganize|' packaging/termorganize-seat-watch.service > ~/.config/systemd/user/termorganize-seat-watch.service
-cp packaging/termorganize-seat-watch.timer ~/.config/systemd/user/
+update-desktop-database ~/.local/share/applications
+```
+
+For optional GNOME Shell search, install the provider definition in a system data directory. Shell does not normally discover it under `~/.local/share`. Only the definition needs administrator privileges. The D-Bus service runs as your user and points to your own install. Sign out and back in after installing.
+
+```bash
+sudo install -Dm644 packaging/org.termorganize.TermOrganize.search-provider.ini /usr/local/share/gnome-shell/search-providers/org.termorganize.TermOrganize.search-provider.ini
+python3 packaging/install-user-service.py search-provider
+```
+
+For optional background checks, install `notify-send` (`libnotify-bin` on Ubuntu) and enable the user timer.
+
+```bash
+python3 packaging/install-user-service.py seat-watch
+systemctl --user daemon-reload
 systemctl --user enable --now termorganize-seat-watch.timer
-update-desktop-database ~/.local/share/applications || true
 ```
 
 The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and opening a PDF with Term Organize.
@@ -117,18 +154,20 @@ The `.desktop` file registers `termorganize://`, `neuclasssearch://`, and openin
 With the build dependencies above plus `appstream`, `desktop-file-utils`, `librsvg2-bin`, `file` and `flatpak-builder`, check the manifest and shared installation layout locally.
 
 ```bash
-cargo build --locked --release -p termorganize
-flatpak-builder --show-manifest packaging/org.termorganize.TermOrganize.yml >/dev/null
-packaging/test-install.sh "${CARGO_TARGET_DIR:-target}/release/termorganize"
+export CARGO_TARGET_DIR=$(mktemp -d)
+python3 packaging/cargo-sources.py | cmp - packaging/cargo-sources.json
+flatpak-builder --show-manifest packaging/io.github.alexmchadwick.term_organize_linux.TermOrganize.yml >/dev/null
+packaging/test-install.sh
+cargo clean
 ```
 
 After changing `Cargo.lock`, run `cargo fetch --locked` and then `packaging/third-party-licenses.py` with Python 3.9 or newer. Commit the updated [Rust crate notices](THIRD-PARTY-LICENSES.txt). The generator works offline after the fetch. CI and the release build run `packaging/third-party-licenses.py --check` to catch stale notices.
 
 Run `python3 packaging/test-third-party-licenses.py` to check the embedded notices in `glib` and `icu_provider`, the license text references for `fxhash_32` and the ICU copyright summaries. CI runs these checks after verifying the generated file.
 
-For the complete x86_64 bundles, install the system packages and Flatpak runtimes listed in [the release workflow](.github/workflows/release.yml), then run `packaging/build-release.sh`. It vendors locked crates, builds the Flatpak and runs linuxdeploy with the GTK 4 plugin. It checks each installation and leaves the unsigned bundles and `AppDir` in `dist/`. The script does not publish anything.
+For complete x86_64 builds, follow the [release checklist](docs/RELEASE_CHECKLIST.md). The Flatpak script fetches a pushed Git commit and the archives in `packaging/cargo-sources.json`, then builds with downloads disabled. The native script stages the tarball before running linuxdeploy with the GTK 4 plugin. Both scripts leave unsigned files in `dist/`.
 
-Both installations include the AGPL text, `NOTICE.md`, `THIRD-PARTY-LICENSES.txt` and the LZFSE license under `share/termorganize` relative to `/app` or `AppDir/usr`. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`. The AppImage uses `pdftotext` from the host for PDF import.
+All packages include the AGPL text, `NOTICE.md`, Rust notices and the LZFSE license under `share/termorganize` in their install prefix. The Flatpak installs Poppler's `pdftotext` in `/app/bin` and its notices in `/app/share/licenses/poppler`.
 
 ## Local MCP server
 

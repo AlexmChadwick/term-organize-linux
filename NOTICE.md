@@ -14,7 +14,7 @@ This program is distributed in the hope that it will be useful, but **WITHOUT AN
 WARRANTY**; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
 PARTICULAR PURPOSE. See the GNU Affero General Public License for more details. The full
 license text is in `LICENSE` in the source tree and in `share/termorganize/LICENSE.txt`
-alongside this notice in the Flatpak and AppImage.
+alongside this notice in the Flatpak, AppImage and native tarball.
 
 If you distribute this app you must make its complete corresponding source code available
 to recipients under the same license (AGPL-3.0 §6). The Linux About window and Settings
@@ -75,10 +75,10 @@ trailing dots and whitespace are rejected.
 SearchNEU's separate cache repository (`sandboxnu/searchneu-cache`) was **not** used or
 redistributed, because it does not carry a license.
 
-Degree requirements are read on the device from Northeastern's public academic catalog
-(<https://catalog.northeastern.edu>) for the catalog year and program the user picks, and kept
-on the device. Like the class search data, catalog content is © Northeastern University; none
-of it is bundled with the app, and it is shown only to the user who looked it up.
+When you load degree requirements, the app fetches the path you enter from
+Northeastern's public academic catalog (<https://catalog.northeastern.edu>) and
+caches the parsed requirements locally. These requirements are © Northeastern
+University and are separate from the two bundled course snapshots.
 
 ### Degree audit plans
 
@@ -87,8 +87,10 @@ was reimplemented from a sample export without including any code or templates f
 the degree audit system.
 
 Linux processes PDFs locally. It uses `pdftotext` for import and writes PDFs in Rust.
-If you enable folder sync, the app also writes degree plans to the folder you choose.
-It omits the student name and ID fields from the synced copy.
+The local plan can contain an imported student name and ID. PDF and JSON exports
+and the optional folder sync copy omit those fields. The imported filename and
+the selected sync folder path also stay on the device. Plan names and other
+user-entered text remain in the shared data.
 
 ## Software in the original Apple app
 
@@ -109,19 +111,30 @@ files, which themselves follow SearchNEU where the table says so. The window use
 libadwaita. Folder sync uses a JSON file. The app provides GNOME Shell search. Schedule
 descriptions are parsed on the device by `crates/core/src/nl.rs` and are not sent to a model.
 
-The catalog snapshot is LZFSE-compressed. The decoder is the vendored C library in
+The catalog snapshots are LZFSE-compressed. The decoder is the vendored C library in
 `crates/core/vendor/lzfse`, which is Apple's LZFSE under its own BSD-style license
-(`crates/core/vendor/lzfse/LICENSE`). Both packages include the full Apple notice in
+(`crates/core/vendor/lzfse/LICENSE`). All three packages include the full Apple notice in
 `share/termorganize/LICENSE-LZFSE.txt`. HTTP uses the `ureq` crate. Neither is covered by the
-SearchNEU grant. Both packages list the app's Rust dependencies, versions, copyright
+SearchNEU grant. All three packages list the app's Rust dependencies, versions, copyright
 notices and license texts in `share/termorganize/THIRD-PARTY-LICENSES.txt`.
 The `glib` crate adapts its `function_name!` macro from `stdext` (MIT). In
 `icu_provider`, the `fxhash_32` function comes from `rust-lang/rustc-hash`
 (Apache-2.0 OR MIT).
 
+The compiled programs include the Rust standard library. It is copyright the
+Rust project developers and is available under the MIT license or the Apache
+License 2.0. All three packages include the notices for the standard library and
+its third-party crates in `share/termorganize/COPYRIGHT-library.html`. That file
+is copied from the Rust toolchain that compiled the package.
+
+The AppImage bundles GTK 4, libadwaita, GLib and other shared libraries.
+Their distribution copyright and license files are under
+`usr/share/doc/<package>/copyright` in the extracted AppImage.
+
 The Flatpak includes `pdftotext` from [Poppler](https://poppler.freedesktop.org/).
-Its author list and GPL texts are in `share/licenses/poppler`. The Flatpak manifest
-identifies the exact source archive and build options. The AppImage uses the host's
-`pdftotext` when installed.
+The executable is in `/app/bin` and its author list and GPL texts are in
+`/app/share/licenses/poppler`. The Flatpak manifest identifies the exact source
+archive and build options. The AppImage and native tarball use the host's
+`pdftotext` for PDF import.
 
 Unofficial. Not affiliated with, endorsed by, or sponsored by Northeastern University or Sandbox.

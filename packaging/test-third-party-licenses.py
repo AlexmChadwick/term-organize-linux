@@ -1,4 +1,4 @@
-"""Check the notices shipped in both Linux packages after regeneration."""
+"""Check the notices shipped in all Linux packages after regeneration."""
 
 import re
 import unittest

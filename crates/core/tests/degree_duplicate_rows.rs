@@ -385,7 +385,8 @@ fn each_schedule_row_becomes_one_degree_row() {
         created_at: 0.0,
         updated_at: 0.0,
     };
-    let draft = planlogic::new_degree_plan_draft("Next", None, &[two.clone()], 2026, 10);
+    let draft =
+        planlogic::new_degree_plan_draft("Next", None, std::slice::from_ref(&two), &[], 2026, 10);
     let fall = draft
         .terms
         .iter()
@@ -401,7 +402,7 @@ fn each_schedule_row_becomes_one_degree_row() {
 
     two.courses = vec![schedule_row("CS 4973", None), schedule_row("CS 4973", None)];
     two.selected_crns.clear();
-    let open = planlogic::new_degree_plan_draft("Open", None, &[two], 2026, 10);
+    let open = planlogic::new_degree_plan_draft("Open", None, &[two], &[], 2026, 10);
     let fall = open
         .terms
         .iter()
@@ -423,7 +424,7 @@ fn each_schedule_row_becomes_one_degree_row() {
         created_at: 0.0,
         updated_at: 0.0,
     };
-    let single = planlogic::new_degree_plan_draft("Single", None, &[one], 2026, 10);
+    let single = planlogic::new_degree_plan_draft("Single", None, &[one], &[], 2026, 10);
     let fall = single
         .terms
         .iter()
@@ -449,7 +450,8 @@ fn a_pinned_schedule_row_fills_the_open_degree_row() {
         created_at: 0.0,
         updated_at: 0.0,
     };
-    let draft = planlogic::new_degree_plan_draft("Draft", Some(&source), &[schedule], 2026, 10);
+    let draft =
+        planlogic::new_degree_plan_draft("Draft", Some(&source), &[schedule], &[], 2026, 10);
     let fall = draft
         .terms
         .iter()

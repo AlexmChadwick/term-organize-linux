@@ -2,7 +2,7 @@
 """Generate THIRD-PARTY-LICENSES.txt or verify it with --check.
 
 Run cargo fetch --locked once to populate the local registry. Both Cargo
-queries run offline and use the same target as the two Linux packages.
+queries run offline and use the same target as the Linux packages.
 """
 
 import argparse

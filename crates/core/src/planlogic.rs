@@ -451,10 +451,13 @@ fn split_offered(
     (offered, unavailable)
 }
 
+/// Copy primary schedules into a draft. New rows without a saved choice use
+/// the course default for the schedule's exact term, or 4 credits if unlisted.
 pub fn new_degree_plan_draft(
     name: &str,
     source: Option<&DegreePlan>,
     schedule_plans: &[SchedulePlan],
+    catalogs: &[CatalogIndex],
     now_year: i32,
     now_month: u32,
 ) -> DegreePlan {
@@ -545,6 +548,9 @@ pub fn new_degree_plan_draft(
             draft.terms.push(DegreePlanTerm::new(season, year));
             draft.terms.len() - 1
         };
+        let index = catalogs
+            .iter()
+            .find(|index| index.catalog.term.code == plan.term_code);
         let mut claimed = HashSet::new();
         for course in &plan.courses {
             let pin = chosen_crn(course.pinned_crn.as_deref()).map(str::to_string);
@@ -560,11 +566,13 @@ pub fn new_degree_plan_draft(
                 }
                 continue;
             }
-            let mut added = DegreePlanCourse::catalog(
-                course.key.clone(),
-                course.key.to_string(),
-                course.credits.unwrap_or(4.0),
-            );
+            let credits = course.credits.unwrap_or_else(|| {
+                index
+                    .and_then(|index| index.course(&course.key))
+                    .map_or(4.0, Course::default_credits)
+            });
+            let mut added =
+                DegreePlanCourse::catalog(course.key.clone(), course.key.to_string(), credits);
             added.crn = pin;
             claimed.insert(added.id);
             draft.terms[position].courses.push(added);
@@ -958,37 +966,38 @@ pub fn set_chosen_credits(data: &mut UserData, edit: CreditEdit, credits: f64) {
     }
 }
 
-/// Fills a missing variable-credit choice with the default, and clamps a saved
-/// choice into a new range. A chosen value is not replaced with the default.
-/// Fixed-credit rows are left as they were saved.
-pub fn clamp_saved_credits(data: &mut UserData, courses: &[Course]) {
-    let find = |key: &CourseKey| courses.iter().find(|course| course.key() == *key);
+/// Reconcile saved variable-credit choices only for the loaded term. Completed
+/// courses have no term, and an unset schedule choice uses the default at read time.
+pub fn clamp_saved_credits(data: &mut UserData, index: &CatalogIndex) {
+    let code = &index.catalog.term.code;
+    let clamp = |key: &CourseKey, credits: &mut f64| {
+        if let Some(course) = index
+            .course(key)
+            .filter(|course| course.is_variable_credit())
+        {
+            *credits = course.clamp_credits(*credits);
+        }
+    };
     for plan in &mut data.degree_plans {
-        let rows = plan.completed.iter_mut().chain(
-            plan.terms
-                .iter_mut()
-                .flat_map(|term| term.courses.iter_mut()),
-        );
-        for row in rows {
-            let Some(key) = row.key.clone() else { continue };
-            let Some(listed) = find(&key) else { continue };
-            if listed.is_variable_credit() {
-                row.credits = listed.clamp_credits(row.credits);
+        for term in &mut plan.terms {
+            if banner_code(term) != *code {
+                continue;
+            }
+            for row in &mut term.courses {
+                if let Some(key) = &row.key {
+                    clamp(key, &mut row.credits);
+                }
             }
         }
     }
     for schedule in &mut data.plans {
+        if &schedule.term_code != code {
+            continue;
+        }
         for row in &mut schedule.courses {
-            let Some(listed) = find(&row.key) else {
-                continue;
-            };
-            if !listed.is_variable_credit() {
-                continue;
+            if let Some(credits) = &mut row.credits {
+                clamp(&row.key, credits);
             }
-            row.credits = Some(match row.credits {
-                Some(value) => listed.clamp_credits(value),
-                None => listed.default_credits(),
-            });
         }
     }
 }

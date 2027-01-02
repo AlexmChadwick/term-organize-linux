@@ -392,7 +392,7 @@ pub struct CourseSection {
     pub meetings: Vec<Meeting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructors: Option<Vec<Instructor>>,
-    #[serde(default)]
+    #[serde(default, rename = "crossListCRNs", alias = "crossListCrns")]
     pub cross_list_crns: Vec<String>,
     #[serde(default)]
     pub attributes: Vec<String>,
@@ -405,10 +405,22 @@ pub struct CourseSection {
     /// Banner `creditHours` for this section. A default, not the high value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_hours: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "creditLow",
+        alias = "creditHourLow",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credit_hour_low: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "creditHigh",
+        alias = "creditHourHigh",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credit_hour_high: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_hour_indicator: Option<String>,
     /// Parsed enrollment restrictions. Absent until the lazy details load stores them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restrictions: Option<Vec<super::restriction::EnrollmentRestriction>>,

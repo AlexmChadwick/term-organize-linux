@@ -11,16 +11,37 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+pub(crate) fn nonblank<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let value = String::deserialize(input)?;
+    if value.trim().is_empty() {
+        return Err(serde::de::Error::custom("empty Banner identifier"));
+    }
+    Ok(value)
+}
+
+// Banner sometimes writes whole counts with a decimal point. Never round a
+// fractional seat or narrow an out-of-range number to a different count.
+fn optional_count<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<i32>, D::Error> {
+    let Some(value) = Option::<f64>::deserialize(input)? else {
+        return Ok(None);
+    };
+    if value.fract() != 0.0 || value < i32::MIN as f64 || value > i32::MAX as f64 {
+        return Err(serde::de::Error::custom("invalid Banner count"));
+    }
+    Ok(Some(value as i32))
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BannerSection {
-    #[serde(default)]
+    pub term: Option<String>,
+    #[serde(deserialize_with = "nonblank")]
     pub course_reference_number: String,
     #[serde(default)]
     pub part_of_term: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "nonblank")]
     pub course_number: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "nonblank")]
     pub subject: String,
     #[serde(default)]
     pub sequence_number: Option<String>,
@@ -32,25 +53,25 @@ pub struct BannerSection {
     pub course_title: Option<String>,
     #[serde(default)]
     pub credit_hours: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub maximum_enrollment: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub enrollment: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub seats_available: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub wait_capacity: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub wait_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub wait_available: Option<i32>,
     #[serde(default)]
     pub cross_list: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub cross_list_capacity: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub cross_list_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub cross_list_available: Option<i32>,
     #[serde(default)]
     pub credit_hour_high: Option<f64>,
@@ -66,10 +87,24 @@ pub struct BannerSection {
     pub instructional_method_description: Option<String>,
 }
 
+impl BannerSection {
+    pub(crate) fn seat_capacity(&self) -> i32 {
+        self.cross_list_capacity
+            .or(self.maximum_enrollment)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn seats_remaining(&self) -> i32 {
+        self.cross_list_available
+            .or(self.seats_available)
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BannerAttribute {
-    #[serde(default)]
+    #[serde(deserialize_with = "nonblank")]
     pub code: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -143,7 +178,7 @@ fn blank(value: Option<&str>) -> Option<String> {
     }
 }
 
-fn entities(text: &str) -> String {
+fn decode_twice(text: &str) -> String {
     decode_entities(&decode_entities(text))
 }
 
@@ -190,7 +225,7 @@ impl BannerMeetingTime {
         let kind = if self.meeting_type.as_deref() == Some("FNEX") {
             "Final Exam".into()
         } else {
-            entities(self.meeting_type_description.as_deref().unwrap_or("Class"))
+            decode_entities(self.meeting_type_description.as_deref().unwrap_or("Class"))
         };
         Meeting {
             days,
@@ -200,7 +235,7 @@ impl BannerMeetingTime {
             building: self
                 .building_description
                 .as_deref()
-                .map(entities)
+                .map(decode_entities)
                 .and_then(|s| blank(Some(&s))),
             room,
             campus_code: blank(self.campus.as_deref()),
@@ -228,7 +263,7 @@ fn banner_date(raw: &str) -> Option<String> {
 
 impl BannerFaculty {
     pub(crate) fn to_instructor(&self) -> Option<Instructor> {
-        let name = blank(self.display_name.as_deref()).map(|name| entities(&name))?;
+        let name = blank(Some(&decode_twice(self.display_name.as_deref()?)))?;
         Some(Instructor {
             name,
             primary: self.primary_indicator.unwrap_or(false),
@@ -287,33 +322,27 @@ pub fn make_sections(
                 crn: section.course_reference_number.clone(),
                 subject: section.subject.clone(),
                 number: section.course_number.clone(),
-                title: entities(section.course_title.as_deref().unwrap_or("")),
+                title: decode_twice(section.course_title.as_deref().unwrap_or("")),
                 section_number: section.sequence_number.clone().unwrap_or_default(),
                 part_of_term: section.part_of_term.clone().unwrap_or_else(|| "1".into()),
-                seat_capacity: section
-                    .cross_list_capacity
-                    .or(section.maximum_enrollment)
-                    .unwrap_or(0),
-                seats_remaining: section
-                    .cross_list_available
-                    .or(section.seats_available)
-                    .unwrap_or(0),
+                seat_capacity: section.seat_capacity(),
+                seats_remaining: section.seats_remaining(),
                 enrollment: section.cross_list_count.or(section.enrollment).unwrap_or(0),
                 waitlist_capacity: section.wait_capacity.unwrap_or(0),
                 waitlist_count: section.wait_count.unwrap_or(0),
                 waitlist_remaining: section.wait_available.unwrap_or(0),
-                class_type: entities(
+                class_type: decode_entities(
                     section
                         .schedule_type_description
                         .as_deref()
                         .unwrap_or("Lecture"),
                 ),
                 honors,
-                campus: entities(section.campus_description.as_deref().unwrap_or("")),
+                campus: decode_entities(section.campus_description.as_deref().unwrap_or("")),
                 instruction_method: section
                     .instructional_method_description
                     .as_deref()
-                    .map(entities),
+                    .map(decode_entities),
                 meetings,
                 instructors: if instructors.is_empty() {
                     prior.and_then(|p| p.instructors.clone()).map(|mut cached| {
@@ -336,6 +365,7 @@ pub fn make_sections(
                 credit_hours: section.credit_hours,
                 credit_hour_low: section.credit_hour_low,
                 credit_hour_high: section.credit_hour_high,
+                credit_hour_indicator: section.credit_hour_indicator.clone(),
                 restrictions: prior.and_then(|p| p.restrictions.clone()),
             }
         })
@@ -349,23 +379,10 @@ fn credit_bounds(section: &BannerSection) -> (f64, f64, Option<f64>) {
     (low, high, reported)
 }
 
-/// A later section must not erase a variable range. A variable section widens
-/// an existing range. A fixed section leaves a variable range alone.
-fn keep_credit_range(course: &mut Course, low: f64, high: f64, reported: Option<f64>) {
-    let incoming = high - low > 1e-6;
-    if course.is_variable_credit() && incoming {
-        course.min_credits = course.min_credits.min(low);
-        course.max_credits = course.max_credits.max(high);
-        if course.credit_hours.is_none() {
-            course.credit_hours = reported;
-        }
-        return;
-    }
-    if !course.is_variable_credit() && incoming {
-        course.min_credits = low;
-        course.max_credits = high;
-        course.credit_hours = reported.or(course.credit_hours);
-    }
+fn refresh_credits(course: &mut Course, stub: &Course) {
+    course.min_credits = stub.min_credits;
+    course.max_credits = stub.max_credits;
+    course.credit_hours = stub.credit_hours;
 }
 
 pub fn stub_courses(banner: &[BannerSection]) -> (Vec<Course>, Vec<AttributeInfo>) {
@@ -377,20 +394,23 @@ pub fn stub_courses(banner: &[BannerSection]) -> (Vec<Course>, Vec<AttributeInfo
             subject: section.subject.clone(),
             number: section.course_number.clone(),
         };
-        let title = entities(section.course_title.as_deref().unwrap_or(""));
+        let title = decode_twice(section.course_title.as_deref().unwrap_or(""));
         let section_attributes = section.section_attributes.clone().unwrap_or_default();
         for attribute in &section_attributes {
             attributes.insert(
                 attribute.code.clone(),
-                entities(attribute.description.as_deref().unwrap_or(&attribute.code))
+                decode_entities(attribute.description.as_deref().unwrap_or(&attribute.code))
                     .trim()
                     .to_string(),
             );
         }
         let is_topics = section_attributes.iter().any(|a| a.code == "TOPC");
+        let (low, high, reported) = credit_bounds(section);
         if let Some(existing) = courses.get_mut(&key) {
-            let (low, high, reported) = credit_bounds(section);
-            keep_credit_range(existing, low, high, reported);
+            // CreditSpan.absorb includes fixed sections and keeps the first reported default.
+            existing.min_credits = existing.min_credits.min(low);
+            existing.max_credits = existing.max_credits.max(high);
+            existing.credit_hours = existing.credit_hours.or(reported);
             let mut codes: Vec<String> = existing
                 .attributes
                 .iter()
@@ -411,7 +431,6 @@ pub fn stub_courses(banner: &[BannerSection]) -> (Vec<Course>, Vec<AttributeInfo
             }
         } else {
             let special = title.to_ascii_lowercase().contains("special topics") || is_topics;
-            let (low, high, reported) = credit_bounds(section);
             courses.insert(
                 key.clone(),
                 Course {
@@ -470,6 +489,9 @@ pub fn merge(
     knowledge: &HashMap<CourseKey, Course>,
     now: f64,
 ) -> TermCatalog {
+    // A CRN is only meaningful within its term. Cross-term course details
+    // are supplied separately through knowledge.
+    let existing = existing.filter(|catalog| catalog.term.code == term.code);
     let previous_sections: HashMap<String, CourseSection> = existing
         .map(|catalog| {
             catalog
@@ -493,24 +515,18 @@ pub fn merge(
     let mut courses: Vec<Course> = stubs
         .into_iter()
         .map(|stub| {
-            if let Some(mut known) = previous_courses.get(&stub.key()).cloned() {
-                known.min_credits = stub.min_credits;
-                known.max_credits = stub.max_credits;
-                known.credit_hours = stub.credit_hours.or(known.credit_hours);
-                known.attributes = stub.attributes;
-                known.special_topics = known.special_topics || stub.special_topics;
-                return known;
-            }
-            if let Some(mut borrowed) = knowledge.get(&stub.key()).cloned() {
-                borrowed.min_credits = stub.min_credits;
-                borrowed.max_credits = stub.max_credits;
-                borrowed.credit_hours = stub.credit_hours.or(borrowed.credit_hours);
-                borrowed.attributes = stub.attributes;
-                borrowed.special_topics = borrowed.special_topics || stub.special_topics;
-                borrowed.postreqs = vec![];
-                return borrowed;
-            }
-            stub
+            let key = stub.key();
+            let Some(mut known) = previous_courses
+                .get(&key)
+                .or_else(|| knowledge.get(&key))
+                .cloned()
+            else {
+                return stub;
+            };
+            refresh_credits(&mut known, &stub);
+            known.attributes = stub.attributes;
+            known.special_topics |= stub.special_topics;
+            known
         })
         .collect();
     courses.sort_by_key(|course| course.key());
@@ -562,7 +578,16 @@ pub fn apply_course_refresh(
     banner: &[BannerSection],
     now: f64,
 ) -> bool {
-    if banner.is_empty() {
+    if banner.is_empty()
+        || banner.iter().any(|row| {
+            row.subject != course.subject
+                || row.course_number != course.number
+                || row
+                    .term
+                    .as_ref()
+                    .is_some_and(|term| term != &catalog.term.code)
+        })
+    {
         return false;
     }
     let previous: HashMap<String, CourseSection> = catalog
@@ -607,8 +632,10 @@ pub fn apply_course_refresh(
             .cmp(&b.course_key())
             .then(a.section_number.cmp(&b.section_number))
     });
-    if !catalog.courses.iter().any(|c| &c.key() == course) && !banner.is_empty() {
-        let (stubs, _) = stub_courses(banner);
+    let (stubs, _) = stub_courses(banner);
+    if let Some(existing) = catalog.courses.iter_mut().find(|c| &c.key() == course) {
+        refresh_credits(existing, &stubs[0]);
+    } else {
         catalog.courses.extend(stubs);
         catalog.courses.sort_by_key(|course| course.key());
     }
@@ -625,13 +652,21 @@ pub fn cache_path(term_code: &str) -> PathBuf {
 }
 
 pub fn save_cached(catalog: &TermCatalog) -> Result<(), String> {
-    let path = cache_path(&catalog.term.code);
+    save_encoded(&catalog.term.code, &archive::encode(catalog)?)
+}
+
+/// Write a catalog already encoded with [`archive::encode`]. The window
+/// encodes a downloaded term on its worker thread.
+pub fn save_encoded(term_code: &str, bytes: &[u8]) -> Result<(), String> {
+    if !archive::valid_term_code(term_code) {
+        return Err("Invalid catalog term code".into());
+    }
+    let path = cache_path(term_code);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
-    let bytes = archive::encode(catalog)?;
     let tmp = path.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
@@ -645,6 +680,9 @@ pub fn save_cached(catalog: &TermCatalog) -> Result<(), String> {
 }
 
 pub fn load_cached(term_code: &str) -> Option<TermCatalog> {
+    if !archive::valid_term_code(term_code) {
+        return None;
+    }
     archive::read(&cache_path(term_code)).ok()
 }
 

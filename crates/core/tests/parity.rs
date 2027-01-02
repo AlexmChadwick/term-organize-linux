@@ -77,6 +77,7 @@ fn section(
         credit_hours: None,
         credit_hour_low: None,
         credit_hour_high: None,
+        credit_hour_indicator: None,
         restrictions: None,
     }
 }
@@ -698,11 +699,11 @@ fn degree_plan_text_and_pdf() {
         degree_format::term_header(&plan.terms[0]),
         "Spring  2027 (9.0 Hours) "
     );
-    let text = degree_format::text(&plan, 0, false);
+    let text = degree_format::text(&plan, 0);
     assert!(!text.contains("StudentID"));
     assert!(text.contains("Degree Audit Plan Name:\tNew Plan"));
 
-    let pdf = degree_format::pdf(&plan, 1_759_500_000, true);
+    let pdf = degree_format::pdf(&plan, 1_759_500_000);
     let again = degree_format::parse(&degree_format::pdf_text(&pdf), None)
         .unwrap()
         .plan;
@@ -865,7 +866,7 @@ fn prerequisite_summaries_and_autofill() {
         vec![CourseKey::parse("CS 9999").unwrap()]
     );
 
-    let mut schedule = SchedulePlan {
+    let schedule = SchedulePlan {
         id: Uuid::new_v4(),
         name: "Plan A".into(),
         term_code: "202730".into(),
@@ -902,7 +903,7 @@ fn prerequisite_summaries_and_autofill() {
         updated_at: 0.0,
     };
     let draft =
-        planlogic::new_degree_plan_draft("Draft", Some(&primary), &[schedule.clone()], 2026, 10);
+        planlogic::new_degree_plan_draft("Draft", Some(&primary), &[schedule], &[], 2026, 10);
     assert_eq!(draft.completed.len(), primary.completed.len());
     assert_ne!(draft.completed[0].id, primary.completed[0].id);
     let spring_term = draft
@@ -918,7 +919,6 @@ fn prerequisite_summaries_and_autofill() {
             .collect::<Vec<_>>(),
         vec!["CS 3650", "CS 4530", "CS 2963", "MATH 2331"]
     );
-    let _ = &mut schedule;
 
     assert!(
         DegreePlanTerm::new(PlanSeason::SummerA, 2027).matches_term(&Term {
@@ -1214,7 +1214,7 @@ fn watchlist_links_sync_and_disclaimer() {
     plan.student_id = Some("1".into());
     let mut data = UserData::default();
     data.degree_plans.push(plan);
-    let exported = store::export_json(&data, false);
+    let exported = store::export_json(&data);
     assert!(!exported.contains("Hidden"));
     assert!(is_coop_note("Satisfied through a co-op"));
     assert!(unchecked_reason("Minimum 2.000 GPA required").is_some());
